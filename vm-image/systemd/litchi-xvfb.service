@@ -1,0 +1,20 @@
+[Unit]
+Description=Open Litchi Virtual Display (Xvfb :99 + Openbox)
+After=network.target
+
+[Service]
+Type=simple
+User=litchi
+Group=litchi
+Environment=DISPLAY=:99
+Environment=HOME=/home/litchi
+ExecStartPre=+/bin/mkdir -p /tmp/.X11-unix
+ExecStartPre=+/bin/chmod 1777 /tmp/.X11-unix
+ExecStartPre=+/bin/rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
+ExecStartPre=/usr/bin/python3 -c 'import pathlib, shutil; src = pathlib.Path("/etc/xdg/openbox/rc.xml"); dst = pathlib.Path("/home/litchi/.config/openbox/rc.xml"); dst.parent.mkdir(parents=True, exist_ok=True); (shutil.copyfile(src, dst) if (not dst.exists() and src.exists()) else None); s = dst.read_text() if dst.exists() else ""; nl = chr(10); q = chr(34); rule = f"{nl}  <!-- litchi-borderless-maximized -->{nl}  <application class={q}*{q}><decor>no</decor><maximized>yes</maximized></application>{nl}"; idx = s.rfind("</applications>"); out = (s[:idx] + rule + s[idx:]) if idx != -1 else (s.replace("<applications/>", "<applications>" + rule + "</applications>", 1) if "<applications/>" in s else (s[:s.rfind("</openbox_config>")] + "<applications>" + rule + "</applications>" + nl + s[s.rfind("</openbox_config>"):] if "</openbox_config>" in s else s)); (dst.write_text(out) if (dst.exists() and "litchi-borderless-maximized" not in s and out != s) else None)'
+ExecStart=/bin/bash -ceu '/usr/bin/Xvfb :99 -screen 0 1280x800x24 -nolisten tcp -ac & XVFB_PID=$$!; trap "kill $$XVFB_PID 2>/dev/null || true" EXIT INT TERM; for i in $$(seq 1 50); do [ -S /tmp/.X11-unix/X99 ] && break; sleep 0.1; done; DISPLAY=:99 /usr/bin/openbox & OB_PID=$$!; trap "kill $$OB_PID $$XVFB_PID 2>/dev/null || true" EXIT INT TERM; wait -n "$$XVFB_PID" "$$OB_PID"'
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

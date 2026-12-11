@@ -1,0 +1,278 @@
+import type {
+  Automation,
+  BuildSnapshotRequest,
+  CreateAutomationRequest,
+  CreateNotificationRequest,
+  CreatePRRequest,
+  CreatePRResponse,
+  CreateProjectRequest,
+  CreateSecretRequest,
+  CreateSessionRequest,
+  Node,
+  NotificationChannel,
+  Project,
+  SecretMeta,
+  SendMessageRequest,
+  Session,
+  SessionDetailResponse,
+  SessionDiffResponse,
+  SessionEvent,
+  Snapshot,
+  TakeoverRequest,
+  UpdateAutomationRequest,
+  UpdateProjectRequest,
+} from '../types/api';
+
+const TOKEN_STORAGE_KEY = 'litchi_auth_token';
+
+export class APIError extends Error {
+  status: number;
+  body: string;
+
+  constructor(status: number, message: string, body = '') {
+    super(message);
+    this.name = 'APIError';
+    this.status = status;
+    this.body = body;
+  }
+}
+
+export function getAuthToken(): string {
+  try {
+    return window.localStorage.getItem(TOKEN_STORAGE_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function setAuthToken(token: string): void {
+  const clean = token.trim();
+  try {
+    if (clean) {
+      window.localStorage.setItem(TOKEN_STORAGE_KEY, clean);
+      document.cookie = `litchi_token=${encodeURIComponent(clean)}; path=/; SameSite=Lax`;
+    } else {
+      window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+      document.cookie = 'litchi_token=; path=/; max-age=0; SameSite=Lax';
+    }
+  } catch {
+    // Ignore storage failures in restricted contexts
+  }
+}
+
+// Keep cookie synced on load if a token was previously persisted
+export function syncAuthCookie(): void {
+  const token = getAuthToken();
+  if (token) {
+    document.cookie = `litchi_token=${encodeURIComponent(token)}; path=/; SameSite=Lax`;
+  }
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (init.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const token = getAuthToken();
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+
+  const res = await fetch(path, {
+    ...init,
+    headers,
+    credentials: 'same-origin',
+  });
+
+  if (!res.ok) {
+    const raw = await res.text().catch(() => '');
+    let msg = res.statusText || `HTTP ${res.status}`;
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as { error?: string; message?: string };
+        msg = parsed.error || parsed.message || raw;
+      } catch {
+        msg = raw;
+      }
+    }
+    throw new APIError(res.status, msg, raw);
+  }
+
+  if (res.status === 204) {
+    return undefined as T;
+  }
+
+  const text = await res.text();
+  if (!text) {
+    return undefined as T;
+  }
+  return JSON.parse(text) as T;
+}
+
+export const api = {
+  health: () => request<{ ok: boolean }>('/api/v1/health'),
+
+  listNodes: () => request<Node[]>('/api/v1/nodes'),
+
+  listProjects: () => request<Project[]>('/api/v1/projects'),
+
+  createProject: (body: CreateProjectRequest) =>
+    request<Project>('/api/v1/projects', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  updateProject: (projectId: string, body: UpdateProjectRequest) =>
+    request<Project>(`/api/v1/projects/${encodeURIComponent(projectId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+
+  listProjectSnapshots: (projectId: string) =>
+    request<Snapshot[]>(`/api/v1/projects/${encodeURIComponent(projectId)}/snapshots`),
+
+  buildProjectSnapshot: (projectId: string, body: BuildSnapshotRequest = {}) =>
+    request<Snapshot>(`/api/v1/projects/${encodeURIComponent(projectId)}/snapshots/build`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  deleteSnapshot: (snapshotId: string) =>
+    request<void>(`/api/v1/snapshots/${encodeURIComponent(snapshotId)}`, {
+      method: 'DELETE',
+    }),
+
+  listSessions: () => request<Session[]>('/api/v1/sessions'),
+
+  createSession: (body: CreateSessionRequest) =>
+    request<Session>('/api/v1/sessions', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  getSession: (id: string) =>
+    request<SessionDetailResponse>(`/api/v1/sessions/${encodeURIComponent(id)}`),
+
+  listSessionEvents: (id: string, afterSeq = 0) =>
+    request<SessionEvent[]>(
+      `/api/v1/sessions/${encodeURIComponent(id)}/events?after_seq=${afterSeq}`,
+    ),
+
+  sendMessage: (id: string, body: SendMessageRequest) =>
+    request<unknown>(`/api/v1/sessions/${encodeURIComponent(id)}/messages`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  setTakeover: (id: string, body: TakeoverRequest) =>
+    request<unknown>(`/api/v1/sessions/${encodeURIComponent(id)}/takeover`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  hibernateSession: (id: string) =>
+    request<Session | { ok?: boolean; session?: Session }>(
+      `/api/v1/sessions/${encodeURIComponent(id)}/hibernate`,
+      { method: 'POST' },
+    ),
+
+  resumeSession: (id: string) =>
+    request<Session | { ok?: boolean; session?: Session }>(
+      `/api/v1/sessions/${encodeURIComponent(id)}/resume`,
+      { method: 'POST' },
+    ),
+
+  createSessionPR: (id: string, body: CreatePRRequest = {}) =>
+    request<CreatePRResponse>(`/api/v1/sessions/${encodeURIComponent(id)}/pr`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  stopSession: (id: string) =>
+    request<unknown>(`/api/v1/sessions/${encodeURIComponent(id)}/stop`, {
+      method: 'POST',
+    }),
+
+  deleteSession: (id: string) =>
+    request<void>(`/api/v1/sessions/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  getSessionDiff: (id: string) =>
+    request<SessionDiffResponse>(`/api/v1/sessions/${encodeURIComponent(id)}/diff`),
+
+  listSecrets: () => request<SecretMeta[]>('/api/v1/secrets'),
+
+  createSecret: (body: CreateSecretRequest) =>
+    request<SecretMeta>('/api/v1/secrets', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  deleteSecret: (id: string) =>
+    request<void>(`/api/v1/secrets/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  listAutomations: () => request<Automation[]>('/api/v1/automations'),
+
+  createAutomation: (body: CreateAutomationRequest) =>
+    request<Automation>('/api/v1/automations', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  updateAutomation: (id: string, body: UpdateAutomationRequest) =>
+    request<Automation>(`/api/v1/automations/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+
+  deleteAutomation: (id: string) =>
+    request<void>(`/api/v1/automations/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  triggerAutomation: (id: string) =>
+    request<Session | { session?: Session; ok?: boolean }>(
+      `/api/v1/automations/${encodeURIComponent(id)}/trigger`,
+      { method: 'POST' },
+    ),
+
+  listNotifications: () => request<NotificationChannel[]>('/api/v1/notifications'),
+
+  createNotification: (body: CreateNotificationRequest) =>
+    request<NotificationChannel>('/api/v1/notifications', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  deleteNotification: (id: string) =>
+    request<void>(`/api/v1/notifications/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  testNotification: (id: string) =>
+    request<{ ok?: boolean; message?: string }>(
+      `/api/v1/notifications/${encodeURIComponent(id)}/test`,
+      { method: 'POST' },
+    ),
+};
+
+function wsOrigin(): string {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}`;
+}
+
+export function buildEventsWsUrl(sessionId: string, afterSeq = 0): string {
+  const qs = afterSeq > 0 ? `?after_seq=${afterSeq}` : '';
+  return `${wsOrigin()}/ws/sessions/${encodeURIComponent(sessionId)}/events${qs}`;
+}
+
+export function buildTerminalWsUrl(sessionId: string, cols: number, rows: number): string {
+  return `${wsOrigin()}/ws/sessions/${encodeURIComponent(sessionId)}/terminal?cols=${cols}&rows=${rows}`;
+}
+
+export function buildVncWsUrl(sessionId: string): string {
+  return `${wsOrigin()}/ws/sessions/${encodeURIComponent(sessionId)}/vnc`;
+}

@@ -1,0 +1,35 @@
+version: 1
+name: litchi-smoke-app
+
+runtime:
+  type: vm
+  vcpu: 2
+  memory: 2GiB
+  disk: 15GiB
+  node_tags: ["homelab"]
+  timeout: 30m
+
+build:
+  packages: []
+  commands:
+    - "node --version"
+
+start:
+  commands:
+    - "node --check server.mjs"
+
+services:
+  - name: web
+    command: "node server.mjs"
+    port: 3000
+    preview: true
+
+verify:
+  commands:
+    - "node --check server.mjs"
+    - "curl -fsS http://127.0.0.1:3000/health"
+
+agent:
+  default_cli: "claude-code"
+  browser: true
+  max_budget_usd: 2.0

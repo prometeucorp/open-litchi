@@ -1,0 +1,19 @@
+[Unit]
+Description=Open Litchi Persistent Chromium Browser (CDP on 127.0.0.1:9222)
+Requires=litchi-xvfb.service
+After=litchi-xvfb.service
+
+[Service]
+Type=simple
+User=litchi
+Group=litchi
+Environment=DISPLAY=:99
+Environment=HOME=/home/litchi
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/litchi/ms-playwright
+ExecStartPre=/bin/bash -ceu 'for i in $$(seq 1 50); do [ -S /tmp/.X11-unix/X99 ] && break; sleep 0.1; done; [ -S /tmp/.X11-unix/X99 ] || { echo "Xvfb socket :99 not ready" >&2; exit 1; }; mkdir -p /home/litchi/.litchi-chrome-profile; rm -f /home/litchi/.litchi-chrome-profile/SingletonLock /home/litchi/.litchi-chrome-profile/SingletonSocket /home/litchi/.litchi-chrome-profile/SingletonCookie'
+ExecStart=/bin/bash -ceu 'shopt -s nullglob; CHROME=""; for cand in /opt/litchi/ms-playwright/chromium-*/chrome-linux64/chrome /opt/litchi/ms-playwright/chromium-*/chrome-linux/chrome; do if [ -x "$$cand" ]; then CHROME="$$cand"; break; fi; done; if [ -z "$$CHROME" ]; then CHROME="$$(command -v chromium || command -v chromium-browser || command -v google-chrome || true)"; fi; if [ -z "$$CHROME" ]; then echo "Chromium binary not found" >&2; exit 1; fi; exec "$$CHROME" --no-sandbox --disable-dev-shm-usage --disable-gpu --no-first-run --no-default-browser-check --password-store=basic --use-mock-keychain --disable-session-crashed-bubble --disable-infobars --disable-features=Translate,MediaRouter --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 --user-data-dir=/home/litchi/.litchi-chrome-profile --window-position=0,0 --window-size=1280,800 --start-maximized about:blank'
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

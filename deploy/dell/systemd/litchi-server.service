@@ -1,0 +1,40 @@
+[Unit]
+Description=Open Litchi Control Plane (litchi-server)
+Documentation=https://github.com/prometeucorp/open-litchi
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=litchi
+Group=litchi
+StateDirectory=litchi
+# Mode 0700 protects /var/lib/litchi/master.key (AES-256-GCM vault) and litchi.db
+StateDirectoryMode=0700
+# Secrets live in root-only /etc/litchi/server.env (chmod 0600, chown root:root):
+#   LITCHI_NODE_TOKEN=<random-hex-token>
+#   LITCHI_AUTH_TOKEN=<optional-operator-token>
+#   LITCHI_MASTER_KEY=<optional-32B-hex-vault-key>  # auto-generated in /var/lib/litchi/master.key if omitted
+#   LITCHI_PUBLIC_URL=https://vps.tailnet.ts.net:8448
+EnvironmentFile=/etc/litchi/server.env
+ExecStart=/usr/local/bin/litchi-server \
+  --listen 127.0.0.1:8090 \
+  --data-dir /var/lib/litchi \
+  --public-url https://vps.tailnet.ts.net:8448
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+
+# Systemd hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/litchi
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

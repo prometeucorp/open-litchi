@@ -1,0 +1,18 @@
+[Unit]
+Description=Open Litchi Local VNC Server (x11vnc on 127.0.0.1:5900)
+Requires=litchi-xvfb.service
+After=litchi-xvfb.service
+
+[Service]
+Type=simple
+User=litchi
+Group=litchi
+Environment=DISPLAY=:99
+Environment=HOME=/home/litchi
+ExecStartPre=/bin/bash -ceu 'for i in $$(seq 1 50); do [ -S /tmp/.X11-unix/X99 ] && exit 0; sleep 0.1; done; echo "Xvfb socket :99 not ready" >&2; exit 1'
+ExecStart=/usr/bin/x11vnc -display :99 -localhost -rfbport 5900 -nopw -forever -shared
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

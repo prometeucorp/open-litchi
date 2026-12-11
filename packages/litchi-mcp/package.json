@@ -1,0 +1,27 @@
+{
+  "name": "litchi-mcp",
+  "version": "0.1.0",
+  "description": "Open Litchi VM-side MCP server and Playwright browser controller",
+  "private": true,
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "litchi-mcp": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc && chmod +x dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "start": "node dist/index.js",
+    "test": "node --import tsx --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "playwright": "^1.65.2",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3"
+  }
+}
