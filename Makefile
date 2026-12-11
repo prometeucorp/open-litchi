@@ -1,8 +1,19 @@
-.PHONY: all web mcp build build-linux test clean dev-mock
+.PHONY: all web mcp build build-linux build-release test clean dev-mock
 
 BIN_DIR := bin
 LINUX_DIST := dist/linux-amd64
+RELEASE_DIST := dist/release
 WEBUI_EMBED := internal/controlplane/webui/dist
+
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
+BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+
+VERSION_PKG := github.com/prometeucorp/open-litchi/internal/version
+LDFLAGS = -s -w \
+	-X $(VERSION_PKG).Version=$(VERSION) \
+	-X $(VERSION_PKG).Commit=$(COMMIT) \
+	-X $(VERSION_PKG).BuildDate=$(BUILD_DATE)
 
 all: web mcp build
 
@@ -21,15 +32,18 @@ mcp:
 
 build: $(WEBUI_EMBED)/.gitkeep
 	mkdir -p $(BIN_DIR)
-	go build -o $(BIN_DIR)/litchi-server ./cmd/litchi-server
-	go build -o $(BIN_DIR)/litchi-node ./cmd/litchi-node
-	go build -o $(BIN_DIR)/litchi-vm-agent ./cmd/litchi-vm-agent
+	go build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/litchi-server ./cmd/litchi-server
+	go build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/litchi-node ./cmd/litchi-node
+	go build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIR)/litchi-vm-agent ./cmd/litchi-vm-agent
 
 build-linux: web mcp
 	mkdir -p $(LINUX_DIST)
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o $(LINUX_DIST)/litchi-server ./cmd/litchi-server
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o $(LINUX_DIST)/litchi-node ./cmd/litchi-node
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o $(LINUX_DIST)/litchi-vm-agent ./cmd/litchi-vm-agent
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="$(LDFLAGS)" -o $(LINUX_DIST)/litchi-server ./cmd/litchi-server
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="$(LDFLAGS)" -o $(LINUX_DIST)/litchi-node ./cmd/litchi-node
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="$(LDFLAGS)" -o $(LINUX_DIST)/litchi-vm-agent ./cmd/litchi-vm-agent
+
+build-release:
+	VERSION="$(VERSION)" COMMIT="$(COMMIT)" BUILD_DATE="$(BUILD_DATE)" OUT_DIR="$(RELEASE_DIST)" ./scripts/package-release.sh
 
 test: $(WEBUI_EMBED)/.gitkeep
 	go test -race -count=1 ./...
@@ -45,4 +59,4 @@ dev-mock: web build
 	./$(BIN_DIR)/litchi-node --server-url ws://127.0.0.1:8090/ws/node --node-name mac-local --node-token dev-token --driver mock --vm-agent-bin ./$(BIN_DIR)/litchi-vm-agent
 
 clean:
-	rm -rf $(BIN_DIR) $(LINUX_DIST)
+	rm -rf $(BIN_DIR) $(LINUX_DIST) $(RELEASE_DIST)

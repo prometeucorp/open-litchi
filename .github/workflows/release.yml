@@ -1,0 +1,378 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_run:
+    workflows:
+      - "CI"
+    types:
+      - completed
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional SemVer tag (e.g. v0.1.0). Leave empty to update the rolling edge pre-release."
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_run' && 'edge' || (github.event_name == 'workflow_dispatch' && (inputs.tag != '' && inputs.tag || 'edge') || github.ref_name) }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  resolve:
+    name: Resolve Release Target
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')
+      )
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      release_name: ${{ steps.meta.outputs.release_name }}
+      target_ref: ${{ steps.meta.outputs.target_ref }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      make_latest: ${{ steps.meta.outputs.make_latest }}
+      needs_verify: ${{ steps.meta.outputs.needs_verify }}
+      create_tag: ${{ steps.meta.outputs.create_tag }}
+    steps:
+      - name: Determine release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
+          WR_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          create_tag="false"
+          if [[ "$EVENT_NAME" == "workflow_run" ]]; then
+            release_tag="edge"
+            target_ref="$WR_HEAD_SHA"
+            needs_verify="false"
+          elif [[ "$EVENT_NAME" == "push" ]]; then
+            release_tag="$GITHUB_REF_NAME"
+            target_ref="$GITHUB_SHA"
+            needs_verify="true"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            target_ref="$GITHUB_SHA"
+            needs_verify="true"
+            if [[ -n "$INPUT_TAG" ]]; then
+              if [[ ! "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+                echo "ERROR: Invalid SemVer tag '${INPUT_TAG}' (expected vX.Y.Z)" >&2
+                exit 1
+              fi
+              release_tag="$INPUT_TAG"
+              create_tag="true"
+            else
+              release_tag="edge"
+            fi
+          else
+            echo "ERROR: Unsupported event '${EVENT_NAME}'" >&2
+            exit 1
+          fi
+
+          short_sha="${target_ref:0:7}"
+          if [[ "$release_tag" == "edge" ]]; then
+            is_prerelease="true"
+            make_latest="false"
+            release_name="Open Litchi edge (${short_sha})"
+          elif [[ "$release_tag" == *-* ]]; then
+            is_prerelease="true"
+            make_latest="false"
+            release_name="Open Litchi ${release_tag}"
+          else
+            is_prerelease="false"
+            make_latest="true"
+            release_name="Open Litchi ${release_tag}"
+          fi
+
+          {
+            echo "release_tag=${release_tag}"
+            echo "release_name=${release_name}"
+            echo "target_ref=${target_ref}"
+            echo "is_prerelease=${is_prerelease}"
+            echo "make_latest=${make_latest}"
+            echo "needs_verify=${needs_verify}"
+            echo "create_tag=${create_tag}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved release_tag=${release_tag} target_ref=${target_ref} prerelease=${is_prerelease} verify=${needs_verify}"
+
+  verify:
+    name: Pre-Release Verification
+    needs:
+      - resolve
+    if: needs.resolve.outputs.needs_verify == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.target_ref }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            packages/web/package-lock.json
+            packages/litchi-mcp/package-lock.json
+
+      - name: Test and build litchi-mcp
+        working-directory: packages/litchi-mcp
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Typecheck and build embedded Web UI
+        run: |
+          cd packages/web
+          npm ci
+          npm run typecheck
+          npm run build
+          cd ../..
+          mkdir -p internal/controlplane/webui/dist
+          rm -rf internal/controlplane/webui/dist/*
+          cp -R packages/web/dist/* internal/controlplane/webui/dist/
+          touch internal/controlplane/webui/dist/.gitkeep
+
+      - name: Run Go vet and race tests
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Validate shell scripts and embedded installer sync
+        run: |
+          set -euo pipefail
+          while IFS= read -r script; do
+            [[ -z "$script" ]] && continue
+            bash -n "$script"
+          done < <(git ls-files '*.sh')
+          if [[ -f scripts/install-node.sh && -f internal/installer/install-node.sh ]]; then
+            cmp -s scripts/install-node.sh internal/installer/install-node.sh
+          fi
+
+  publish:
+    name: Build & Publish Release
+    needs:
+      - resolve
+      - verify
+    if: >-
+      always() &&
+      needs.resolve.result == 'success' &&
+      (needs.verify.result == 'success' || needs.verify.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.target_ref }}
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            packages/web/package-lock.json
+            packages/litchi-mcp/package-lock.json
+
+      - name: Install JavaScript dependencies
+        run: |
+          (cd packages/web && npm ci)
+          (cd packages/litchi-mcp && npm ci)
+
+      - name: Build multi-platform release artifacts
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          TARGET_REF: ${{ needs.resolve.outputs.target_ref }}
+        run: |
+          set -euo pipefail
+          short_sha="$(git rev-parse --short "$TARGET_REF")"
+          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          ./scripts/package-release.sh \
+            --version "$RELEASE_TAG" \
+            --tag "$RELEASE_TAG" \
+            --commit "$short_sha" \
+            --build-date "$build_date" \
+            --out-dir dist/release \
+            --no-repo-homebrew
+
+      - name: Verify packaged artifacts and checksums
+        run: |
+          set -euo pipefail
+          for f in scripts/install.sh scripts/install-node.sh dist/release/checksums.txt dist/release/open-litchi.rb; do
+            [[ -f "$f" ]] || { echo "ERROR: Missing expected release asset: ${f}" >&2; exit 1; }
+          done
+          ruby -c dist/release/open-litchi.rb
+          (cd dist/release && sha256sum -c checksums.txt)
+
+      - name: Ensure release git tag points to target commit
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          TARGET_REF: ${{ needs.resolve.outputs.target_ref }}
+          CREATE_TAG: ${{ needs.resolve.outputs.create_tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if [[ "$RELEASE_TAG" == "edge" ]]; then
+            git tag -f edge "$TARGET_REF"
+            git push -f origin refs/tags/edge
+          elif [[ "$CREATE_TAG" == "true" ]]; then
+            if ! git rev-parse -q --verify "refs/tags/${RELEASE_TAG}" >/dev/null; then
+              git tag "$RELEASE_TAG" "$TARGET_REF"
+              git push origin "refs/tags/${RELEASE_TAG}"
+            fi
+          fi
+
+      - name: Generate release notes
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          TARGET_REF: ${{ needs.resolve.outputs.target_ref }}
+          IS_PRERELEASE: ${{ needs.resolve.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          short_sha="$(git rev-parse --short "$TARGET_REF")"
+          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          cat > dist/release-notes.md <<EOF
+          ## Open Litchi \`${RELEASE_TAG}\`
+
+          - **Commit:** \`${short_sha}\` (\`${TARGET_REF}\`)
+          - **Built:** ${build_date}
+          EOF
+
+          if [[ "$RELEASE_TAG" == "edge" ]]; then
+            cat >> dist/release-notes.md <<'EOF'
+          - **Channel:** Rolling pre-release published automatically after green CI on `main`.
+          EOF
+          fi
+
+          cat >> dist/release-notes.md <<EOF
+
+          ### Install Control Tower (macOS / Linux)
+
+          \`\`\`bash
+          curl -fsSL https://github.com/prometeucorp/open-litchi/releases/download/${RELEASE_TAG}/install.sh | sh -s -- --version ${RELEASE_TAG}
+          \`\`\`
+          EOF
+
+          if [[ "$IS_PRERELEASE" == "false" ]]; then
+            cat >> dist/release-notes.md <<'EOF'
+
+          Or via Homebrew:
+
+          ```bash
+          brew install prometeucorp/tap/open-litchi
+          brew services start open-litchi
+          ```
+          EOF
+          fi
+
+          cat >> dist/release-notes.md <<'EOF'
+
+          ### Add a Homelab / VPS Node
+
+          Open the Control Tower UI (`http://127.0.0.1:8090`) and go to **Frota -> + Adicionar Node** to provision a Linux KVM host via 1-click SSH or a Zero-NAT `curl | bash` join command.
+
+          ### Verify Downloads
+
+          ```bash
+          sha256sum -c checksums.txt --ignore-missing
+          # macOS:
+          shasum -a 256 -c checksums.txt --ignore-missing
+          ```
+          EOF
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.resolve.outputs.release_tag }}
+          target_commitish: ${{ needs.resolve.outputs.target_ref }}
+          name: ${{ needs.resolve.outputs.release_name }}
+          body_path: dist/release-notes.md
+          generate_release_notes: ${{ needs.resolve.outputs.release_tag != 'edge' }}
+          prerelease: ${{ needs.resolve.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ needs.resolve.outputs.make_latest }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/release/*.tar.gz
+            dist/release/checksums.txt
+            dist/release/open-litchi.rb
+            scripts/install.sh
+            scripts/install-node.sh
+
+      - name: Update Homebrew Tap (prometeucorp/homebrew-tap)
+        if: needs.resolve.outputs.is_prerelease == 'false' && env.HOMEBREW_TAP_TOKEN != ''
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          tap_dir="$(mktemp -d)"
+          trap 'rm -rf "$tap_dir"' EXIT
+
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=${auth_header}" \
+            clone --depth 1 https://github.com/prometeucorp/homebrew-tap.git "$tap_dir"
+
+          mkdir -p "${tap_dir}/Formula"
+          cp dist/release/open-litchi.rb "${tap_dir}/Formula/open-litchi.rb"
+
+          cd "$tap_dir"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add Formula/open-litchi.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew formula unchanged; skipping tap push."
+            exit 0
+          fi
+
+          git commit -m "open-litchi ${RELEASE_TAG}"
+          git -c "http.https://github.com/.extraheader=${auth_header}" push origin HEAD
+
+  build-base-image:
+    name: Build Prebuilt Base VM Image
+    needs:
+      - resolve
+      - publish
+    if: >-
+      needs.publish.result == 'success' &&
+      startsWith(needs.resolve.outputs.release_tag, 'v')
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build-base-image.yml
+    with:
+      release_tag: ${{ needs.resolve.outputs.release_tag }}

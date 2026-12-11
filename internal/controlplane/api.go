@@ -16,10 +16,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
+	"github.com/google/uuid"
 	"github.com/prometeucorp/open-litchi/internal/blueprint"
 	"github.com/prometeucorp/open-litchi/internal/protocol"
 	"github.com/prometeucorp/open-litchi/internal/store"
-	"github.com/google/uuid"
+	"github.com/prometeucorp/open-litchi/internal/version"
 )
 
 const (
@@ -78,7 +79,11 @@ type sessionDetailResponse struct {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"version": version.Version,
+		"commit":  version.Commit,
+	})
 }
 
 func (s *Server) handleAPINotFound(w http.ResponseWriter, r *http.Request) {

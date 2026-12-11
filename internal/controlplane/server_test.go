@@ -179,9 +179,13 @@ func TestHealthWebUIAndAuthMiddleware(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("health status = %d, want 200", resp.StatusCode)
 	}
-	var health map[string]bool
-	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil || !health["ok"] {
-		t.Fatalf("unexpected health response: %v %v", health, err)
+	var health struct {
+		OK      bool   `json:"ok"`
+		Version string `json:"version"`
+		Commit  string `json:"commit"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&health); err != nil || !health.OK || health.Version == "" || health.Commit == "" {
+		t.Fatalf("unexpected health response: %+v %v", health, err)
 	}
 
 	// Root Web UI and SPA routes return HTML without auth; .gitkeep is never leaked.

@@ -10,17 +10,19 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/google/uuid"
+	"github.com/hashicorp/yamux"
 	"github.com/prometeucorp/open-litchi/internal/blueprint"
 	"github.com/prometeucorp/open-litchi/internal/protocol"
 	"github.com/prometeucorp/open-litchi/internal/sandbox"
-	"github.com/google/uuid"
-	"github.com/hashicorp/yamux"
+	"github.com/prometeucorp/open-litchi/internal/version"
 )
 
 const (
@@ -51,6 +53,7 @@ type Config struct {
 	GitAuthMode        string
 	GHBin              string
 	HeartbeatInterval  time.Duration
+	UpdateHooks        SelfUpdateHooks
 }
 
 // Daemon maintains the outbound tunnel to the Control Plane and manages
@@ -62,12 +65,20 @@ type Daemon struct {
 	runMu  sync.RWMutex
 	runCtx context.Context
 
-	connMu  sync.RWMutex
-	srvMux  *yamux.Session
-	srvRPC  *protocol.RPCConn
+	connMu sync.RWMutex
+	srvMux *yamux.Session
+	srvRPC *protocol.RPCConn
 
 	sessionsMu sync.RWMutex
 	sessions   map[string]*activeSession
+
+	baseImgMu        sync.Mutex
+	baseImgCheckedAt time.Time
+	baseImgReady     bool
+
+	updateMu        sync.Mutex
+	selfUpdating    bool
+	baseImgUpdating bool
 }
 
 type activeSession struct {
@@ -456,6 +467,8 @@ func (d *Daemon) registerServerRPCHandlers(rpcConn *protocol.RPCConn) {
 	rpcConn.Handle("node.session.destroy", d.handleSessionDestroy)
 	rpcConn.Handle("node.snapshot.build", d.handleSnapshotBuild)
 	rpcConn.Handle("node.snapshot.delete", d.handleSnapshotDelete)
+	rpcConn.Handle("node.self_update", d.handleSelfUpdate)
+	rpcConn.Handle("node.update_base_image", d.handleUpdateBaseImage)
 }
 
 func (d *Daemon) collectCapabilities(ctx context.Context, managed []string) protocol.NodeCapabilities {
@@ -471,7 +484,54 @@ func (d *Daemon) collectCapabilities(ctx context.Context, managed []string) prot
 	activeCount := len(d.sessions)
 	d.sessionsMu.RUnlock()
 
-	return CollectHostCapabilities(ctx, d.cfg.Driver, activeCount, managed)
+	caps := CollectHostCapabilities(ctx, d.cfg.Driver, activeCount, managed)
+	caps.Version = version.Version
+	caps.BaseImageName = d.cfg.BaseImageVM
+	caps.BaseImageReady = d.isBaseImageReady(ctx)
+	return caps
+}
+
+func (d *Daemon) isBaseImageReady(ctx context.Context) bool {
+	if d.cfg.Driver != nil && d.cfg.Driver.Name() == "mock" {
+		return true
+	}
+
+	const cacheTTL = 30 * time.Second
+	d.baseImgMu.Lock()
+	if !d.baseImgCheckedAt.IsZero() && time.Since(d.baseImgCheckedAt) < cacheTTL {
+		ready := d.baseImgReady
+		d.baseImgMu.Unlock()
+		return ready
+	}
+	d.baseImgMu.Unlock()
+
+	alias := d.cfg.BaseImageVM
+	if alias == "" {
+		alias = defaultBaseImageVM
+	}
+
+	hooks := d.effectiveUpdateHooks()
+	var ready bool
+	if hooks.BaseImageCheckFn != nil {
+		ready = hooks.BaseImageCheckFn(ctx, alias)
+	} else {
+		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := exec.CommandContext(checkCtx, hooks.IncusBin, "image", "info", alias).Run()
+		cancel()
+		ready = err == nil
+	}
+
+	d.baseImgMu.Lock()
+	d.baseImgReady = ready
+	d.baseImgCheckedAt = time.Now()
+	d.baseImgMu.Unlock()
+	return ready
+}
+
+func (d *Daemon) invalidateBaseImageCache() {
+	d.baseImgMu.Lock()
+	d.baseImgCheckedAt = time.Time{}
+	d.baseImgMu.Unlock()
 }
 
 func (d *Daemon) reconcileManagedInstances(ctx context.Context) []string {

@@ -38,6 +38,7 @@ import type {
   Preview,
   Project,
   SecretMeta,
+  ServerInfo,
   Session,
   SessionDiffResponse,
   SessionEvent,
@@ -61,6 +62,7 @@ import {
   sortSessionsATC,
   triggerBadgeLabel,
 } from './lib/format';
+import { AddNodeModal } from './components/AddNodeModal';
 import { ArtifactLightbox, type LightboxImage } from './components/ArtifactLightbox';
 import { AuthModal } from './components/AuthModal';
 import { AutomationsView } from './components/AutomationsView';
@@ -87,6 +89,7 @@ export function App() {
   const [secrets, setSecrets] = useState<SecretMeta[]>([]);
   const [automations, setAutomations] = useState<Automation[]>([]);
   const [notifications, setNotifications] = useState<NotificationChannel[]>([]);
+  const [serverInfo, setServerInfo] = useState<ServerInfo | null>(null);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
 
   // Active session live details
@@ -107,6 +110,7 @@ export function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [newSessionOpen, setNewSessionOpen] = useState(false);
   const [newSessionInitialProject, setNewSessionInitialProject] = useState<Project | null>(null);
+  const [addNodeOpen, setAddNodeOpen] = useState(false);
   const [prModalOpen, setPrModalOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authRequired, setAuthRequired] = useState(false);
@@ -199,6 +203,22 @@ export function App() {
     },
     [handleApiError],
   );
+
+  const fetchServerInfo = useCallback(async () => {
+    try {
+      const info = await api.getServerInfo();
+      setServerInfo(info);
+    } catch (err) {
+      if (err instanceof APIError && err.status === 401) {
+        handleApiError(err, true);
+      }
+    }
+  }, [handleApiError]);
+
+  // Fetch server info once on load and whenever auth token status changes
+  useEffect(() => {
+    void fetchServerInfo();
+  }, [fetchServerInfo, hasAuthToken]);
 
   // Initial fetch + background polling every 4s
   useEffect(() => {
@@ -651,9 +671,10 @@ export function App() {
     setAuthModalOpen(false);
     setAuthRequired(false);
     setBannerError(null);
+    void fetchServerInfo();
     void fetchCoreData(false);
     void fetchM3Data(true);
-  }, [fetchCoreData, fetchM3Data]);
+  }, [fetchServerInfo, fetchCoreData, fetchM3Data]);
 
   const showSessionWorkspace = activeView === 'sessions' && currentSession !== null;
   const currentSessionState = currentSession?.state as string | undefined;
@@ -685,6 +706,7 @@ export function App() {
         automations={automations}
         sessions={sessions}
         selectedSessionId={selectedSessionId}
+        serverInfo={serverInfo}
         nowMs={nowMs}
         mobileOpen={mobileMenuOpen}
         hasAuthToken={hasAuthToken}
@@ -1149,6 +1171,7 @@ export function App() {
           <FleetModal
             nodes={nodes}
             sessions={sessions}
+            serverInfo={serverInfo}
             nowMs={nowMs}
             refreshing={refreshingFleet}
             onRefresh={() => void handleManualFleetRefresh()}
@@ -1156,6 +1179,7 @@ export function App() {
               setNewSessionInitialProject(null);
               setNewSessionOpen(true);
             }}
+            onOpenAddNode={() => setAddNodeOpen(true)}
             onSelectSession={(id) => {
               setSelectedSessionId(id);
               setActiveView('sessions');
@@ -1176,6 +1200,16 @@ export function App() {
         }}
         onCreateProject={handleCreateProject}
         onCreateSession={handleCreateSession}
+      />
+
+      <AddNodeModal
+        open={addNodeOpen}
+        nodes={nodes}
+        nowMs={nowMs}
+        initialServerInfo={serverInfo}
+        onClose={() => setAddNodeOpen(false)}
+        onRefreshFleet={() => void fetchCoreData(true)}
+        onServerInfoLoaded={(info) => setServerInfo(info)}
       />
 
       <CreatePRModal

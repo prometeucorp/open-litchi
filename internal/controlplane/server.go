@@ -17,7 +17,9 @@ import (
 type Config struct {
 	Store               *store.Store
 	DataDir             string
+	ListenAddr          string
 	NodeToken           string
+	AllowUnauthNodes    bool
 	AuthToken           string
 	MasterKey           string
 	PublicURL           string
@@ -34,14 +36,16 @@ type Config struct {
 // tunnel hub, scheduler, vault, LLM proxy, automations, notifications, proxies,
 // and embedded Web UI.
 type Server struct {
-	cfg      Config
-	store    *store.Store
-	broker   *Broker
-	hub      *NodeHub
-	vault    *Vault
-	notifier *Notifier
-	llmProxy *LLMProxy
-	mux      *http.ServeMux
+	cfg       Config
+	store     *store.Store
+	broker    *Broker
+	hub       *NodeHub
+	vault     *Vault
+	notifier  *Notifier
+	llmProxy  *LLMProxy
+	sshProv   *SSHProvisioner
+	discovery discoveryHooks
+	mux       *http.ServeMux
 
 	activityMu   sync.RWMutex
 	lastActivity map[string]time.Time
@@ -57,6 +61,7 @@ func New(cfg Config) *Server {
 	ctx, cancel := context.WithCancel(context.Background())
 	broker := NewBroker()
 	hub := NewNodeHub(cfg.Store, broker, cfg.NodeToken)
+	hub.SetAllowUnauthNodes(cfg.AllowUnauthNodes)
 
 	vault, err := NewVault(cfg.Store, cfg.DataDir, cfg.MasterKey)
 	if err != nil {
@@ -70,6 +75,7 @@ func New(cfg Config) *Server {
 		broker:       broker,
 		hub:          hub,
 		vault:        vault,
+		discovery:    defaultDiscoveryHooks(),
 		mux:          http.NewServeMux(),
 		lastActivity: make(map[string]time.Time),
 		ctx:          ctx,
@@ -77,6 +83,7 @@ func New(cfg Config) *Server {
 	}
 	s.notifier = NewNotifier(s)
 	s.llmProxy = NewLLMProxy(s, cfg.AnthropicUpstream, cfg.OpenAIUpstream)
+	s.sshProv = NewSSHProvisioner(s)
 
 	hub.onLLMProxyConn = s.llmProxy.HandleStream
 	hub.onStateNotify = func(sess *store.Session, state protocol.SessionState, reason string) {
@@ -114,13 +121,24 @@ func New(cfg Config) *Server {
 func (s *Server) registerRoutes() {
 	// Unauthenticated / dedicated-auth endpoints.
 	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	s.mux.HandleFunc("GET /install/node.sh", s.handleInstallNodeScript)
+	s.mux.HandleFunc("POST /api/v1/nodes/enroll", s.handleEnrollNode)
 	s.mux.HandleFunc("GET /ws/node", s.hub.HandleNodeWS)
 	s.mux.HandleFunc("POST /api/v1/webhooks/github", s.handleGitHubWebhook)
 	s.mux.HandleFunc("POST /api/v1/webhooks/{automation_id}", s.handleAutomationWebhook)
 	s.mux.Handle("/llm-proxy/", s.llmProxy)
 
 	// Operator REST API (protected by optional AuthToken).
+	s.mux.Handle("GET /api/v1/server/info", s.requireAuth(http.HandlerFunc(s.handleServerInfo)))
 	s.mux.Handle("GET /api/v1/nodes", s.requireAuth(http.HandlerFunc(s.handleListNodes)))
+	s.mux.Handle("GET /api/v1/nodes/enrollments", s.requireAuth(http.HandlerFunc(s.handleListNodeEnrollments)))
+	s.mux.Handle("POST /api/v1/nodes/enrollments", s.requireAuth(http.HandlerFunc(s.handleCreateNodeEnrollment)))
+	s.mux.Handle("POST /api/v1/nodes/provision-ssh", s.requireAuth(http.HandlerFunc(s.handleStartSSHProvision)))
+	s.mux.Handle("GET /api/v1/nodes/provision-ssh/{job_id}", s.requireAuth(http.HandlerFunc(s.handleGetSSHProvisionJob)))
+	s.mux.Handle("GET /api/v1/nodes/provision-ssh/{job_id}/stream", s.requireStreamAuth(http.HandlerFunc(s.handleStreamSSHProvisionJob)))
+	s.mux.Handle("DELETE /api/v1/nodes/{id}", s.requireAuth(http.HandlerFunc(s.handleDeleteNode)))
+	s.mux.Handle("POST /api/v1/nodes/{id}/update", s.requireAuth(http.HandlerFunc(s.handleNodeSelfUpdate)))
+	s.mux.Handle("POST /api/v1/nodes/{id}/update-base-image", s.requireAuth(http.HandlerFunc(s.handleNodeUpdateBaseImage)))
 
 	s.mux.Handle("GET /api/v1/projects", s.requireAuth(http.HandlerFunc(s.handleListProjects)))
 	s.mux.Handle("POST /api/v1/projects", s.requireAuth(http.HandlerFunc(s.handleCreateProject)))
@@ -257,6 +275,25 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.isOperatorAuthorized(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+	})
+}
+
+// requireStreamAuth authorizes SSE endpoints where browser EventSource cannot
+// attach custom Authorization headers (accepting Bearer, cookie, or ?token=).
+func (s *Server) requireStreamAuth(next http.Handler) http.Handler {
+	if s.cfg.AuthToken == "" {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.isOperatorAuthorized(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if tok := r.URL.Query().Get("token"); tok != "" && constantTimeEqual(tok, s.cfg.AuthToken) {
 			next.ServeHTTP(w, r)
 			return
 		}

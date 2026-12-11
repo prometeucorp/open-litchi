@@ -13,6 +13,7 @@ import (
 
 	"github.com/prometeucorp/open-litchi/internal/protocol"
 	"github.com/prometeucorp/open-litchi/internal/sandbox"
+	"github.com/prometeucorp/open-litchi/internal/version"
 )
 
 // CollectHostCapabilities gathers host OS/CPU/RAM/disk metrics and merges
@@ -24,6 +25,7 @@ func CollectHostCapabilities(ctx context.Context, driver sandbox.Driver, activeS
 	caps := protocol.NodeCapabilities{
 		OS:              runtime.GOOS,
 		Arch:            runtime.GOARCH,
+		Version:         version.Version,
 		CPUCores:        runtime.NumCPU(),
 		MemoryTotalMB:   totalMB,
 		MemoryFreeMB:    freeMB,
@@ -46,7 +48,7 @@ func CollectHostCapabilities(ctx context.Context, driver sandbox.Driver, activeS
 				caps.OS = driverCaps.OS
 			}
 			if driverCaps.Arch != "" {
-				caps.Arch = driverCaps.Arch
+				caps.Arch = normalizeArch(driverCaps.Arch)
 			}
 			if driverCaps.CPUCores > 0 {
 				caps.CPUCores = driverCaps.CPUCores
@@ -71,6 +73,19 @@ func CollectHostCapabilities(ctx context.Context, driver sandbox.Driver, activeS
 		caps.ManagedInstance = append([]string(nil), managed...)
 	}
 	return caps
+}
+
+func normalizeArch(arch string) string {
+	switch strings.ToLower(strings.TrimSpace(arch)) {
+	case "x86_64", "amd64":
+		return "amd64"
+	case "aarch64", "arm64":
+		return "arm64"
+	case "":
+		return runtime.GOARCH
+	default:
+		return strings.ToLower(strings.TrimSpace(arch))
+	}
 }
 
 func hostDiskFreeGB(path string) int64 {

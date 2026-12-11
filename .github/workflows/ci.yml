@@ -1,0 +1,199 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  go-test:
+    name: Go Vet & Race Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js (for embedded Web UI)
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: packages/web/package-lock.json
+
+      - name: Build embedded Web UI
+        run: |
+          cd packages/web
+          npm ci
+          npm run build
+          cd ../..
+          mkdir -p internal/controlplane/webui/dist
+          rm -rf internal/controlplane/webui/dist/*
+          cp -R packages/web/dist/* internal/controlplane/webui/dist/
+          touch internal/controlplane/webui/dist/.gitkeep
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run Go test suite with race detector
+        run: go test -race -count=1 ./...
+
+      - name: Verify Go binaries compile
+        run: |
+          go build ./cmd/litchi-server
+          go build ./cmd/litchi-node
+          go build ./cmd/litchi-vm-agent
+
+  mcp-test:
+    name: MCP Server Tests & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: packages/litchi-mcp/package-lock.json
+
+      - name: Install, test, and build litchi-mcp
+        working-directory: packages/litchi-mcp
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+  web-build:
+    name: Web UI Typecheck & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: packages/web/package-lock.json
+
+      - name: Install, typecheck, and build packages/web
+        working-directory: packages/web
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+
+  scripts-and-hygiene:
+    name: Shell Scripts & Repository Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Validate shell script syntax (bash -n)
+        run: |
+          set -euo pipefail
+          count=0
+          while IFS= read -r script; do
+            [[ -z "$script" ]] && continue
+            echo "Checking syntax: ${script}"
+            bash -n "$script"
+            count=$((count + 1))
+          done < <(git ls-files '*.sh')
+          echo "Validated ${count} shell script(s)."
+
+      - name: Verify embedded node installer sync
+        run: |
+          set -euo pipefail
+          a="scripts/install-node.sh"
+          b="internal/installer/install-node.sh"
+          if [[ -f "$a" && -f "$b" ]]; then
+            if ! cmp -s "$a" "$b"; then
+              echo "ERROR: ${a} and ${b} differ! Keep them byte-for-byte identical." >&2
+              diff -u "$a" "$b" || true
+              exit 1
+            fi
+            echo "Verified ${a} matches ${b} byte-for-byte."
+          elif [[ -f "$a" || -f "$b" ]]; then
+            echo "ERROR: Only one of ${a} / ${b} exists; both must be present and identical." >&2
+            exit 1
+          else
+            echo "Installer scripts not present yet; skipping sync check."
+          fi
+
+      - name: Validate Homebrew formula template syntax
+        run: |
+          if [[ -f packaging/homebrew/open-litchi.rb.tmpl ]]; then
+            ruby -c packaging/homebrew/open-litchi.rb.tmpl
+          fi
+
+      - name: Secret and tracked-artifact hygiene scan
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          files = subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8").split("\0")
+          files = [f for f in files if f]
+
+          forbidden_filenames = re.compile(
+              r"(^|/)(\.env(\.(?!example$)[^/]+)?|master\.key|.*\.(db|sqlite|sqlite3|pem|key))$"
+          )
+          # Real credential patterns (avoiding short synthetic placeholders in unit tests)
+          secret_patterns = [
+              ("Private key block", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----")),
+              ("Anthropic API key", re.compile(r"sk-ant-api03-[A-Za-z0-9_-]{32,}")),
+              ("Anthropic OAuth token", re.compile(r"sk-ant-oat01-[A-Za-z0-9_-]{32,}")),
+              ("OpenAI project key", re.compile(r"sk-proj-[A-Za-z0-9_-]{32,}")),
+              ("GitHub classic token", re.compile(r"gh[pousr]_[A-Za-z0-9]{36}")),
+              ("GitHub fine-grained PAT", re.compile(r"github_pat_[A-Za-z0-9_]{30,}")),
+              ("AWS access key ID", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+              ("Slack webhook URL", re.compile(r"https://hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+")),
+              ("Discord webhook URL", re.compile(r"https://discord(?:app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]{20,}")),
+          ]
+
+          failures = []
+          for rel in files:
+              if forbidden_filenames.search(rel):
+                  failures.append(f"Forbidden tracked file: {rel}")
+                  continue
+              p = pathlib.Path(rel)
+              try:
+                  raw = p.read_bytes()
+              except OSError:
+                  continue
+              if b"\x00" in raw[:8192]:
+                  continue
+              text = raw.decode("utf-8", errors="ignore")
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  for label, pat in secret_patterns:
+                      if pat.search(line):
+                          failures.append(f"Potential secret ({label}) in {rel}:{lineno}")
+
+          if failures:
+              print("Hygiene scan failed:", file=sys.stderr)
+              for item in failures:
+                  print(f"  - {item}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Hygiene scan passed across {len(files)} tracked file(s).")
+          PY

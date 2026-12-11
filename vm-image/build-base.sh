@@ -14,6 +14,7 @@ VM_AGENT_BIN="${REPO_ROOT}/dist/linux-amd64/litchi-vm-agent"
 MCP_DIR="${REPO_ROOT}/packages/litchi-mcp"
 PROFILE=""
 STORAGE_POOL=""
+EXPORT_DIR=""
 KEEP_BUILDER=0
 
 usage() {
@@ -35,6 +36,8 @@ Options:
   --source-image <image>     Source Incus image (default: images:ubuntu/24.04/cloud)
   --profile <name>           Optional Incus profile for the temporary builder
   --storage <pool>           Optional Incus storage pool for the temporary builder
+  --export-dir <dir>         Optional directory to export the published Incus image
+                             (alias: --export) for release packaging
   --keep-builder             Keep builder instance on failure for debugging
   -h, --help                 Show this help message
 EOF
@@ -84,6 +87,11 @@ while [[ $# -gt 0 ]]; do
     --storage)
       [[ $# -ge 2 ]] || die "--storage requires an argument"
       STORAGE_POOL="$2"
+      shift 2
+      ;;
+    --export-dir|--export)
+      [[ $# -ge 2 ]] || die "$1 requires an argument"
+      EXPORT_DIR="$2"
       shift 2
       ;;
     --keep-builder)
@@ -440,3 +448,13 @@ incus delete "$BUILDER"
 
 log "Published image successfully:"
 incus image list "$ALIAS"
+
+if [[ -n "$EXPORT_DIR" ]]; then
+  mkdir -p "$EXPORT_DIR"
+  export_prefix="${EXPORT_DIR%/}/${ALIAS}"
+  log "Exporting published image '${ALIAS}' to '${EXPORT_DIR}'..."
+  rm -f "${export_prefix}"* 2>/dev/null || true
+  incus image export "$ALIAS" "$export_prefix" </dev/null
+  log "Exported image artifact(s):"
+  ls -lh "${export_prefix}"*
+fi

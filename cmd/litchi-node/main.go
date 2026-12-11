@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -15,6 +16,7 @@ import (
 	"github.com/prometeucorp/open-litchi/internal/sandbox"
 	"github.com/prometeucorp/open-litchi/internal/sandbox/incus"
 	"github.com/prometeucorp/open-litchi/internal/sandbox/mock"
+	"github.com/prometeucorp/open-litchi/internal/version"
 )
 
 func main() {
@@ -25,9 +27,14 @@ func main() {
 		defaultHost = "litchi-node"
 	}
 
-	serverURL := flag.String("server-url", envOrDefault("LITCHI_SERVER_URL", "ws://127.0.0.1:8090/ws/node"), "Control plane node WebSocket URL")
+	showVersion := flag.Bool("version", false, "Print version information and exit")
+	enrollMode := flag.Bool("enroll", false, "Enroll this node with Control Tower using --join-token, write --env-out, and exit")
+	joinToken := flag.String("join-token", os.Getenv("LITCHI_JOIN_TOKEN"), "One-time enrollment join token (used with --enroll)")
+	envOut := flag.String("env-out", envOrDefault("LITCHI_ENV_OUT", "/etc/litchi/node.env"), "Output path for generated node env file (used with --enroll)")
+
+	serverURL := flag.String("server-url", envOrDefault("LITCHI_SERVER_URL", "ws://127.0.0.1:8090/ws/node"), "Control plane node WebSocket or HTTP base URL")
 	nodeID := flag.String("node-id", os.Getenv("LITCHI_NODE_ID"), "Stable node ID (defaults to sanitized node-name)")
-	nodeName := flag.String("node-name", envOrDefault("LITCHI_NODE_NAME", defaultHost), "Human-readable node name")
+	nodeName := flag.String("node-name", os.Getenv("LITCHI_NODE_NAME"), "Human-readable node name (defaults to hostname)")
 	nodeToken := flag.String("node-token", os.Getenv("LITCHI_NODE_TOKEN"), "Bearer token authenticating this node to the control plane")
 	tagsFlag := flag.String("tags", os.Getenv("LITCHI_NODE_TAGS"), "Comma-separated node tags (e.g. homelab,kvm)")
 	driverName := flag.String("driver", envOrDefault("LITCHI_DRIVER", "incus"), "Sandbox driver: incus or mock")
@@ -46,6 +53,38 @@ func main() {
 	heartbeatInterval := flag.Duration("heartbeat-interval", envDurationOrDefault("LITCHI_HEARTBEAT_INTERVAL", 15*time.Second), "Node heartbeat interval")
 
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(version.String())
+		os.Exit(0)
+	}
+
+	tags := parseCSV(*tagsFlag)
+
+	if *enrollMode {
+		enrollCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		res, err := node.Enroll(enrollCtx, node.EnrollConfig{
+			ServerURL:   *serverURL,
+			JoinToken:   *joinToken,
+			NodeName:    *nodeName,
+			Tags:        tags,
+			Driver:      *driverName,
+			Profile:     *profile,
+			BaseImageVM: *baseImageVM,
+			EnvOutPath:  *envOut,
+		})
+		if err != nil {
+			logger.Fatalf("enrollment failed: %v", err)
+		}
+		logger.Printf("enrolled node id=%s name=%s env=%s", res.NodeID, res.NodeName, res.EnvOutPath)
+		os.Exit(0)
+	}
+
+	effectiveNodeName := strings.TrimSpace(*nodeName)
+	if effectiveNodeName == "" {
+		effectiveNodeName = defaultHost
+	}
 
 	if err := node.ValidateAuthMode(*claudeAuthMode); err != nil {
 		logger.Fatalf("invalid configuration: %v", err)
@@ -73,12 +112,10 @@ func main() {
 		logger.Fatalf("unsupported --driver %q (expected incus or mock)", *driverName)
 	}
 
-	tags := parseCSV(*tagsFlag)
-
 	daemon := node.New(node.Config{
 		ServerURL:          *serverURL,
 		NodeID:             *nodeID,
-		NodeName:           *nodeName,
+		NodeName:           effectiveNodeName,
 		NodeToken:          *nodeToken,
 		Tags:               tags,
 		Driver:             drv,
@@ -95,8 +132,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	logger.Printf("starting litchi-node name=%s driver=%s server=%s auth_mode=%s git_auth_mode=%s",
-		*nodeName, drv.Name(), *serverURL, *claudeAuthMode, *gitAuthMode)
+	logger.Printf("starting litchi-node %s name=%s driver=%s server=%s auth_mode=%s git_auth_mode=%s",
+		version.Version, effectiveNodeName, drv.Name(), *serverURL, *claudeAuthMode, *gitAuthMode)
 
 	if err := daemon.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		logger.Fatalf("node daemon exited with error: %v", err)

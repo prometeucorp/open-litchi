@@ -69,7 +69,10 @@ type PTYControlMessage struct {
 type NodeCapabilities struct {
 	Driver          string   `json:"driver"` // "incus" | "mock"
 	OS              string   `json:"os"`
-	Arch            string   `json:"arch"`
+	Arch            string   `json:"arch,omitempty"`
+	Version         string   `json:"version,omitempty"`
+	BaseImageReady  bool     `json:"base_image_ready,omitempty"`
+	BaseImageName   string   `json:"base_image_name,omitempty"`
 	CPUCores        int      `json:"cpu_cores"`
 	MemoryTotalMB   int64    `json:"memory_total_mb"`
 	MemoryFreeMB    int64    `json:"memory_free_mb"`

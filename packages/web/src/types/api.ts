@@ -33,6 +33,9 @@ export interface NodeCapabilities {
   driver: string;
   os?: string;
   arch?: string;
+  version?: string;
+  base_image_ready?: boolean;
+  base_image_name?: string;
   cpu_cores: number;
   memory_total_mb: number;
   memory_free_mb: number;
@@ -287,6 +290,93 @@ export interface CreateNotificationRequest {
   config: Record<string, unknown>;
   events: string[];
   enabled?: boolean;
+}
+
+export interface RecommendedURL {
+  label: string;
+  http_url: string;
+  ws_url: string;
+}
+
+export interface ServerInfo {
+  version: string;
+  commit: string;
+  build_date: string;
+  listen_addr: string;
+  is_loopback_only: boolean;
+  public_url?: string;
+  tailscale_dns?: string;
+  tailscale_ip?: string;
+  lan_ips?: string[];
+  recommended_urls: RecommendedURL[];
+  github_repo: string;
+  ssh_available: boolean;
+  ssh_hosts?: string[];
+  ssh_keys?: string[];
+}
+
+export interface CreateNodeEnrollmentRequest {
+  node_name?: string;
+  tags?: string[];
+  server_http_url: string;
+  pool_size_gb?: number;
+  skip_base_image?: boolean;
+}
+
+export interface NodeEnrollmentResponse {
+  id: string;
+  token: string;
+  node_name: string;
+  tags: string[];
+  server_http_url: string;
+  server_ws_url: string;
+  expires_at: string;
+  install_command: string;
+}
+
+export interface NodeActionResponse {
+  ok: boolean;
+  message: string;
+}
+
+export interface UpdateNodeRequest {
+  version?: string;
+}
+
+export interface UpdateNodeBaseImageRequest {
+  rebuild_locally?: boolean;
+  version?: string;
+}
+
+export interface ProvisionSSHRequest {
+  host: string;
+  user?: string;
+  port?: number;
+  identity_file?: string;
+  sudo_password?: string;
+  node_name?: string;
+  tags?: string[];
+  server_http_url: string;
+  pool_size_gb?: number;
+  skip_base_image?: boolean;
+}
+
+export interface ProvisionSSHStartResponse {
+  job_id: string;
+  enrollment_id: string;
+  status: string;
+  step: string;
+}
+
+export type SSHProvisionStatus = 'running' | 'succeeded' | 'failed';
+
+export interface SSHProvisionJob {
+  job_id: string;
+  status: SSHProvisionStatus;
+  step: string;
+  node_id?: string;
+  error?: string;
+  logs: string[];
 }
 
 export type WSEventEnvelope =

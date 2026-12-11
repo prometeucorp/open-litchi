@@ -15,7 +15,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import type { Automation, Node, Project, Session } from '../types/api';
+import type { Automation, Node, Project, ServerInfo, Session } from '../types/api';
 import {
   formatElapsed,
   formatMemMB,
@@ -35,6 +35,7 @@ interface SidebarProps {
   automations: Automation[];
   sessions: Session[];
   selectedSessionId: string | null;
+  serverInfo?: ServerInfo | null;
   nowMs: number;
   mobileOpen: boolean;
   hasAuthToken: boolean;
@@ -52,6 +53,7 @@ export function Sidebar({
   automations,
   sessions,
   selectedSessionId,
+  serverInfo,
   nowMs,
   mobileOpen,
   hasAuthToken,
@@ -370,15 +372,35 @@ export function Sidebar({
       </div>
 
       {/* Footer */}
-      <div className="flex items-center justify-between border-t border-zinc-800/80 px-3 py-2 text-[11px] text-zinc-500">
-        <span className="inline-flex items-center gap-1.5 font-mono text-[10px]">
-          <Cpu className="h-3 w-3 text-zinc-500" />
-          {sessions.length} {sessions.length === 1 ? 'sessão' : 'sessões'}
-        </span>
+      <div className="flex items-center justify-between gap-2 border-t border-zinc-800/80 px-3 py-2 text-[11px] text-zinc-500">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap font-mono text-[10px]">
+            <Cpu className="h-3 w-3 text-zinc-500" />
+            {sessions.length} {sessions.length === 1 ? 'sessão' : 'sessões'}
+          </span>
+          {serverInfo?.version && (
+            <span
+              className="truncate rounded border border-zinc-800/80 bg-zinc-900/70 px-1.5 py-0.2 font-mono text-[9.5px] text-zinc-500"
+              title={[
+                `Control Tower ${serverInfo.version}`,
+                serverInfo.commit && serverInfo.commit !== 'none'
+                  ? `commit ${serverInfo.commit.slice(0, 7)}`
+                  : '',
+                serverInfo.build_date && serverInfo.build_date !== 'unknown'
+                  ? serverInfo.build_date
+                  : '',
+              ]
+                .filter(Boolean)
+                .join(' • ')}
+            >
+              {serverInfo.version}
+            </span>
+          )}
+        </div>
         <button
           type="button"
           onClick={onOpenAuth}
-          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] transition ${
+          className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] transition ${
             hasAuthToken
               ? 'text-emerald-400 hover:bg-zinc-900'
               : 'text-zinc-500 hover:bg-zinc-900 hover:text-zinc-300'

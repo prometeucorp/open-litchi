@@ -2,6 +2,7 @@ import type {
   Automation,
   BuildSnapshotRequest,
   CreateAutomationRequest,
+  CreateNodeEnrollmentRequest,
   CreateNotificationRequest,
   CreatePRRequest,
   CreatePRResponse,
@@ -9,10 +10,16 @@ import type {
   CreateSecretRequest,
   CreateSessionRequest,
   Node,
+  NodeActionResponse,
+  NodeEnrollmentResponse,
   NotificationChannel,
   Project,
+  ProvisionSSHRequest,
+  ProvisionSSHStartResponse,
+  SSHProvisionJob,
   SecretMeta,
   SendMessageRequest,
+  ServerInfo,
   Session,
   SessionDetailResponse,
   SessionDiffResponse,
@@ -20,6 +27,8 @@ import type {
   Snapshot,
   TakeoverRequest,
   UpdateAutomationRequest,
+  UpdateNodeBaseImageRequest,
+  UpdateNodeRequest,
   UpdateProjectRequest,
 } from '../types/api';
 
@@ -110,9 +119,44 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 }
 
 export const api = {
-  health: () => request<{ ok: boolean }>('/api/v1/health'),
+  health: () => request<{ ok: boolean; version?: string; commit?: string }>('/api/v1/health'),
+
+  getServerInfo: () => request<ServerInfo>('/api/v1/server/info'),
 
   listNodes: () => request<Node[]>('/api/v1/nodes'),
+
+  createNodeEnrollment: (body: CreateNodeEnrollmentRequest) =>
+    request<NodeEnrollmentResponse>('/api/v1/nodes/enrollments', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  deleteNode: (id: string, force = false) =>
+    request<{ ok: boolean }>(
+      `/api/v1/nodes/${encodeURIComponent(id)}${force ? '?force=true' : ''}`,
+      { method: 'DELETE' },
+    ),
+
+  updateNode: (id: string, body: UpdateNodeRequest = {}) =>
+    request<NodeActionResponse>(`/api/v1/nodes/${encodeURIComponent(id)}/update`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  updateNodeBaseImage: (id: string, body: UpdateNodeBaseImageRequest = {}) =>
+    request<NodeActionResponse>(`/api/v1/nodes/${encodeURIComponent(id)}/update-base-image`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  provisionSSH: (body: ProvisionSSHRequest) =>
+    request<ProvisionSSHStartResponse>('/api/v1/nodes/provision-ssh', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  getSSHProvisionJob: (jobId: string) =>
+    request<SSHProvisionJob>(`/api/v1/nodes/provision-ssh/${encodeURIComponent(jobId)}`),
 
   listProjects: () => request<Project[]>('/api/v1/projects'),
 
@@ -275,4 +319,9 @@ export function buildTerminalWsUrl(sessionId: string, cols: number, rows: number
 
 export function buildVncWsUrl(sessionId: string): string {
   return `${wsOrigin()}/ws/sessions/${encodeURIComponent(sessionId)}/vnc`;
+}
+
+export function buildSSHProvisionStreamUrl(jobId: string): string {
+  syncAuthCookie();
+  return `/api/v1/nodes/provision-ssh/${encodeURIComponent(jobId)}/stream`;
 }

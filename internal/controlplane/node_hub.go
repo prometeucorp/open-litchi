@@ -2,8 +2,10 @@ package controlplane
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,9 +47,10 @@ type nodeConn struct {
 
 // NodeHub manages outbound WebSocket + yamux tunnels from litchi-node daemons.
 type NodeHub struct {
-	store     *store.Store
-	broker    *Broker
-	nodeToken string
+	store            *store.Store
+	broker           *Broker
+	nodeToken        string
+	allowUnauthNodes bool
 
 	onStateNotify   func(sess *store.Session, state protocol.SessionState, reason string)
 	onLLMProxyConn  func(ctx context.Context, hdr protocol.StreamHeader, conn net.Conn)
@@ -75,6 +78,15 @@ func NewNodeHub(st *store.Store, broker *Broker, nodeToken string) *NodeHub {
 	}
 }
 
+// SetAllowUnauthNodes permits unauthenticated node tunnel connections when no
+// global NodeToken is configured. Disabled by default so nodes must present
+// either the global NodeToken or an enrolled per-node credential.
+func (h *NodeHub) SetAllowUnauthNodes(allow bool) {
+	h.mu.Lock()
+	h.allowUnauthNodes = allow
+	h.mu.Unlock()
+}
+
 // Close closes all active node tunnels cleanly and waits for handlers to finish.
 func (h *NodeHub) Close() {
 	h.baseCancel()
@@ -96,7 +108,8 @@ func (h *NodeHub) Close() {
 
 // HandleNodeWS accepts outbound WebSocket connections from litchi-node at GET /ws/node.
 func (h *NodeHub) HandleNodeWS(w http.ResponseWriter, r *http.Request) {
-	if !h.authorizeNode(r) {
+	authedNodeID, ok := h.authorizeNode(r)
+	if !ok {
 		writeJSONError(w, http.StatusUnauthorized, "invalid node token")
 		return
 	}
@@ -175,6 +188,12 @@ func (h *NodeHub) HandleNodeWS(w http.ResponseWriter, r *http.Request) {
 			return nil, &protocol.RPCError{Code: -32602, Message: fmt.Sprintf("invalid register params: %v", err)}
 		}
 		nodeID := strings.TrimSpace(p.NodeID)
+		if authedNodeID != "" {
+			if nodeID != "" && nodeID != authedNodeID {
+				return nil, &protocol.RPCError{Code: -32001, Message: "node_id does not match authenticated node credential"}
+			}
+			nodeID = authedNodeID
+		}
 		if nodeID == "" {
 			if strings.TrimSpace(p.Name) != "" {
 				nodeID = strings.TrimSpace(p.Name)
@@ -240,8 +259,16 @@ func (h *NodeHub) HandleNodeWS(w http.ResponseWriter, r *http.Request) {
 			return nil, &protocol.RPCError{Code: -32602, Message: fmt.Sprintf("invalid heartbeat params: %v", err)}
 		}
 		nodeID := strings.TrimSpace(p.NodeID)
-		if nodeID == "" {
-			nodeID = getBoundNodeID()
+		if bound := getBoundNodeID(); bound != "" {
+			if nodeID != "" && nodeID != bound {
+				return nil, &protocol.RPCError{Code: -32001, Message: "heartbeat node_id mismatch"}
+			}
+			nodeID = bound
+		} else if authedNodeID != "" {
+			if nodeID != "" && nodeID != authedNodeID {
+				return nil, &protocol.RPCError{Code: -32001, Message: "heartbeat node_id mismatch"}
+			}
+			nodeID = authedNodeID
 		}
 		if nodeID == "" {
 			return nil, &protocol.RPCError{Code: -32000, Message: "node not registered"}
@@ -598,6 +625,48 @@ func (h *NodeHub) IsNodeOnline(nodeID string) bool {
 	return ok
 }
 
+// DisconnectNode forcibly closes an active node's yamux session and removes it
+// from the hub (e.g., on node revocation or deletion).
+func (h *NodeHub) DisconnectNode(nodeID string) {
+	h.mu.Lock()
+	nc, ok := h.nodes[nodeID]
+	if ok {
+		delete(h.nodes, nodeID)
+	}
+	h.mu.Unlock()
+	if ok && nc != nil {
+		if nc.rpc != nil {
+			_ = nc.rpc.Close()
+		}
+		if nc.ymx != nil {
+			_ = nc.ymx.Close()
+		}
+	}
+}
+
+// SelfUpdateNode invokes node.self_update on a connected node.
+func (h *NodeHub) SelfUpdateNode(ctx context.Context, nodeID, targetVersion string) (*protocol.NodeActionResponse, error) {
+	var res protocol.NodeActionResponse
+	if err := h.CallNode(ctx, nodeID, "node.self_update", protocol.NodeSelfUpdateParams{
+		Version: strings.TrimSpace(targetVersion),
+	}, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
+// UpdateNodeBaseImage invokes node.update_base_image on a connected node.
+func (h *NodeHub) UpdateNodeBaseImage(ctx context.Context, nodeID string, rebuildLocally bool, targetVersion string) (*protocol.NodeActionResponse, error) {
+	var res protocol.NodeActionResponse
+	if err := h.CallNode(ctx, nodeID, "node.update_base_image", protocol.NodeUpdateBaseImageParams{
+		RebuildLocally: rebuildLocally,
+		Version:        strings.TrimSpace(targetVersion),
+	}, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
 func (h *NodeHub) getNode(nodeID string) (*nodeConn, bool) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
@@ -605,15 +674,33 @@ func (h *NodeHub) getNode(nodeID string) (*nodeConn, bool) {
 	return nc, ok
 }
 
-func (h *NodeHub) authorizeNode(r *http.Request) bool {
-	if h.nodeToken == "" {
-		return true
+func (h *NodeHub) authorizeNode(r *http.Request) (string, bool) {
+	tok, hasBearer := parseBearerToken(r.Header.Get("Authorization"))
+	if hasBearer {
+		if h.nodeToken != "" && constantTimeEqual(tok, h.nodeToken) {
+			return "", true
+		}
+		if h.store != nil {
+			nodeID, ok, err := h.store.ValidateNodeCredential(r.Context(), sha256Hex(tok))
+			if err == nil && ok {
+				return nodeID, true
+			}
+		}
+		return "", false
 	}
-	tok, ok := parseBearerToken(r.Header.Get("Authorization"))
-	if !ok {
-		return false
+
+	h.mu.RLock()
+	allowUnauth := h.allowUnauthNodes
+	h.mu.RUnlock()
+	if h.nodeToken == "" && allowUnauth {
+		return "", true
 	}
-	return constantTimeEqual(tok, h.nodeToken)
+	return "", false
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
 }
 
 func parseBearerToken(header string) (string, bool) {

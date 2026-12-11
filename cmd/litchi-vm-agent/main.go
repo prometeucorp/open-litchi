@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/prometeucorp/open-litchi/internal/version"
 	"github.com/prometeucorp/open-litchi/internal/vmagent"
 )
 
@@ -26,6 +27,9 @@ func main() {
 		err = runDaemon(ctx, os.Args[2:])
 	case "bridge":
 		err = runBridge(ctx, os.Args[2:])
+	case "--version", "-version", "version":
+		fmt.Println(version.String())
+		return
 	case "-h", "--help", "help":
 		printUsage()
 		return
@@ -91,5 +95,6 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, `Usage:
   litchi-vm-agent daemon [--sock PATH] [--internal-addr ADDR] [--workspace DIR] [--mcp-path PATH] [--claude-bin BIN]
   litchi-vm-agent bridge [--sock PATH]
+  litchi-vm-agent --version
 `)
 }

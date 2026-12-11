@@ -1,0 +1,310 @@
+name: Build Base VM Image
+
+on:
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag to attach the prebuilt base VM image to (e.g. latest, v0.1.0, edge)"
+        required: false
+        default: "latest"
+        type: string
+  workflow_call:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag to attach the prebuilt base VM image to"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-base-vm:
+    name: Build & Publish Prebuilt Incus Base VM (linux/amd64)
+    if: >-
+      github.event_name != 'release' ||
+      startsWith(github.event.release.tag_name, 'v')
+    concurrency:
+      group: build-base-image-${{ github.event_name == 'release' && github.event.release.tag_name || (inputs.release_tag != '' && inputs.release_tag || 'latest') }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Check KVM hardware virtualization availability
+        id: check_kvm
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          if [[ ! -e /dev/kvm ]]; then
+            {
+              echo '## Base VM Image Build Skipped (No KVM)'
+              echo ''
+              echo '`/dev/kvm` is not available on this runner (`ubuntu-24.04`).'
+              echo ''
+              echo 'Homelab/VPS nodes will automatically fall back to building `litchi-base-vm` locally via `vm-image/build-base.sh`, or you can re-run this workflow on a KVM-enabled runner.'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          sudo chmod 0666 /dev/kvm || true
+          ls -la /dev/kvm
+          echo "available=true" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve target release tag
+        id: resolve
+        if: steps.check_kvm.outputs.available == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "release" && -z "$INPUT_TAG" ]]; then
+            tag="$RELEASE_EVENT_TAG"
+          elif [[ -n "$INPUT_TAG" && "$INPUT_TAG" != "latest" ]]; then
+            tag="$INPUT_TAG"
+          else
+            tag="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 20 --json tagName,isLatest \
+              --jq '([.[] | select(.isLatest == true)][0].tagName) // (.[0].tagName) // ""')"
+            [[ -n "$tag" ]] || { echo "ERROR: Could not resolve latest release tag" >&2; exit 1; }
+          fi
+
+          archive_ver="${tag#v}"
+          echo "release_tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "archive_ver=${archive_ver}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release_tag=${tag} (archive_ver=${archive_ver})"
+
+      - name: Free runner disk space
+        if: steps.check_kvm.outputs.available == 'true'
+        run: |
+          set -euo pipefail
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Install Incus, QEMU/OVMF, and zstd
+        if: steps.check_kvm.outputs.available == 'true'
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            incus \
+            incus-client \
+            qemu-system-x86 \
+            ovmf \
+            swtpm \
+            btrfs-progs \
+            zstd \
+            jq \
+            curl \
+            ca-certificates
+
+          sudo systemctl enable --now incus.socket incus.service
+          ready=0
+          for _ in $(seq 1 30); do
+            if sudo incus info >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          [[ "$ready" -eq 1 ]] || { echo "ERROR: Incus daemon failed to become ready" >&2; exit 1; }
+
+          sudo incus admin init --minimal
+          sudo incus config set images.compression_algorithm zstd
+          sudo incus info | head -n 20
+
+      - name: Download and verify litchi-vm-bundle from release
+        if: steps.check_kvm.outputs.available == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.resolve.outputs.release_tag }}
+          ARCHIVE_VER: ${{ steps.resolve.outputs.archive_ver }}
+        run: |
+          set -euo pipefail
+          bundle="litchi-vm-bundle_${ARCHIVE_VER}_linux_amd64.tar.gz"
+          work_dir="/tmp/litchi-download"
+          bundle_dir="/tmp/litchi-bundle"
+          rm -rf "$work_dir" "$bundle_dir"
+          mkdir -p "$work_dir" "$bundle_dir"
+
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir "$work_dir" \
+            --pattern "$bundle" \
+            --pattern "checksums.txt"
+
+          (
+            cd "$work_dir"
+            grep "  ${bundle}\$" checksums.txt | sha256sum -c -
+          )
+
+          tar -xzf "${work_dir}/${bundle}" -C "$bundle_dir"
+          ls -la "$bundle_dir"
+
+      - name: Build litchi-base-vm via build-base.sh
+        if: steps.check_kvm.outputs.available == 'true'
+        run: |
+          set -euo pipefail
+          sudo /tmp/litchi-bundle/vm-image/build-base.sh \
+            --mode vm \
+            --alias litchi-base-vm \
+            --vm-agent-bin /tmp/litchi-bundle/litchi-vm-agent \
+            --mcp-dir /tmp/litchi-bundle/litchi-mcp
+
+      - name: Export, compress (zstd), verify, checksum, and split if >1.9 GiB
+        id: export
+        if: steps.check_kvm.outputs.available == 'true'
+        run: |
+          set -euo pipefail
+          export_dir="/tmp/litchi-export"
+          out_dir="/tmp/litchi-out"
+          stage_dir="/tmp/litchi-unified"
+          rm -rf "$export_dir" "$out_dir" "$stage_dir"
+          mkdir -p "$export_dir" "$out_dir" "$stage_dir"
+
+          sudo incus image export litchi-base-vm "${export_dir}/litchi-base-vm"
+          sudo chown -R "$(id -u):$(id -g)" "$export_dir"
+          ls -lh "$export_dir"
+
+          out_file="${out_dir}/litchi-base-vm-linux-amd64.tar.zst"
+          shopt -s nullglob
+          exported=("${export_dir}"/litchi-base-vm*)
+          if [[ "${#exported[@]}" -eq 0 ]]; then
+            echo "ERROR: incus image export produced no files" >&2
+            exit 1
+          elif [[ "${#exported[@]}" -eq 1 ]]; then
+            src="${exported[0]}"
+            case "$src" in
+              *.tar.zst)
+                mv "$src" "$out_file"
+                ;;
+              *.tar.gz|*.tgz)
+                gzip -dc "$src" | zstd -T0 -9 -o "$out_file"
+                ;;
+              *.tar.xz)
+                xz -dc "$src" | zstd -T0 -9 -o "$out_file"
+                ;;
+              *.tar)
+                zstd -T0 -9 "$src" -o "$out_file"
+                ;;
+              *)
+                echo "ERROR: Unexpected single exported artifact format: ${src}" >&2
+                exit 1
+                ;;
+            esac
+          else
+            # Split export (metadata tarball + rootfs disk): pack as unified Incus VM tarball
+            meta_tar=""
+            rootfs_img=""
+            for f in "${exported[@]}"; do
+              case "$(basename "$f")" in
+                *.tar.zst|*.tar.gz|*.tar.xz|*.tar)
+                  meta_tar="$f"
+                  ;;
+                *.qcow2|*.img|*.raw|*.root|*.squashfs|disk.*)
+                  rootfs_img="$f"
+                  ;;
+              esac
+            done
+            [[ -n "$meta_tar" && -n "$rootfs_img" ]] || {
+              echo "ERROR: Could not identify metadata tarball and rootfs image in ${export_dir}" >&2
+              exit 1
+            }
+            case "$meta_tar" in
+              *.tar.zst) zstd -dc "$meta_tar" | tar -xf - -C "$stage_dir" ;;
+              *.tar.gz)  tar -xzf "$meta_tar" -C "$stage_dir" ;;
+              *.tar.xz)  tar -xJf "$meta_tar" -C "$stage_dir" ;;
+              *.tar)     tar -xf "$meta_tar" -C "$stage_dir" ;;
+            esac
+            mv "$rootfs_img" "${stage_dir}/rootfs.img"
+            [[ -f "${stage_dir}/metadata.yaml" ]] || {
+              echo "ERROR: metadata.yaml missing from exported metadata tarball" >&2
+              exit 1
+            }
+            tar -C "$stage_dir" -cf - . | zstd -T0 -9 -o "$out_file"
+          fi
+
+          rm -rf "$export_dir" "$stage_dir"
+
+          # Self-test that the exported unified archive imports cleanly into Incus
+          sudo incus image import "$out_file" --alias litchi-base-vm-verify
+          sudo incus image delete litchi-base-vm-verify
+          sudo incus image delete litchi-base-vm || true
+
+          size_bytes="$(stat -c '%s' "$out_file")"
+          size_human="$(du -h "$out_file" | awk '{print $1}')"
+          sha256_val="$(sha256sum "$out_file" | awk '{print $1}')"
+          printf '%s  %s\n' "$sha256_val" "litchi-base-vm-linux-amd64.tar.zst" > "${out_dir}/litchi-base-vm-linux-amd64.sha256"
+
+          # GitHub Release asset limit is 2 GiB; split into <=1.8 GiB chunks if >1.9 GiB
+          max_single_bytes=2040109465
+          if [[ "$size_bytes" -gt "$max_single_bytes" ]]; then
+            echo "Image size ${size_human} (${size_bytes} bytes) exceeds 1.9 GiB; splitting into <=1.8 GiB chunks..."
+            (
+              cd "$out_dir"
+              split -b 1800M -a 2 litchi-base-vm-linux-amd64.tar.zst litchi-base-vm-linux-amd64.tar.zst.part.
+              rm -f litchi-base-vm-linux-amd64.tar.zst
+            )
+            is_split="true"
+          else
+            is_split="false"
+          fi
+
+          {
+            echo "size_bytes=${size_bytes}"
+            echo "size_human=${size_human}"
+            echo "sha256=${sha256_val}"
+            echo "is_split=${is_split}"
+          } >> "$GITHUB_OUTPUT"
+
+          ls -lh "$out_dir"
+
+      - name: Upload base VM image assets to GitHub Release
+        if: steps.check_kvm.outputs.available == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.resolve.outputs.release_tag }}
+          SIZE_HUMAN: ${{ steps.export.outputs.size_human }}
+          SHA256: ${{ steps.export.outputs.sha256 }}
+          IS_SPLIT: ${{ steps.export.outputs.is_split }}
+        run: |
+          set -euo pipefail
+          out_dir="/tmp/litchi-out"
+
+          # Clean any stale base-vm assets on this release so single vs split never collide
+          existing_assets="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json assets --jq '.assets[].name | select(startswith("litchi-base-vm-linux-amd64."))' || true)"
+          while IFS= read -r asset; do
+            [[ -z "$asset" ]] && continue
+            gh release delete-asset "$RELEASE_TAG" "$asset" --repo "$GITHUB_REPOSITORY" --yes || true
+          done <<< "$existing_assets"
+
+          gh release upload "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber \
+            "${out_dir}"/litchi-base-vm-linux-amd64.*
+
+          {
+            echo "## Prebuilt Base VM Image Published"
+            echo ""
+            echo "- **Release:** \`${RELEASE_TAG}\`"
+            echo "- **Archive size:** ${SIZE_HUMAN}"
+            echo "- **Split chunks:** \`${IS_SPLIT}\`"
+            echo "- **SHA-256:** \`${SHA256}\`"
+            echo ""
+            echo "### Uploaded Assets"
+            for f in "${out_dir}"/litchi-base-vm-linux-amd64.*; do
+              echo "- \`$(basename "$f")\`"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

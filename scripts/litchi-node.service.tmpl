@@ -1,0 +1,38 @@
+[Unit]
+Description=Open Litchi Node Daemon (litchi-node)
+Documentation=https://github.com/prometeucorp/open-litchi
+After=network-online.target incus.service docker.service litchi-incus-firewall.service
+Wants=network-online.target incus.service
+
+[Service]
+Type=simple
+User=litchi
+Group=litchi
+# incus-admin grants access to /var/lib/incus/unix.socket without running as root.
+SupplementaryGroups=incus-admin
+# Runtime node config and credentials (mode 0640, root:litchi), written by `litchi-node --enroll`:
+#   LITCHI_SERVER_URL=ws(s)://<control-tower>/ws/node
+#   LITCHI_NODE_ID=<node-id>
+#   LITCHI_NODE_NAME=<node-name>
+#   LITCHI_NODE_TOKEN=<per-node-token>
+#   LITCHI_NODE_TAGS=homelab,kvm
+#   LITCHI_DRIVER=incus
+#   LITCHI_PROFILE=litchi-isolated
+#   LITCHI_BASE_IMAGE_VM=litchi-base-vm
+EnvironmentFile=/etc/litchi/node.env
+WorkingDirectory=/var/lib/litchi
+ExecStart=/usr/local/bin/litchi-node
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+
+# Systemd hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=/opt/open-litchi/bin /var/lib/litchi
+ProtectKernelTunables=true
+ProtectControlGroups=true
+
+[Install]
+WantedBy=multi-user.target
