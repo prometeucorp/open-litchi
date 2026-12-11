@@ -255,10 +255,10 @@ jobs:
 
           rm -rf "$export_dir" "$stage_dir"
 
-          # Self-test that the exported unified archive imports cleanly into Incus
+          # Delete the built image first so re-importing its identical unified fingerprint succeeds
+          sudo incus image delete litchi-base-vm
           sudo incus image import "$out_file" --alias litchi-base-vm-verify
           sudo incus image delete litchi-base-vm-verify
-          sudo incus image delete litchi-base-vm || true
 
           size_bytes="$(stat -c '%s' "$out_file")"
           size_human="$(du -h "$out_file" | awk '{print $1}')"
@@ -273,6 +273,11 @@ jobs:
               cd "$out_dir"
               split -b 1800M -a 2 litchi-base-vm-linux-amd64.tar.zst litchi-base-vm-linux-amd64.tar.zst.part.
               rm -f litchi-base-vm-linux-amd64.tar.zst
+              reassembled_sha="$(cat litchi-base-vm-linux-amd64.tar.zst.part.* | sha256sum | awk '{print $1}')"
+              [[ "$reassembled_sha" == "$sha256_val" ]] || {
+                echo "ERROR: Split chunk SHA-256 mismatch (${reassembled_sha} != ${sha256_val})" >&2
+                exit 1
+              }
             )
             is_split="true"
           else
