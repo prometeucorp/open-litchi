@@ -50,6 +50,7 @@ import {
   APIError,
   api,
   buildEventsWsUrl,
+  consumeHashToken,
   getAuthToken,
   syncAuthCookie,
 } from './lib/api';
@@ -80,6 +81,9 @@ import { Timeline } from './components/Timeline';
 
 type RightTab = 'browser' | 'terminal' | 'diff';
 type MobilePane = 'timeline' | 'right';
+
+// Consume #token=... from the URL hash synchronously before any API request fires
+consumeHashToken();
 
 export function App() {
   const [activeView, setActiveView] = useState<ActiveView>('sessions');
@@ -114,7 +118,10 @@ export function App() {
   const [prModalOpen, setPrModalOpen] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authRequired, setAuthRequired] = useState(false);
-  const [hasAuthToken, setHasAuthToken] = useState(() => Boolean(getAuthToken()));
+  const [hasAuthToken, setHasAuthToken] = useState(() => {
+    consumeHashToken();
+    return Boolean(getAuthToken());
+  });
   const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(null);
   const [refreshingFleet, setRefreshingFleet] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -675,6 +682,17 @@ export function App() {
     void fetchCoreData(false);
     void fetchM3Data(true);
   }, [fetchServerInfo, fetchCoreData, fetchM3Data]);
+
+  // Also accept #token=... pasted into the URL bar of an already-open tab
+  useEffect(() => {
+    const onHashChange = () => {
+      if (consumeHashToken()) {
+        handleAuthSaved();
+      }
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, [handleAuthSaved]);
 
   const showSessionWorkspace = activeView === 'sessions' && currentSession !== null;
   const currentSessionState = currentSession?.state as string | undefined;

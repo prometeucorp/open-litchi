@@ -423,6 +423,106 @@ EOF
   log "Initialized ${ENV_FILE} (mode 0600)"
 }
 
+read_env_value() {
+  _key="$1"
+  _file="${2:-$ENV_FILE}"
+  [ -f "$_file" ] || return 0
+  awk -v key="$_key" -v sq="'" '
+    {
+      line = $0
+      sub(/\r$/, "", line)
+      sub(/^[[:space:]]+/, "", line)
+      if (line == "" || substr(line, 1, 1) == "#") next
+      if (line ~ /^export[[:space:]]+/) {
+        sub(/^export[[:space:]]+/, "", line)
+      }
+      eq = index(line, "=")
+      if (eq == 0) next
+      k = substr(line, 1, eq - 1)
+      sub(/[[:space:]]+$/, "", k)
+      if (k != key) next
+      v = substr(line, eq + 1)
+      sub(/^[[:space:]]+/, "", v)
+      q = substr(v, 1, 1)
+      if (q == "\"" || q == sq) {
+        rest = substr(v, 2)
+        out = ""
+        n = length(rest)
+        for (i = 1; i <= n; i++) {
+          c = substr(rest, i, 1)
+          if (q == "\"" && c == "\\" && i < n) {
+            i++
+            out = out substr(rest, i, 1)
+            continue
+          }
+          if (c == q) break
+          out = out c
+        }
+        val = out
+      } else if (q == "#") {
+        val = ""
+      } else {
+        sub(/[[:space:]]+#.*$/, "", v)
+        sub(/[[:space:]]+$/, "", v)
+        val = v
+      }
+      found = 1
+    }
+    END {
+      if (found) print val
+    }
+  ' "$_file"
+}
+
+extract_listen_port() {
+  _listen="${1:-}"
+  _port=""
+  case "$_listen" in
+    *:*) _port="${_listen##*:}" ;;
+  esac
+  case "$_port" in
+    ''|*[!0-9]*) _port="8090" ;;
+  esac
+  printf '%s\n' "$_port"
+}
+
+url_encode() {
+  _raw="$1"
+  case "$_raw" in
+    *[!A-Za-z0-9._~-]*)
+      if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe="-_.~"))' "$_raw"
+        return 0
+      fi
+      ;;
+    *)
+      printf '%s\n' "$_raw"
+      return 0
+      ;;
+  esac
+  printf '%s' "$_raw" | sed \
+    -e 's/%/%25/g' \
+    -e 's/ /%20/g' \
+    -e 's/#/%23/g' \
+    -e 's/&/%26/g' \
+    -e 's/+/%2B/g' \
+    -e 's/\//%2F/g' \
+    -e 's/=/%3D/g' \
+    -e 's/?/%3F/g'
+  printf '\n'
+}
+
+build_auto_login_url() {
+  _base="$1"
+  _tok="$2"
+  if [ -n "$_tok" ]; then
+    _enc="$(url_encode "$_tok")"
+    printf '%s/#token=%s\n' "$_base" "$_enc"
+  else
+    printf '%s\n' "$_base"
+  fi
+}
+
 install_macos_launch_agent() {
   if [ "$OS" != "darwin" ]; then
     warn "--launch-agent is only supported on macOS; on Linux, use systemd to supervise litchi-server."
@@ -477,10 +577,14 @@ EOF
   log "Loaded macOS LaunchAgent: ${PLIST_PATH}"
 
   if [ "$NO_OPEN" -eq 0 ] && command -v open >/dev/null 2>&1; then
+    _listen="$(read_env_value "LITCHI_LISTEN" "$ENV_FILE")"
+    _port="$(extract_listen_port "$_listen")"
+    _token="$(read_env_value "LITCHI_AUTH_TOKEN" "$ENV_FILE")"
+    _open_url="$(build_auto_login_url "http://127.0.0.1:${_port}" "$_token")"
     _i=0
     while [ "$_i" -lt 10 ]; do
-      if curl -fsS http://127.0.0.1:8090/api/v1/health >/dev/null 2>&1; then
-        open "http://127.0.0.1:8090" >/dev/null 2>&1 || true
+      if curl -fsS "http://127.0.0.1:${_port}/api/v1/health" >/dev/null 2>&1; then
+        open "$_open_url" >/dev/null 2>&1 || true
         break
       fi
       sleep 1
@@ -497,6 +601,24 @@ path_contains_dir() {
 }
 
 print_summary() {
+  _listen="$(read_env_value "LITCHI_LISTEN" "$ENV_FILE")"
+  _port="$(extract_listen_port "$_listen")"
+  _token="$(read_env_value "LITCHI_AUTH_TOKEN" "$ENV_FILE")"
+  _local_base="http://127.0.0.1:${_port}"
+  _local_login_url="$(build_auto_login_url "$_local_base" "$_token")"
+
+  _ts_login_url=""
+  if [ -n "$TS_DNS" ]; then
+    _ts_login_url="$(build_auto_login_url "http://${TS_DNS}:${_port}" "$_token")"
+  elif [ -n "$TS_IP" ]; then
+    _ts_login_url="$(build_auto_login_url "http://${TS_IP}:${_port}" "$_token")"
+  fi
+
+  _server_cmd="litchi-server"
+  if ! path_contains_dir "$INSTALL_DIR"; then
+    _server_cmd="${INSTALL_DIR}/litchi-server"
+  fi
+
   printf '\n'
   printf '==============================================================================\n'
   printf '  Open Litchi Control Tower installed (%s, %s/%s)\n' "$RELEASE_TAG" "$OS" "$ARCH"
@@ -519,25 +641,25 @@ print_summary() {
     printf '    tail -f "%s/server.log"\n\n' "$DATA_DIR"
   else
     printf '  Start the Control Tower:\n'
-    printf '    set -a && . "%s" && set +a && "%s/litchi-server"\n\n' "$ENV_FILE" "$INSTALL_DIR"
+    printf '    %s --open\n\n' "$_server_cmd"
   fi
 
-  printf '  Control Tower URL: http://127.0.0.1:8090\n'
-  if [ -n "$TS_DNS" ]; then
-    printf '  Tailscale URL:     http://%s:8090\n' "$TS_DNS"
-  elif [ -n "$TS_IP" ]; then
-    printf '  Tailscale URL:     http://%s:8090\n' "$TS_IP"
-  fi
-
-  if grep -q '^LITCHI_AUTH_TOKEN=.' "$ENV_FILE" 2>/dev/null; then
-    printf '  Operator token:    stored in %s (LITCHI_AUTH_TOKEN)\n' "$ENV_FILE"
-    printf '                     view with: grep LITCHI_AUTH_TOKEN "%s"\n' "$ENV_FILE"
+  if [ -n "$_token" ]; then
+    printf '  Auto-login URL: %s\n' "$_local_login_url"
+    if [ -n "$_ts_login_url" ]; then
+      printf '  Tailscale URL:  %s\n' "$_ts_login_url"
+    fi
+    printf '  Login link:     %s --login-url\n' "$_server_cmd"
   else
-    printf '  Auth mode:         loopback-only (no operator token configured in %s)\n' "$ENV_FILE"
+    printf '  Control Tower:  %s\n' "$_local_base"
+    if [ -n "$_ts_login_url" ]; then
+      printf '  Tailscale URL:  %s\n' "$_ts_login_url"
+    fi
+    printf '  Auth mode:      loopback-only (no operator token configured in %s)\n' "$ENV_FILE"
   fi
 
   printf '\n'
-  printf '  Proximo passo: Abra http://127.0.0.1:8090 -> Frota -> + Adicionar Node para cadastrar seu homelab.\n'
+  printf '  Proximo passo: Abra o Control Tower -> Frota -> + Adicionar Node para cadastrar seu homelab.\n'
   printf '==============================================================================\n'
 }
 

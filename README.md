@@ -12,16 +12,29 @@ Instead of sharing host OS state, ports, databases, and credentials across git w
 
 #### Option A — One-line installer (recommended)
 
-Installs the SHA-256-verified `litchi-server` binary (with embedded Web UI) and initializes `~/.open-litchi/server.env` with an auto-generated operator auth token so remote homelabs can connect safely over Tailscale or LAN:
+Installs the SHA-256-verified `litchi-server` binary (with embedded Web UI) and initializes `~/.open-litchi/server.env` (`0600`) with an auto-generated operator auth token so remote homelabs can connect safely over Tailscale or LAN.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/prometeucorp/open-litchi/main/scripts/install.sh | sh
-```
-
-On **macOS**, you can also install and start a background `LaunchAgent` (`~/Library/LaunchAgents/io.openlitchi.server.plist`):
+On **macOS** (installs, starts the background `LaunchAgent`, and automatically opens the Control Tower in your browser **already logged in**):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/prometeucorp/open-litchi/main/scripts/install.sh | sh -s -- --launch-agent
+```
+
+On **Linux / macOS** without a LaunchAgent:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/prometeucorp/open-litchi/main/scripts/install.sh | sh
+litchi-server --open
+```
+
+`litchi-server` automatically loads `~/.open-litchi/server.env` (while explicit environment variables and CLI flags always take precedence), and `--open` launches your browser already authenticated.
+
+Need a one-click login link for another browser or phone anytime later?
+
+```bash
+litchi-server --login-url
+# Or open directly on macOS:
+open "$(litchi-server --login-url)"
 ```
 
 Useful installer flags:
@@ -30,12 +43,6 @@ Useful installer flags:
 - `--with-node` — also install the `litchi-node` binary
 - `--install-dir <dir>` — override install directory (defaults to `/usr/local/bin` if writable, else `~/.local/bin`)
 - `--no-open` — do not auto-open the Control Tower URL in your browser
-
-To start manually:
-
-```bash
-set -a && . ~/.open-litchi/server.env && set +a && litchi-server
-```
 
 #### Option B — Homebrew (macOS / Linux)
 
@@ -50,13 +57,7 @@ brew services start open-litchi
 
 ### 2. Add Your Homelab / VPS from the UI
 
-Open the Control Tower in your browser:
-
-```text
-http://127.0.0.1:8090
-```
-
-Go to **Frota → + Adicionar Node** and pick either onboarding mode:
+With the Control Tower open (if it didn't open automatically, run `litchi-server --login-url` or `open "$(litchi-server --login-url)"` on macOS), go to **Frota → + Adicionar Node** and pick either onboarding mode:
 
 1. **Instalar via SSH (1 clique — Direct from the UI):**
    - Pick a host/alias (auto-suggested from `~/.ssh/config`), optional SSH key / sudo password, and bounded Incus pool size (default `50GiB`).

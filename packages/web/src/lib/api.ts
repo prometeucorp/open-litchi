@@ -33,6 +33,7 @@ import type {
 } from '../types/api';
 
 const TOKEN_STORAGE_KEY = 'litchi_auth_token';
+let memoryAuthToken = '';
 
 export class APIError extends Error {
   status: number;
@@ -46,34 +47,195 @@ export class APIError extends Error {
   }
 }
 
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function stripMatchingQuotes(value: string): string {
+  if (
+    value.length >= 2 &&
+    ((value.startsWith('"') && value.endsWith('"')) ||
+      (value.startsWith("'") && value.endsWith("'")))
+  ) {
+    return value.slice(1, -1).trim();
+  }
+  return value;
+}
+
+function parseTokenFromParams(paramStr: string): { found: boolean; value: string } {
+  const segments = paramStr.split('&');
+  for (const segment of segments) {
+    if (!segment) continue;
+    const eqIdx = segment.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = safeDecodeURIComponent(segment.slice(0, eqIdx)).trim();
+    if (key === 'token') {
+      const value = safeDecodeURIComponent(segment.slice(eqIdx + 1)).trim();
+      return { found: true, value };
+    }
+  }
+  return { found: false, value: '' };
+}
+
+export function extractTokenInput(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+
+  // Support LITCHI_AUTH_TOKEN=... (with optional `export ` prefix and optional quotes)
+  const envMatch = trimmed.match(/^(?:export\s+)?LITCHI_AUTH_TOKEN\s*=\s*(.+)$/m);
+  if (envMatch) {
+    return stripMatchingQuotes(envMatch[1].trim());
+  }
+
+  // Support full URLs (even if prefixed with e.g. "Open: http://...")
+  const urlMatch = trimmed.match(/https?:\/\/\S+/i);
+  if (urlMatch) {
+    try {
+      const parsed = new URL(urlMatch[0]);
+      if (parsed.hash.startsWith('#')) {
+        const fromHash = parseTokenFromParams(parsed.hash.slice(1));
+        if (fromHash.found) return fromHash.value;
+      }
+      if (parsed.search.startsWith('?')) {
+        const fromQuery = parseTokenFromParams(parsed.search.slice(1));
+        if (fromQuery.found) return fromQuery.value;
+      }
+    } catch {
+      // Fall through to manual hash/query parsing
+    }
+  }
+
+  // Support bare fragments or host/path strings containing #token=...
+  const hashIdx = trimmed.indexOf('#');
+  if (hashIdx !== -1) {
+    const fromHash = parseTokenFromParams(trimmed.slice(hashIdx + 1));
+    if (fromHash.found) return fromHash.value;
+  }
+
+  // Support query strings containing ?token=...
+  const queryIdx = trimmed.indexOf('?');
+  if (queryIdx !== -1) {
+    const queryPart =
+      hashIdx !== -1 && hashIdx > queryIdx
+        ? trimmed.slice(queryIdx + 1, hashIdx)
+        : trimmed.slice(queryIdx + 1);
+    const fromQuery = parseTokenFromParams(queryPart);
+    if (fromQuery.found) return fromQuery.value;
+  }
+
+  // Support `token=...` pasted without leading `#` or `?`
+  if (/^token=/i.test(trimmed)) {
+    const fromDirect = parseTokenFromParams(trimmed);
+    if (fromDirect.found) return fromDirect.value;
+  }
+
+  // Support `Bearer <token>` header value
+  const bearerMatch = trimmed.match(/^Bearer\s+(\S+)$/i);
+  if (bearerMatch) {
+    return bearerMatch[1].trim();
+  }
+
+  return trimmed;
+}
+
 export function getAuthToken(): string {
   try {
     return window.localStorage.getItem(TOKEN_STORAGE_KEY) ?? '';
   } catch {
-    return '';
+    return memoryAuthToken;
   }
 }
 
 export function setAuthToken(token: string): void {
   const clean = token.trim();
+  memoryAuthToken = clean;
   try {
     if (clean) {
       window.localStorage.setItem(TOKEN_STORAGE_KEY, clean);
-      document.cookie = `litchi_token=${encodeURIComponent(clean)}; path=/; SameSite=Lax`;
     } else {
       window.localStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore localStorage failures in restricted contexts
+  }
+  try {
+    if (clean) {
+      document.cookie = `litchi_token=${encodeURIComponent(clean)}; path=/; SameSite=Lax`;
+    } else {
       document.cookie = 'litchi_token=; path=/; max-age=0; SameSite=Lax';
     }
   } catch {
-    // Ignore storage failures in restricted contexts
+    // Ignore cookie failures in restricted contexts
   }
+}
+
+// Consume #token=... (or #a=1&token=...) from the URL hash, persist it, and strip it from the URL bar
+export function consumeHashToken(): string | null {
+  if (typeof window === 'undefined' || !window.location) {
+    return null;
+  }
+  const rawHash = window.location.hash;
+  if (!rawHash || rawHash.length <= 1) {
+    return null;
+  }
+
+  const segments = rawHash.slice(1).split('&');
+  let foundToken = '';
+  const remaining: string[] = [];
+
+  for (const segment of segments) {
+    if (!segment) continue;
+    const eqIdx = segment.indexOf('=');
+    if (eqIdx !== -1) {
+      const key = safeDecodeURIComponent(segment.slice(0, eqIdx)).trim();
+      if (key === 'token') {
+        const decoded = safeDecodeURIComponent(segment.slice(eqIdx + 1)).trim();
+        if (decoded && !foundToken) {
+          foundToken = decoded;
+        }
+        continue;
+      }
+    }
+    remaining.push(segment);
+  }
+
+  if (!foundToken) {
+    return null;
+  }
+
+  setAuthToken(foundToken);
+
+  try {
+    const nextHash = remaining.length > 0 ? `#${remaining.join('&')}` : '';
+    const nextUrl = `${window.location.pathname}${window.location.search}${nextHash}`;
+    window.history.replaceState(null, '', nextUrl);
+  } catch {
+    // Ignore history.replaceState failures in restricted contexts
+  }
+
+  return foundToken;
+}
+
+export function buildAutoLoginUrl(token: string, origin?: string): string {
+  const baseOrigin = (
+    origin || (typeof window !== 'undefined' && window.location ? window.location.origin : '')
+  ).replace(/\/+$/, '');
+  return `${baseOrigin}/#token=${encodeURIComponent(token.trim())}`;
 }
 
 // Keep cookie synced on load if a token was previously persisted
 export function syncAuthCookie(): void {
   const token = getAuthToken();
   if (token) {
-    document.cookie = `litchi_token=${encodeURIComponent(token)}; path=/; SameSite=Lax`;
+    try {
+      document.cookie = `litchi_token=${encodeURIComponent(token)}; path=/; SameSite=Lax`;
+    } catch {
+      // Ignore cookie failures in restricted contexts
+    }
   }
 }
 

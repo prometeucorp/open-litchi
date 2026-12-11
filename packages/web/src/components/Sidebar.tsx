@@ -400,15 +400,16 @@ export function Sidebar({
         <button
           type="button"
           onClick={onOpenAuth}
-          className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] transition ${
+          className={`inline-flex shrink-0 items-center gap-1.5 rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
             hasAuthToken
-              ? 'text-emerald-400 hover:bg-zinc-900'
-              : 'text-zinc-500 hover:bg-zinc-900 hover:text-zinc-300'
+              ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-300 hover:border-emerald-500/45 hover:bg-emerald-500/15'
+              : 'border-transparent text-zinc-500 hover:bg-zinc-900 hover:text-zinc-300'
           }`}
-          title="Configurar Auth Token"
+          title="Acesso / copiar link de login"
+          aria-label="Acesso / copiar link de login"
         >
-          <KeyRound className="h-3 w-3" />
-          {hasAuthToken ? 'Token ativo' : 'Auth'}
+          <KeyRound className={`h-3 w-3 ${hasAuthToken ? 'text-emerald-400' : ''}`} />
+          {hasAuthToken ? 'Acesso ativo' : 'Auth'}
         </button>
       </div>
     </aside>
