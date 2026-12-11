@@ -299,41 +299,59 @@ install_incus_and_user() {
   step incus "Installing Incus, KVM packages, and preparing litchi service user..."
 
   if command -v apt-get >/dev/null 2>&1; then
-    local pkgs=(incus incus-client swtpm btrfs-progs iptables curl tar ca-certificates)
+    local pkgs=(
+      incus
+      incus-client
+      dnsmasq-base
+      qemu-utils
+      swtpm
+      btrfs-progs
+      squashfs-tools
+      uidmap
+      iptables
+      curl
+      tar
+      ca-certificates
+    )
+    local optional_pkgs=(incus-agent zstd)
     if [[ "$ARCH" == "amd64" ]]; then
       pkgs+=(qemu-system-x86 ovmf)
+      optional_pkgs+=(ipxe-qemu-256k-compat-efi-roms)
     else
       pkgs+=(qemu-system-arm qemu-efi-aarch64)
     fi
 
     local missing=()
+    local missing_optional=()
     local pkg
     for pkg in "${pkgs[@]}"; do
       if ! dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -q '^install ok installed$'; then
         missing+=("$pkg")
       fi
     done
+    for pkg in "${optional_pkgs[@]}"; do
+      if ! dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -q '^install ok installed$'; then
+        missing_optional+=("$pkg")
+      fi
+    done
 
-    local need_zstd=0
-    if ! command -v zstd >/dev/null 2>&1; then
-      need_zstd=1
-    fi
-
-    if [[ "${#missing[@]}" -gt 0 || "$need_zstd" -eq 1 ]]; then
+    if [[ "${#missing[@]}" -gt 0 || "${#missing_optional[@]}" -gt 0 ]]; then
       export DEBIAN_FRONTEND=noninteractive
       log "Updating apt package index..."
       apt-get update -qq </dev/null
 
-      if [[ "$need_zstd" -eq 1 ]] && apt-cache show zstd </dev/null >/dev/null 2>&1; then
-        missing+=(zstd)
-      fi
+      for pkg in "${missing_optional[@]}"; do
+        if apt-cache show "$pkg" </dev/null >/dev/null 2>&1; then
+          missing+=("$pkg")
+        fi
+      done
 
       if [[ "${#missing[@]}" -gt 0 ]]; then
         if ! command -v incus >/dev/null 2>&1 && ! apt-cache show incus </dev/null >/dev/null 2>&1; then
           die "Package 'incus' is not available in configured apt repositories. Use Ubuntu 24.04+ or add the Zabbly Incus repository (https://pkgs.zabbly.com/) and re-run."
         fi
         log "Installing packages: ${missing[*]}"
-        apt-get install -y --no-install-recommends "${missing[@]}" </dev/null
+        apt-get install -y "${missing[@]}" </dev/null
       fi
     else
       log "All required Incus and KVM packages are already installed."

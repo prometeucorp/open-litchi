@@ -97,16 +97,22 @@ jobs:
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get install -y \
             incus \
             incus-client \
+            incus-agent \
+            dnsmasq-base \
             qemu-system-x86 \
+            qemu-utils \
             ovmf \
             swtpm \
+            squashfs-tools \
+            uidmap \
             btrfs-progs \
             zstd \
             jq \
             curl \
+            file \
             ca-certificates
 
           sudo systemctl enable --now incus.socket incus.service
@@ -121,7 +127,19 @@ jobs:
           [[ "$ready" -eq 1 ]] || { echo "ERROR: Incus daemon failed to become ready" >&2; exit 1; }
 
           sudo incus admin init --minimal
+          sudo incus network set incusbr0 ipv6.address=none || true
           sudo incus config set images.compression_algorithm zstd
+
+          # Allow incusbr0 forwarding through Docker's default FORWARD DROP policy on GitHub runners
+          if sudo iptables -L DOCKER-USER -n >/dev/null 2>&1; then
+            sudo iptables -I DOCKER-USER -i incusbr0 -j ACCEPT
+            sudo iptables -I DOCKER-USER -o incusbr0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+          fi
+          if sudo ip6tables -L DOCKER-USER -n >/dev/null 2>&1; then
+            sudo ip6tables -I DOCKER-USER -i incusbr0 -j ACCEPT
+            sudo ip6tables -I DOCKER-USER -o incusbr0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+          fi
+
           sudo incus info | head -n 20
 
       - name: Download and verify litchi-vm-bundle from release
@@ -190,13 +208,13 @@ jobs:
                 mv "$src" "$out_file"
                 ;;
               *.tar.gz|*.tgz)
-                gzip -dc "$src" | zstd -T0 -9 -o "$out_file"
+                gzip -dc "$src" | zstd -T0 -6 -o "$out_file"
                 ;;
               *.tar.xz)
-                xz -dc "$src" | zstd -T0 -9 -o "$out_file"
+                xz -dc "$src" | zstd -T0 -6 -o "$out_file"
                 ;;
               *.tar)
-                zstd -T0 -9 "$src" -o "$out_file"
+                zstd -T0 -6 "$src" -o "$out_file"
                 ;;
               *)
                 echo "ERROR: Unexpected single exported artifact format: ${src}" >&2
@@ -232,7 +250,7 @@ jobs:
               echo "ERROR: metadata.yaml missing from exported metadata tarball" >&2
               exit 1
             }
-            tar -C "$stage_dir" -cf - . | zstd -T0 -9 -o "$out_file"
+            tar -C "$stage_dir" -cf - . | zstd -T0 -6 -o "$out_file"
           fi
 
           rm -rf "$export_dir" "$stage_dir"
