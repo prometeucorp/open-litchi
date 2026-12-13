@@ -17,32 +17,76 @@ import (
 )
 
 // CollectHostCapabilities gathers host OS/CPU/RAM/disk metrics and merges
-// driver-reported capabilities (e.g., driver name and supported runtime types).
-func CollectHostCapabilities(ctx context.Context, driver sandbox.Driver, activeSessions int, managed []string) protocol.NodeCapabilities {
+// driver-reported capabilities (provider, kind, elasticity, snapshot/hibernate
+// support, supported runtime types, and live resource figures).
+func CollectHostCapabilities(ctx context.Context, driver sandbox.Driver, activeEnvs int, managed []string) protocol.NodeCapabilities {
 	totalMB, freeMB := hostMemoryMB(ctx)
 	diskFreeGB := hostDiskFreeGB("/")
 
 	caps := protocol.NodeCapabilities{
-		OS:              runtime.GOOS,
-		Arch:            runtime.GOARCH,
-		Version:         version.Version,
-		CPUCores:        runtime.NumCPU(),
-		MemoryTotalMB:   totalMB,
-		MemoryFreeMB:    freeMB,
-		DiskFreeGB:      diskFreeGB,
-		SupportedTypes:  []string{string(sandbox.RuntimeVM), string(sandbox.RuntimeContainer)},
-		ActiveSessions:  activeSessions,
-		ManagedInstance: managed,
+		OS:                 runtime.GOOS,
+		Arch:               runtime.GOARCH,
+		Version:            version.Version,
+		CPUCores:           runtime.NumCPU(),
+		MemoryTotalMB:      totalMB,
+		MemoryFreeMB:       freeMB,
+		DiskFreeGB:         diskFreeGB,
+		SupportedTypes:     []string{string(sandbox.RuntimeVM), string(sandbox.RuntimeContainer)},
+		ActiveEnvironments: activeEnvs,
+		ManagedInstances:   managed,
 	}
 
 	if driver != nil {
 		caps.Driver = driver.Name()
+		drvCaps := driver.Capabilities()
+		if drvCaps.Provider != "" {
+			caps.Provider = drvCaps.Provider
+		} else {
+			caps.Provider = driver.Name()
+		}
+		if drvCaps.ProviderKind != "" {
+			caps.ProviderKind = drvCaps.ProviderKind
+		} else {
+			caps.ProviderKind = "self_hosted"
+		}
+		caps.ElasticCapacity = drvCaps.ElasticCapacity
+		caps.SupportsSnapshots = drvCaps.SupportsSnapshots
+		caps.SupportsHibernate = drvCaps.SupportsHibernate
+		if len(drvCaps.Regions) > 0 {
+			caps.Regions = append([]string(nil), drvCaps.Regions...)
+			if caps.Region == "" {
+				caps.Region = drvCaps.Regions[0]
+			}
+		}
+		if len(drvCaps.SupportedTypes) > 0 {
+			types := make([]string, 0, len(drvCaps.SupportedTypes))
+			for _, rt := range drvCaps.SupportedTypes {
+				types = append(types, string(rt))
+			}
+			caps.SupportedTypes = types
+		}
+
 		infoCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		driverCaps, err := driver.HostInfo(infoCtx)
 		cancel()
 		if err == nil && driverCaps != nil {
 			if driverCaps.Driver != "" {
 				caps.Driver = driverCaps.Driver
+			}
+			if driverCaps.Provider != "" {
+				caps.Provider = driverCaps.Provider
+			}
+			if driverCaps.ProviderKind != "" {
+				caps.ProviderKind = driverCaps.ProviderKind
+			}
+			if driverCaps.Region != "" {
+				caps.Region = driverCaps.Region
+			}
+			if len(driverCaps.Regions) > 0 {
+				caps.Regions = append([]string(nil), driverCaps.Regions...)
+			}
+			if driverCaps.ElasticCapacity {
+				caps.ElasticCapacity = true
 			}
 			if driverCaps.OS != "" {
 				caps.OS = driverCaps.OS
@@ -68,9 +112,9 @@ func CollectHostCapabilities(ctx context.Context, driver sandbox.Driver, activeS
 		}
 	}
 
-	caps.ActiveSessions = activeSessions
+	caps.ActiveEnvironments = activeEnvs
 	if managed != nil {
-		caps.ManagedInstance = append([]string(nil), managed...)
+		caps.ManagedInstances = append([]string(nil), managed...)
 	}
 	return caps
 }

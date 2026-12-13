@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os/exec"
 	"runtime"
 	"sort"
 	"strconv"
@@ -23,14 +24,21 @@ import (
 const (
 	managedPrefix    = "litchi-"
 	managedConfigKey = "user.litchi.managed"
+	envIDConfigKey   = "user.litchi.env_id"
 	vmAgentBinPath   = "/usr/local/bin/litchi-vm-agent"
 )
 
-var _ sandbox.Driver = (*Driver)(nil)
+var (
+	_ sandbox.Driver       = (*Driver)(nil)
+	_ sandbox.Snapshotter  = (*Driver)(nil)
+	_ sandbox.ImageManager = (*Driver)(nil)
+)
 
-// Driver implements sandbox.Driver backed by a local Incus daemon over Unix socket.
+// Driver implements sandbox.Driver, sandbox.Snapshotter, and sandbox.ImageManager
+// backed by a local Incus daemon over Unix socket.
 type Driver struct {
-	client incusclient.InstanceServer
+	client   incusclient.InstanceServer
+	incusBin string
 }
 
 // New connects to the Incus daemon over the provided Unix socket path
@@ -40,11 +48,40 @@ func New(socketPath string) (*Driver, error) {
 	if err != nil {
 		return nil, fmt.Errorf("connect incus unix (%q): %w", socketPath, err)
 	}
-	return &Driver{client: c}, nil
+	return &Driver{
+		client:   c,
+		incusBin: "incus",
+	}, nil
+}
+
+// SetIncusBin overrides the incus CLI binary used by ImportBaseImage (for testing or custom paths).
+func (d *Driver) SetIncusBin(bin string) {
+	if strings.TrimSpace(bin) != "" {
+		d.incusBin = strings.TrimSpace(bin)
+	}
+}
+
+func (d *Driver) effectiveIncusBin() string {
+	if strings.TrimSpace(d.incusBin) != "" {
+		return strings.TrimSpace(d.incusBin)
+	}
+	return "incus"
 }
 
 func (d *Driver) Name() string {
 	return "incus"
+}
+
+func (d *Driver) Capabilities() sandbox.DriverCapabilities {
+	return sandbox.DriverCapabilities{
+		Provider:          "incus",
+		ProviderKind:      "self_hosted",
+		ElasticCapacity:   false,
+		SupportsSnapshots: true,
+		SupportsHibernate: true,
+		SupportsRegions:   false,
+		SupportedTypes:    []sandbox.RuntimeType{sandbox.RuntimeVM, sandbox.RuntimeContainer},
+	}
 }
 
 func (d *Driver) HostInfo(ctx context.Context) (*protocol.NodeCapabilities, error) {
@@ -53,11 +90,16 @@ func (d *Driver) HostInfo(ctx context.Context) (*protocol.NodeCapabilities, erro
 	}
 
 	caps := &protocol.NodeCapabilities{
-		Driver:         "incus",
-		OS:             runtime.GOOS,
-		Arch:           runtime.GOARCH,
-		CPUCores:       runtime.NumCPU(),
-		SupportedTypes: []string{string(sandbox.RuntimeVM), string(sandbox.RuntimeContainer)},
+		Driver:            "incus",
+		Provider:          "incus",
+		ProviderKind:      "self_hosted",
+		ElasticCapacity:   false,
+		SupportsSnapshots: true,
+		SupportsHibernate: true,
+		OS:                runtime.GOOS,
+		Arch:              runtime.GOARCH,
+		CPUCores:          runtime.NumCPU(),
+		SupportedTypes:    []string{string(sandbox.RuntimeVM), string(sandbox.RuntimeContainer)},
 	}
 
 	if srv, _, err := d.client.GetServer(); err == nil && srv != nil {
@@ -113,22 +155,22 @@ func (d *Driver) HostInfo(ctx context.Context) (*protocol.NodeCapabilities, erro
 			}
 		}
 		sort.Strings(managed)
-		caps.ManagedInstance = managed
-		caps.ActiveSessions = active
+		caps.ManagedInstances = managed
+		caps.ActiveEnvironments = active
 	}
 
 	return caps, nil
 }
 
-func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) error {
+func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (sandbox.InstanceRef, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return sandbox.InstanceRef{}, err
 	}
 	if strings.TrimSpace(spec.Name) == "" {
-		return errors.New("incus create: instance name is required")
+		return sandbox.InstanceRef{}, errors.New("incus create: instance name is required")
 	}
-	if strings.TrimSpace(spec.ImageAlias) == "" {
-		return errors.New("incus create: image alias is required")
+	if strings.TrimSpace(spec.Image) == "" {
+		return sandbox.InstanceRef{}, errors.New("incus create: image alias is required")
 	}
 
 	rootSize := ""
@@ -137,31 +179,35 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) error {
 	}
 	req, err := d.buildInstancePost(spec, api.InstanceSource{
 		Type:  "image",
-		Alias: spec.ImageAlias,
+		Alias: spec.Image,
 	}, rootSize, "")
 	if err != nil {
-		return err
+		return sandbox.InstanceRef{}, err
 	}
 
 	op, err := d.client.CreateInstance(req)
 	if err != nil {
-		return fmt.Errorf("incus create instance %q: %w", spec.Name, err)
+		return sandbox.InstanceRef{}, fmt.Errorf("incus create instance %q: %w", spec.Name, err)
 	}
 	if err := op.WaitContext(ctx); err != nil {
-		return fmt.Errorf("incus wait create %q: %w", spec.Name, err)
+		return sandbox.InstanceRef{}, fmt.Errorf("incus wait create %q: %w", spec.Name, err)
 	}
-	return nil
+	return sandbox.InstanceRef{
+		ID:     spec.Name,
+		Name:   spec.Name,
+		Region: spec.Region,
+	}, nil
 }
 
-func (d *Driver) CreateFromSnapshot(ctx context.Context, spec sandbox.CreateSpec, sourceSnapshot string) error {
+func (d *Driver) CreateFromSnapshot(ctx context.Context, spec sandbox.CreateSpec, sourceSnapshot string) (sandbox.InstanceRef, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return sandbox.InstanceRef{}, err
 	}
 	if strings.TrimSpace(spec.Name) == "" {
-		return errors.New("incus create from snapshot: instance name is required")
+		return sandbox.InstanceRef{}, errors.New("incus create from snapshot: instance name is required")
 	}
 	if strings.TrimSpace(sourceSnapshot) == "" {
-		return errors.New("incus create from snapshot: source snapshot is required")
+		return sandbox.InstanceRef{}, errors.New("incus create from snapshot: source snapshot is required")
 	}
 
 	profile := strings.TrimSpace(spec.Profile)
@@ -178,17 +224,21 @@ func (d *Driver) CreateFromSnapshot(ctx context.Context, spec sandbox.CreateSpec
 		InstanceOnly: true,
 	}, rootSize, sourcePool)
 	if err != nil {
-		return err
+		return sandbox.InstanceRef{}, err
 	}
 
 	op, err := d.client.CreateInstance(req)
 	if err != nil {
-		return fmt.Errorf("incus create from snapshot %q (%s): %w", spec.Name, sourceSnapshot, err)
+		return sandbox.InstanceRef{}, fmt.Errorf("incus create from snapshot %q (%s): %w", spec.Name, sourceSnapshot, err)
 	}
 	if err := op.WaitContext(ctx); err != nil {
-		return fmt.Errorf("incus wait create from snapshot %q: %w", spec.Name, err)
+		return sandbox.InstanceRef{}, fmt.Errorf("incus wait create from snapshot %q: %w", spec.Name, err)
 	}
-	return nil
+	return sandbox.InstanceRef{
+		ID:     spec.Name,
+		Name:   spec.Name,
+		Region: spec.Region,
+	}, nil
 }
 
 func (d *Driver) buildInstancePost(spec sandbox.CreateSpec, source api.InstanceSource, rootSizeOverride, fallbackPool string) (api.InstancesPost, error) {
@@ -205,6 +255,21 @@ func (d *Driver) buildInstancePost(spec sandbox.CreateSpec, source api.InstanceS
 	cfg := api.ConfigMap{
 		managedConfigKey: "true",
 	}
+	for k, v := range spec.Labels {
+		cleanKey := strings.TrimSpace(k)
+		if cleanKey == "" {
+			continue
+		}
+		if !strings.HasPrefix(cleanKey, "user.") {
+			cleanKey = "user." + cleanKey
+		}
+		cfg[cleanKey] = v
+	}
+	cfg[managedConfigKey] = "true"
+	if strings.TrimSpace(spec.EnvID) != "" {
+		cfg[envIDConfigKey] = strings.TrimSpace(spec.EnvID)
+	}
+
 	if instType == api.InstanceTypeContainer {
 		cfg["security.nesting"] = "true"
 	}
@@ -349,14 +414,7 @@ func extractRootDiskAttrs(devs api.DevicesMap) (size, pool string) {
 }
 
 // resolveSnapshotRootDiskSize returns the root disk "size" device value for a
-// snapshot clone. Incus block volumes can be grown on copy, never shrunk:
-//   - If requestedDiskGB > 0 and larger than sourceSize (or sourceSize is unknown),
-//     return "<requestedDiskGB>GiB".
-//   - If sourceSize is known and requestedDiskGB <= 0 or <= sourceSize, clamp to
-//     sourceSize so the snapshot's root block volume is preserved (and never shrunk
-//     by either the request or a smaller profile default).
-//   - If both requestedDiskGB <= 0 and sourceSize is unknown, return "" so Incus
-//     inherits cleanly.
+// snapshot clone. Incus block volumes can be grown on copy, never shrunk.
 func resolveSnapshotRootDiskSize(requestedDiskGB int, sourceSize string) string {
 	cleanSource := strings.Join(strings.Fields(strings.TrimSpace(sourceSize)), "")
 	sourceBytes, err := parseDiskSizeBytes(cleanSource)
@@ -439,35 +497,44 @@ func parseDiskSizeBytes(raw string) (int64, error) {
 	return int64(f * mult), nil
 }
 
-func (d *Driver) CreateSnapshot(ctx context.Context, instanceName, snapshotName string) error {
+func (d *Driver) CreateSnapshot(ctx context.Context, ref sandbox.InstanceRef, snapshotName string) (sandbox.SnapshotRef, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return sandbox.SnapshotRef{}, err
 	}
-	if strings.TrimSpace(instanceName) == "" || strings.TrimSpace(snapshotName) == "" {
-		return errors.New("incus create snapshot: instanceName and snapshotName are required")
+	instanceName := refName(ref)
+	snapshotName = strings.TrimSpace(snapshotName)
+	if instanceName == "" || snapshotName == "" {
+		return sandbox.SnapshotRef{}, errors.New("incus create snapshot: instance ref and snapshotName are required")
 	}
 	op, err := d.client.CreateInstanceSnapshot(instanceName, api.InstanceSnapshotsPost{
 		Name:     snapshotName,
 		Stateful: false,
 	})
 	if err != nil {
-		return fmt.Errorf("incus create snapshot %s/%s: %w", instanceName, snapshotName, err)
+		return sandbox.SnapshotRef{}, fmt.Errorf("incus create snapshot %s/%s: %w", instanceName, snapshotName, err)
 	}
 	if err := op.WaitContext(ctx); err != nil {
-		return fmt.Errorf("incus wait create snapshot %s/%s: %w", instanceName, snapshotName, err)
+		return sandbox.SnapshotRef{}, fmt.Errorf("incus wait create snapshot %s/%s: %w", instanceName, snapshotName, err)
 	}
-	return nil
+	var sizeBytes int64
+	if snap, _, err := d.client.GetInstanceSnapshot(instanceName, snapshotName); err == nil && snap != nil {
+		sizeBytes = snap.Size
+	}
+	return sandbox.SnapshotRef{
+		Ref:       instanceName + "/" + snapshotName,
+		SizeBytes: sizeBytes,
+	}, nil
 }
 
-func (d *Driver) DeleteSnapshot(ctx context.Context, instanceName, snapshotName string) error {
+func (d *Driver) DeleteSnapshot(ctx context.Context, snapshotRef string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if snapshotName == "" && strings.Contains(instanceName, "/") {
-		instanceName, snapshotName, _ = strings.Cut(instanceName, "/")
-	}
-	if strings.TrimSpace(instanceName) == "" || strings.TrimSpace(snapshotName) == "" {
-		return errors.New("incus delete snapshot: instanceName and snapshotName are required")
+	instanceName, snapshotName, hasSlash := strings.Cut(strings.TrimSpace(snapshotRef), "/")
+	instanceName = strings.TrimSpace(instanceName)
+	snapshotName = strings.TrimSpace(snapshotName)
+	if !hasSlash || instanceName == "" || snapshotName == "" {
+		return fmt.Errorf("incus delete snapshot: invalid snapshot ref %q (expected instance/snapshot)", snapshotRef)
 	}
 	op, err := d.client.DeleteInstanceSnapshot(instanceName, snapshotName)
 	if err != nil {
@@ -485,10 +552,11 @@ func (d *Driver) DeleteSnapshot(ctx context.Context, instanceName, snapshotName 
 	return nil
 }
 
-func (d *Driver) Start(ctx context.Context, name string) error {
+func (d *Driver) Start(ctx context.Context, ref sandbox.InstanceRef) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	name := refName(ref)
 	op, err := d.client.UpdateInstanceState(name, api.InstanceStatePut{
 		Action:  "start",
 		Timeout: 60,
@@ -508,10 +576,11 @@ func (d *Driver) Start(ctx context.Context, name string) error {
 	return nil
 }
 
-func (d *Driver) Stop(ctx context.Context, name string, force bool) error {
+func (d *Driver) Stop(ctx context.Context, ref sandbox.InstanceRef, force bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	name := refName(ref)
 	op, err := d.client.UpdateInstanceState(name, api.InstanceStatePut{
 		Action:  "stop",
 		Timeout: 30,
@@ -532,34 +601,35 @@ func (d *Driver) Stop(ctx context.Context, name string, force bool) error {
 	return nil
 }
 
-func (d *Driver) Hibernate(ctx context.Context, name string) error {
-	if err := d.Stop(ctx, name, false); err != nil {
-		if fErr := d.Stop(ctx, name, true); fErr != nil {
-			return fmt.Errorf("incus hibernate %q: %w", name, fErr)
+func (d *Driver) Hibernate(ctx context.Context, ref sandbox.InstanceRef) error {
+	if err := d.Stop(ctx, ref, false); err != nil {
+		if fErr := d.Stop(ctx, ref, true); fErr != nil {
+			return fmt.Errorf("incus hibernate %q: %w", refName(ref), fErr)
 		}
 	}
 	return nil
 }
 
-func (d *Driver) Resume(ctx context.Context, name string) error {
-	if err := d.Start(ctx, name); err != nil {
-		return fmt.Errorf("incus resume start %q: %w", name, err)
+func (d *Driver) Resume(ctx context.Context, ref sandbox.InstanceRef) error {
+	if err := d.Start(ctx, ref); err != nil {
+		return fmt.Errorf("incus resume start %q: %w", refName(ref), err)
 	}
-	if err := d.WaitReady(ctx, name, 90*time.Second); err != nil {
-		return fmt.Errorf("incus resume wait ready %q: %w", name, err)
+	if err := d.WaitReady(ctx, ref, 90*time.Second); err != nil {
+		return fmt.Errorf("incus resume wait ready %q: %w", refName(ref), err)
 	}
 	return nil
 }
 
-func (d *Driver) Delete(ctx context.Context, name string) error {
+func (d *Driver) Delete(ctx context.Context, ref sandbox.InstanceRef) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	name := refName(ref)
 
 	// Best-effort force stop if currently running.
 	if state, _, err := d.client.GetInstanceState(name); err == nil && state != nil {
 		if !strings.EqualFold(state.Status, "Stopped") {
-			_ = d.Stop(ctx, name, true)
+			_ = d.Stop(ctx, ref, true)
 		}
 	} else if api.StatusErrorCheck(err, http.StatusNotFound) {
 		return nil
@@ -581,10 +651,29 @@ func (d *Driver) Delete(ctx context.Context, name string) error {
 	return nil
 }
 
-func (d *Driver) WaitReady(ctx context.Context, name string, timeout time.Duration) error {
+func (d *Driver) Inspect(ctx context.Context, ref sandbox.InstanceRef) (sandbox.InstanceStatus, error) {
+	if err := ctx.Err(); err != nil {
+		return sandbox.InstanceStatus{}, err
+	}
+	name := refName(ref)
+	if name == "" {
+		return sandbox.InstanceStatus{Ref: ref, State: "missing"}, nil
+	}
+	inst, _, err := d.client.GetInstance(name)
+	if err != nil {
+		if api.StatusErrorCheck(err, http.StatusNotFound) || strings.Contains(strings.ToLower(err.Error()), "not found") {
+			return sandbox.InstanceStatus{Ref: ref, State: "missing"}, nil
+		}
+		return sandbox.InstanceStatus{}, fmt.Errorf("incus inspect %q: %w", name, err)
+	}
+	return instanceToStatus(*inst), nil
+}
+
+func (d *Driver) WaitReady(ctx context.Context, ref sandbox.InstanceRef, timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = 90 * time.Second
 	}
+	name := refName(ref)
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -642,10 +731,11 @@ func (d *Driver) probeReady(ctx context.Context, name string) error {
 	return nil
 }
 
-func (d *Driver) OpenBridge(ctx context.Context, name string) (io.ReadWriteCloser, error) {
+func (d *Driver) OpenBridge(ctx context.Context, ref sandbox.InstanceRef) (io.ReadWriteCloser, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	name := refName(ref)
 
 	stdinR, stdinW := io.Pipe()
 	stdoutR, stdoutW := io.Pipe()
@@ -687,7 +777,7 @@ func (d *Driver) OpenBridge(ctx context.Context, name string) (io.ReadWriteClose
 	return b, nil
 }
 
-func (d *Driver) ListManaged(ctx context.Context) ([]string, error) {
+func (d *Driver) ListManaged(ctx context.Context) ([]sandbox.InstanceStatus, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -695,14 +785,90 @@ func (d *Driver) ListManaged(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("incus list instances: %w", err)
 	}
-	var names []string
+	statuses := make([]sandbox.InstanceStatus, 0, len(instances))
 	for _, inst := range instances {
 		if isManaged(inst.Name, inst.Config) {
-			names = append(names, inst.Name)
+			statuses = append(statuses, instanceToStatus(inst))
 		}
 	}
-	sort.Strings(names)
-	return names, nil
+	sort.Slice(statuses, func(i, j int) bool {
+		return statuses[i].Ref.Name < statuses[j].Ref.Name
+	})
+	return statuses, nil
+}
+
+// CheckBaseImage implements sandbox.ImageManager using the native Incus SDK
+// (no CLI subprocesses required when connected to Incus).
+func (d *Driver) CheckBaseImage(ctx context.Context, alias string) (bool, string, error) {
+	if err := ctx.Err(); err != nil {
+		return false, "", err
+	}
+	alias = strings.TrimSpace(alias)
+	if alias == "" {
+		return false, "", errors.New("image alias is required")
+	}
+
+	if d.client != nil {
+		entry, _, err := d.client.GetImageAlias(alias)
+		if err != nil {
+			if api.StatusErrorCheck(err, http.StatusNotFound) || strings.Contains(strings.ToLower(err.Error()), "not found") {
+				return false, "", nil
+			}
+			return false, "", err
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Fingerprint: %s\n", entry.Target)
+		if img, _, imgErr := d.client.GetImage(entry.Target); imgErr == nil && img != nil {
+			if len(img.Properties) > 0 {
+				b.WriteString("Properties:\n")
+				keys := make([]string, 0, len(img.Properties))
+				for k := range img.Properties {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					fmt.Fprintf(&b, "  %s: %s\n", k, img.Properties[k])
+				}
+			}
+		}
+		return true, b.String(), nil
+	}
+
+	out, err := exec.CommandContext(ctx, d.effectiveIncusBin(), "image", "info", alias).CombinedOutput()
+	if err != nil {
+		return false, "", nil
+	}
+	return true, string(out), nil
+}
+
+// ImportBaseImage implements sandbox.ImageManager by importing a unified base
+// VM image archive (.tar.zst) into Incus under the specified alias.
+func (d *Driver) ImportBaseImage(ctx context.Context, tarPath, alias string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	tarPath = strings.TrimSpace(tarPath)
+	alias = strings.TrimSpace(alias)
+	if tarPath == "" || alias == "" {
+		return errors.New("incus import base image: tarPath and alias are required")
+	}
+
+	bin := d.effectiveIncusBin()
+	// Best-effort remove existing alias before importing updated base image.
+	_ = exec.CommandContext(ctx, bin, "image", "alias", "delete", alias).Run()
+
+	out, err := exec.CommandContext(ctx, bin, "image", "import", tarPath, "--alias", alias).CombinedOutput()
+	if err != nil {
+		detail := strings.TrimSpace(string(out))
+		if len(detail) > 300 {
+			detail = detail[len(detail)-300:]
+		}
+		if detail != "" {
+			return fmt.Errorf("incus image import failed: %w (%s)", err, detail)
+		}
+		return fmt.Errorf("incus image import failed: %w", err)
+	}
+	return nil
 }
 
 func (d *Driver) pickStoragePool(profile string) string {
@@ -725,6 +891,37 @@ func (d *Driver) pickStoragePool(profile string) string {
 		}
 	}
 	return pools[0]
+}
+
+func refName(ref sandbox.InstanceRef) string {
+	if s := strings.TrimSpace(ref.ID); s != "" {
+		return s
+	}
+	return strings.TrimSpace(ref.Name)
+}
+
+func instanceToStatus(inst api.Instance) sandbox.InstanceStatus {
+	state := "stopped"
+	switch strings.ToLower(strings.TrimSpace(inst.Status)) {
+	case "running":
+		state = "running"
+	case "frozen":
+		state = "suspended"
+	case "stopped":
+		state = "stopped"
+	}
+	envID := ""
+	if inst.Config != nil {
+		envID = strings.TrimSpace(inst.Config[envIDConfigKey])
+	}
+	return sandbox.InstanceStatus{
+		Ref: sandbox.InstanceRef{
+			ID:   inst.Name,
+			Name: inst.Name,
+		},
+		State: state,
+		EnvID: envID,
+	}
 }
 
 func isManaged(name string, cfg api.ConfigMap) bool {

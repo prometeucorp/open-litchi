@@ -1,19 +1,15 @@
 package vmagent
 
 import (
-	"bytes"
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,37 +22,27 @@ import (
 
 	"github.com/prometeucorp/open-litchi/internal/blueprint"
 	"github.com/prometeucorp/open-litchi/internal/protocol"
-	"github.com/prometeucorp/open-litchi/internal/vmagent/adapters"
 )
 
 const (
-	DefaultSockPath     = "/run/litchi/vm-agent.sock"
-	DefaultInternalAddr = "127.0.0.1:9101"
-	DefaultWorkspace    = "/workspace"
+	DefaultSockPath  = "/run/litchi/vm-agent.sock"
+	DefaultRunDir    = "/run/litchi"
+	DefaultWorkspace = "/workspace"
 
-	maxHTTPBodyBytes  = 16 * 1024 * 1024 // 16 MiB (supports screenshot artifacts)
 	maxQueuedNotifs   = 256
 	maxDiffOutputSize = 4 * 1024 * 1024 // 4 MiB
-
-	serviceLogTailBytes     = 2048 // 2 KiB
-	serviceHTTPPollInterval = 1 * time.Second
-	serviceHTTPProbeTimeout = 3 * time.Second
-	serviceTCPPollInterval  = 500 * time.Millisecond
-	serviceTCPProbeTimeout  = 1 * time.Second
 )
 
-// Config configures the VM Agent daemon.
+// Config configures the pure Layer 1 VM Agent daemon.
 type Config struct {
-	SockPath      string
-	InternalAddr  string
-	InternalToken string
-	LLMProxyAddr  string
-	Workspace     string
-	MCPPath       string
-	ClaudeBin     string
-	CodexBin      string
-	OpenCodeBin   string
-	AgyBin        string
+	SockPath        string
+	Workspace       string
+	RunDir          string
+	HomeDir         string
+	SSHHostPubKey   string
+	SSHAddr         string
+	SSHReadyTimeout time.Duration
+	SkipSSHVerify   bool
 }
 
 type queuedNotification struct {
@@ -64,72 +50,43 @@ type queuedNotification struct {
 	params any
 }
 
-type runningService struct {
-	name    string
-	cmd     *exec.Cmd
-	done    chan struct{}
-	logPath string
-
-	exitMu  sync.Mutex
-	exitErr error
-}
-
-func (rs *runningService) getExitErr() error {
-	rs.exitMu.Lock()
-	defer rs.exitMu.Unlock()
-	return rs.exitErr
-}
-
-type serviceStatus struct {
-	Name     string
-	Port     int
-	Preview  bool
-	URL      string
-	ReadyURL string
-	LogPath  string
-	Ready    bool
-}
-
-// Daemon runs inside a sandbox VM (or local mock sandbox), serving yamux streams
-// over a Unix socket and an internal loopback HTTP API for litchi-mcp.
+// Daemon runs inside a sandbox VM (or local mock sandbox), serving Layer 1
+// Environment Hub yamux streams (RPC, PTY, loopback TCP dial) over a Unix socket.
+// Layer 2 Autonomous Agent Runner capabilities attach via IoC hooks so Layer 1
+// remains completely decoupled from internal/autonomous/*.
 type Daemon struct {
-	cfg           Config
-	internalToken string
+	cfg Config
 
+	ctxMu  sync.RWMutex
 	ctx    context.Context
 	cancel context.CancelFunc
 	ready  chan struct{}
 
-	mu              sync.Mutex
-	internalURL     string
-	sessionID       string
-	cliAdapter      string
-	defaultBranch   string
-	branchName      string
-	protectBranches []string
-	gitToken        string
-	persistent      bool
-	env             map[string]string
-	claudeAuth      *protocol.ClaudeAuthBundle
-	llmProxy        *protocol.LLMProxyRuntimeConfig
-	llmRelay        *llmProxyRelay
-	adapter         adapters.Adapter
-	blueprint       *blueprint.Blueprint
-	services        []*runningService
-	serviceStates   []serviceStatus
-	browserCfg      *persistentBrowserConfig
-	takeoverActive  bool
-	pendingHuman    map[string]chan string
-	lastHumanReqID  string
-	agyLoginActive  bool
-	agyLoginCancel  context.CancelFunc
-	agyLoginDone    chan struct{}
-	agentGen        uint64
-	lastPrompt      string
-	ptys            map[string]*os.File
-	activeBridgeWG  sync.WaitGroup
-	httpServer      *http.Server
-	unixListener    net.Listener
+	mu                sync.Mutex
+	envID             string
+	defaultBranch     string
+	branchName        string
+	protectBranches   []string
+	gitToken          string
+	persistent        bool
+	autonomousEnabled bool
+	env               map[string]string
+	repos             []protocol.RepoSpec
+	trackedRepos      []trackedRepo
+	blueprint         *blueprint.Blueprint
+	services          []*runningService
+	sshEnabled        bool
+	sshAuthorizedKeys []string
+	sshHostPublicKey  string
+	ptys              map[string]*os.File
+	activeBridgeWG    sync.WaitGroup
+	unixListener      net.Listener
+
+	hooksMu        sync.RWMutex
+	extraHandlers  map[string]protocol.RPCHandler
+	postSetupHooks []func(ctx context.Context, params protocol.VMSetupParams) error
+	postResumeHook []func(ctx context.Context, params protocol.VMResumeParams) error
+	beforeStopHook []func()
 
 	rpcMu        sync.Mutex
 	yamuxSess    *yamux.Session
@@ -137,107 +94,239 @@ type Daemon struct {
 	queuedNotifs []queuedNotification
 }
 
-// New constructs a new VM Agent Daemon with sane defaults.
+// New constructs a new pure Layer 1 VM Agent Daemon with sane defaults.
 func New(cfg Config) *Daemon {
+	isDefaultSock := cfg.SockPath == "" || cfg.SockPath == DefaultSockPath
 	if cfg.SockPath == "" {
 		cfg.SockPath = DefaultSockPath
-	}
-	if cfg.InternalAddr == "" {
-		cfg.InternalAddr = DefaultInternalAddr
-	}
-	if cfg.LLMProxyAddr == "" {
-		cfg.LLMProxyAddr = DefaultLLMProxyAddr
 	}
 	if cfg.Workspace == "" {
 		cfg.Workspace = DefaultWorkspace
 	}
-	token := cfg.InternalToken
-	if token == "" {
-		token = os.Getenv("LITCHI_INTERNAL_TOKEN")
+	if cfg.RunDir == "" {
+		if isDefaultSock || filepath.Clean(cfg.Workspace) == DefaultWorkspace {
+			cfg.RunDir = DefaultRunDir
+		} else {
+			cfg.RunDir = filepath.Join(filepath.Dir(filepath.Clean(cfg.Workspace)), ".litchi-run-"+filepath.Base(filepath.Clean(cfg.Workspace)))
+		}
 	}
-	if token == "" {
-		token = uuid.NewString()
+	if cfg.SSHHostPubKey == "" && isDefaultSock {
+		cfg.SSHHostPubKey = DefaultSSHHostPubKeyPath
+	}
+	if cfg.SSHAddr == "" && cfg.SSHHostPubKey != "" {
+		cfg.SSHAddr = DefaultSSHAddr
 	}
 
 	return &Daemon{
 		cfg:           cfg,
-		internalToken: token,
 		ready:         make(chan struct{}),
 		env:           make(map[string]string),
-		pendingHuman:  make(map[string]chan string),
 		ptys:          make(map[string]*os.File),
+		extraHandlers: make(map[string]protocol.RPCHandler),
 	}
 }
 
-// Ready returns a channel closed once both the internal HTTP server and Unix socket listener are bound.
+// Ready returns a channel closed once the Unix socket listener is bound.
 func (d *Daemon) Ready() <-chan struct{} {
 	return d.ready
 }
 
-// InternalURL returns the bound loopback HTTP base URL (e.g. "http://127.0.0.1:9101").
-func (d *Daemon) InternalURL() string {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.internalURL
+// Workspace returns the configured workspace root directory inside the VM.
+func (d *Daemon) Workspace() string {
+	return d.cfg.Workspace
 }
 
-// InternalToken returns the bearer token expected by the internal HTTP API.
-func (d *Daemon) InternalToken() string {
-	return d.internalToken
-}
-
-// LLMProxyAddr returns the bound loopback address of the LLM proxy relay if started.
-func (d *Daemon) LLMProxyAddr() string {
+// RunDir returns the RAM-only tmpfs runtime directory (default /run/litchi).
+func (d *Daemon) RunDir() string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.llmRelay == nil {
-		return ""
+	return d.runDirLocked()
+}
+
+func (d *Daemon) runDirLocked() string {
+	if strings.TrimSpace(d.cfg.RunDir) != "" {
+		return d.cfg.RunDir
 	}
-	return d.llmRelay.Addr()
+	return DefaultRunDir
 }
 
-// Run starts the loopback HTTP server and Unix socket yamux listener, blocking until ctx is canceled.
+// HomeDir returns the effective home directory for the VM agent user.
+func (d *Daemon) HomeDir() string {
+	if h := strings.TrimSpace(d.cfg.HomeDir); h != "" {
+		return h
+	}
+	if h := strings.TrimSpace(os.Getenv("HOME")); h != "" {
+		return h
+	}
+	if h, err := os.UserHomeDir(); err == nil {
+		return h
+	}
+	return ""
+}
+
+// EnvID returns the active Layer 1 environment ID.
+func (d *Daemon) EnvID() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.envID
+}
+
+// SetEnvID sets the active Layer 1 environment ID when not already populated.
+func (d *Daemon) SetEnvID(id string) {
+	if strings.TrimSpace(id) == "" {
+		return
+	}
+	d.mu.Lock()
+	d.envID = id
+	d.mu.Unlock()
+}
+
+// Context returns the running daemon context (or context.Background() before Run).
+func (d *Daemon) Context() context.Context {
+	d.ctxMu.RLock()
+	ctx := d.ctx
+	d.ctxMu.RUnlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+// Blueprint returns a copy of the active parsed Blueprint, or nil if none loaded.
+func (d *Daemon) Blueprint() *blueprint.Blueprint {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.blueprint == nil {
+		return nil
+	}
+	cp := *d.blueprint
+	return &cp
+}
+
+// SetAutonomousEnabled marks whether the Layer 2 autonomous runner is attached.
+func (d *Daemon) SetAutonomousEnabled(enabled bool) {
+	d.mu.Lock()
+	d.autonomousEnabled = enabled
+	d.mu.Unlock()
+}
+
+// AutonomousEnabled reports whether the Layer 2 autonomous runner is attached.
+func (d *Daemon) AutonomousEnabled() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.autonomousEnabled
+}
+
+// EnvSnapshot returns a copy of the current runtime environment variables.
+func (d *Daemon) EnvSnapshot() map[string]string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make(map[string]string, len(d.env))
+	for k, v := range d.env {
+		out[k] = v
+	}
+	return out
+}
+
+// UpdateRuntimeEnv atomically updates runtime environment variables, rewrites
+// <runDir>/env.sh (excluding LITCHI_INTERNAL_TOKEN / LITCHI_INTERNAL_URL), and
+// refreshes any workspace.env_files tmpfs symlinks.
+func (d *Daemon) UpdateRuntimeEnv(set map[string]string, unset []string) error {
+	d.mu.Lock()
+	if d.env == nil {
+		d.env = make(map[string]string, len(set))
+	}
+	for _, k := range unset {
+		delete(d.env, k)
+	}
+	for k, v := range set {
+		if k == "LITCHI_INTERNAL_TOKEN" || k == "LITCHI_INTERNAL_URL" {
+			continue
+		}
+		d.env[k] = v
+	}
+	err := d.writeRuntimeEnvFileLocked()
+	var envFiles []blueprint.EnvFileSpec
+	if d.blueprint != nil && len(d.blueprint.Workspace.EnvFiles) > 0 {
+		envFiles = append([]blueprint.EnvFileSpec(nil), d.blueprint.Workspace.EnvFiles...)
+	}
+	d.mu.Unlock()
+
+	if err != nil {
+		return err
+	}
+	if len(envFiles) > 0 {
+		_ = d.applyWorkspaceEnvFiles(d.Context(), envFiles)
+	}
+	return nil
+}
+
+// RegisterRPCHandler registers a Layer 2 (or extension) JSON-RPC handler on the
+// daemon and immediately binds it to any active upstream RPC connection.
+func (d *Daemon) RegisterRPCHandler(method string, h protocol.RPCHandler) {
+	d.hooksMu.Lock()
+	d.extraHandlers[method] = h
+	d.hooksMu.Unlock()
+
+	d.rpcMu.Lock()
+	rpc := d.rpcConn
+	d.rpcMu.Unlock()
+	if rpc != nil {
+		rpc.Handle(method, h)
+	}
+}
+
+// RegisterPostSetupHook registers a hook invoked at the end of vm.setup.
+func (d *Daemon) RegisterPostSetupHook(fn func(ctx context.Context, params protocol.VMSetupParams) error) {
+	if fn == nil {
+		return
+	}
+	d.hooksMu.Lock()
+	d.postSetupHooks = append(d.postSetupHooks, fn)
+	d.hooksMu.Unlock()
+}
+
+// RegisterPostResumeHook registers a hook invoked at the end of vm.resume.
+func (d *Daemon) RegisterPostResumeHook(fn func(ctx context.Context, params protocol.VMResumeParams) error) {
+	if fn == nil {
+		return
+	}
+	d.hooksMu.Lock()
+	d.postResumeHook = append(d.postResumeHook, fn)
+	d.hooksMu.Unlock()
+}
+
+// RegisterBeforeStopHook registers a cleanup callback invoked during Daemon shutdown
+// before Layer 1 services and the yamux bridge close.
+func (d *Daemon) RegisterBeforeStopHook(fn func()) {
+	if fn == nil {
+		return
+	}
+	d.hooksMu.Lock()
+	d.beforeStopHook = append(d.beforeStopHook, fn)
+	d.hooksMu.Unlock()
+}
+
+// Run starts the Unix socket yamux listener and blocks until ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) error {
-	d.ctx, d.cancel = context.WithCancel(ctx)
-	defer d.cancel()
+	runCtx, cancel := context.WithCancel(ctx)
+	d.ctxMu.Lock()
+	d.ctx = runCtx
+	d.cancel = cancel
+	d.ctxMu.Unlock()
+	defer cancel()
 
 	if err := os.MkdirAll(d.cfg.Workspace, 0o755); err != nil {
 		return fmt.Errorf("ensure workspace %q: %w", d.cfg.Workspace, err)
 	}
 
-	// 1. Start internal loopback HTTP server.
-	httpLn, err := net.Listen("tcp", d.cfg.InternalAddr)
-	if err != nil {
-		return fmt.Errorf("listen internal http %q: %w", d.cfg.InternalAddr, err)
-	}
-	d.mu.Lock()
-	d.internalURL = "http://" + httpLn.Addr().String()
-	httpSrv := &http.Server{
-		Handler:           d.internalHTTPHandler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		WriteTimeout:      0, // Required: /internal/human-request long-polls until operator replies.
-	}
-	d.httpServer = httpSrv
-	d.mu.Unlock()
-
-	httpErrCh := make(chan error, 1)
-	go func() {
-		if err := httpSrv.Serve(httpLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			httpErrCh <- err
-		}
-		close(httpErrCh)
-	}()
-
-	// 2. Start Unix socket listener for bridge connections.
 	if err := os.MkdirAll(filepath.Dir(d.cfg.SockPath), 0o755); err != nil {
-		_ = httpSrv.Close()
 		return fmt.Errorf("mkdir socket dir: %w", err)
 	}
 	_ = os.Remove(d.cfg.SockPath)
 
 	unixLn, err := net.Listen("unix", d.cfg.SockPath)
 	if err != nil {
-		_ = httpSrv.Close()
 		return fmt.Errorf("listen unix %q: %w", d.cfg.SockPath, err)
 	}
 	_ = os.Chmod(d.cfg.SockPath, 0o660)
@@ -253,7 +342,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		for {
 			conn, err := unixLn.Accept()
 			if err != nil {
-				if d.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				if runCtx.Err() != nil || errors.Is(err, net.ErrClosed) {
 					close(acceptErrCh)
 					return
 				}
@@ -264,18 +353,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 			d.activeBridgeWG.Add(1)
 			go func(c net.Conn) {
 				defer d.activeBridgeWG.Done()
-				d.handleBridgeConn(d.ctx, c)
+				d.handleBridgeConn(runCtx, c)
 			}(conn)
 		}
 	}()
 
 	var runErr error
 	select {
-	case <-d.ctx.Done():
-	case err := <-httpErrCh:
-		if err != nil {
-			runErr = err
-		}
+	case <-runCtx.Done():
 	case err := <-acceptErrCh:
 		if err != nil {
 			runErr = err
@@ -287,37 +372,31 @@ func (d *Daemon) Run(ctx context.Context) error {
 }
 
 func (d *Daemon) shutdown() {
-	d.cancel()
+	d.ctxMu.RLock()
+	cancel := d.cancel
+	d.ctxMu.RUnlock()
+	if cancel != nil {
+		cancel()
+	}
 
 	d.mu.Lock()
-	d.agentGen++
 	unixLn := d.unixListener
-	httpSrv := d.httpServer
-	relay := d.llmRelay
-	d.llmRelay = nil
 	d.mu.Unlock()
 
-	if relay != nil {
-		_ = relay.Close()
-	}
 	if unixLn != nil {
 		_ = unixLn.Close()
 	}
 	_ = os.Remove(d.cfg.SockPath)
 
-	d.cancelAgyLogin()
-	d.cancelAllPendingHuman()
-
-	if httpSrv != nil {
-		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = httpSrv.Shutdown(shutCtx)
-		cancel()
+	// Invoke Layer 2 / extension cleanup hooks before tearing down L1 services & bridge.
+	d.hooksMu.RLock()
+	beforeStop := append([]func(){}, d.beforeStopHook...)
+	d.hooksMu.RUnlock()
+	for _, fn := range beforeStop {
+		fn()
 	}
 
-	stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	d.stopAgentAndServices(stopCtx)
-	cancel()
-
+	d.stopServices()
 	d.closeAllPTYs()
 
 	d.rpcMu.Lock()
@@ -431,7 +510,9 @@ func (d *Daemon) detachRPCConn(sess *yamux.Session, rpc *protocol.RPCConn) {
 	_ = rpc.Close()
 }
 
-func (d *Daemon) openUpstreamStream(ctx context.Context, hdr protocol.StreamHeader) (*yamux.Stream, error) {
+// OpenUpstreamStream opens a VM-initiated yamux stream over the active node bridge
+// and writes hdr as its stream header (used by L2 LLMProxy relay).
+func (d *Daemon) OpenUpstreamStream(ctx context.Context, hdr protocol.StreamHeader) (*yamux.Stream, error) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		d.rpcMu.Lock()
@@ -468,7 +549,9 @@ func (d *Daemon) enqueueNotification(method string, params any) {
 	d.queuedNotifs = append(d.queuedNotifs, queuedNotification{method: method, params: params})
 }
 
-func (d *Daemon) notifyUpstream(method string, params any) {
+// NotifyUpstream sends a JSON-RPC notification over the active node bridge,
+// queuing it in bounded memory if the bridge is temporarily disconnected.
+func (d *Daemon) NotifyUpstream(method string, params any) {
 	d.rpcMu.Lock()
 	rpc := d.rpcConn
 	d.rpcMu.Unlock()
@@ -482,7 +565,8 @@ func (d *Daemon) notifyUpstream(method string, params any) {
 	}
 }
 
-func (d *Daemon) callUpstream(ctx context.Context, method string, params any, out any) error {
+// CallUpstream performs a synchronous JSON-RPC call over the active node bridge.
+func (d *Daemon) CallUpstream(ctx context.Context, method string, params any, out any) error {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		d.rpcMu.Lock()
@@ -503,7 +587,8 @@ func (d *Daemon) callUpstream(ctx context.Context, method string, params any, ou
 	}
 }
 
-func (d *Daemon) emitEvent(eventType protocol.EventType, payload any) {
+// EmitLog sends a Layer 1 environment infrastructure log notification upstream.
+func (d *Daemon) EmitLog(eventType protocol.EnvEventType, payload any) {
 	var raw json.RawMessage
 	if payload == nil {
 		raw = json.RawMessage("{}")
@@ -517,69 +602,66 @@ func (d *Daemon) emitEvent(eventType protocol.EventType, payload any) {
 			raw = b
 		}
 	}
+	if eventType == "" {
+		eventType = protocol.EnvEventLog
+	}
 
-	d.notifyUpstream("server.session.event", protocol.SessionEventNotification{
-		SessionID: d.getSessionID(),
+	d.NotifyUpstream(protocol.RPCServerEnvLog, protocol.EnvLogNotification{
+		EnvID:     d.EnvID(),
 		Type:      eventType,
 		Payload:   raw,
 		Timestamp: time.Now().UTC(),
 	})
 }
 
-func (d *Daemon) emitState(state protocol.SessionState, reason, pendingHumanReqID string, takeover *bool) {
-	d.notifyUpstream("server.session.state", protocol.SessionStateNotification{
-		SessionID:             d.getSessionID(),
-		State:                 state,
-		Reason:                reason,
-		PendingHumanRequestID: pendingHumanReqID,
-		TakeoverActive:        takeover,
-	})
-}
-
-// emitStateSync sends a state transition synchronously via RPC Call so upstream
-// commits the transition before subsequent agent actions can emit newer states.
-// Falls back to buffered notification if the bridge is temporarily disconnected.
-func (d *Daemon) emitStateSync(ctx context.Context, state protocol.SessionState, reason, pendingHumanReqID string, takeover *bool) {
-	notif := protocol.SessionStateNotification{
-		SessionID:             d.getSessionID(),
-		State:                 state,
-		Reason:                reason,
-		PendingHumanRequestID: pendingHumanReqID,
-		TakeoverActive:        takeover,
-	}
-	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := d.callUpstream(callCtx, "server.session.state", notif, nil); err != nil {
-		d.notifyUpstream("server.session.state", notif)
-	}
-}
-
-func (d *Daemon) getSessionID() string {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.sessionID
+// RegisterPreview registers a running loopback HTTP preview port with the Control Plane.
+func (d *Daemon) RegisterPreview(ctx context.Context, name string, port int, readyURL string) (protocol.EnvPreviewRegisterResult, error) {
+	var res protocol.EnvPreviewRegisterResult
+	err := d.CallUpstream(ctx, protocol.RPCServerEnvPreview, protocol.EnvPreviewRegisterParams{
+		EnvID:    d.EnvID(),
+		Name:     name,
+		Port:     port,
+		ReadyURL: readyURL,
+	}, &res)
+	return res, err
 }
 
 func (d *Daemon) registerRPCHandlers(rpc *protocol.RPCConn) {
-	rpc.Handle("vm.health", d.rpcHealth)
-	rpc.Handle("vm.setup", d.rpcSetup)
-	rpc.Handle("vm.resume", d.rpcResume)
-	rpc.Handle("vm.snapshot.build_steps", d.rpcSnapshotBuildSteps)
-	rpc.Handle("vm.agent.start", d.rpcAgentStart)
-	rpc.Handle("vm.agent.send_message", d.rpcAgentSendMessage)
-	rpc.Handle("vm.agent.human_reply", d.rpcAgentHumanReply)
-	rpc.Handle("vm.agent.takeover", d.rpcAgentTakeover)
-	rpc.Handle("vm.agent.stop", d.rpcAgentStop)
-	rpc.Handle("vm.git.diff", d.rpcGitDiff)
-	rpc.Handle("vm.git.push", d.rpcGitPush)
-	rpc.Handle("vm.pty.resize", d.rpcPTYResize)
+	rpc.Handle(protocol.RPCVMHealth, d.rpcHealth)
+	rpc.Handle(protocol.RPCVMSetup, d.rpcSetup)
+	rpc.Handle(protocol.RPCVMResume, d.rpcResume)
+	rpc.Handle(protocol.RPCVMSnapshotBuildSteps, d.rpcSnapshotBuildSteps)
+	rpc.Handle(protocol.RPCVMGitDiff, d.rpcGitDiff)
+	rpc.Handle(protocol.RPCVMGitPush, d.rpcGitPush)
+	rpc.Handle(protocol.RPCVMPTYResize, d.rpcPTYResize)
+	rpc.Handle(protocol.RPCVMServicesStatus, d.rpcServicesStatus)
+	rpc.Handle(protocol.RPCVMServicesRestart, d.rpcServicesRestart)
+	rpc.Handle(protocol.RPCVMSSHKeys, d.rpcSSHKeys)
+
+	d.hooksMu.RLock()
+	for method, h := range d.extraHandlers {
+		rpc.Handle(method, h)
+	}
+	d.hooksMu.RUnlock()
 }
 
-func (d *Daemon) rpcHealth(_ context.Context, _ json.RawMessage) (any, error) {
+func (d *Daemon) rpcHealth(ctx context.Context, _ json.RawMessage) (any, error) {
+	pubKey, sshReady, _ := d.pollSSHHostPublicKey(ctx, false)
+	d.mu.Lock()
+	envID := d.envID
+	auto := d.autonomousEnabled
+	if pubKey == "" {
+		pubKey = d.sshHostPublicKey
+	}
+	d.mu.Unlock()
+
 	return protocol.VMHealthResult{
-		OK:        true,
-		SessionID: d.getSessionID(),
-		Workspace: d.cfg.Workspace,
+		OK:                true,
+		EnvID:             envID,
+		Workspace:         d.cfg.Workspace,
+		AutonomousEnabled: auto,
+		SSHReady:          sshReady,
+		SSHHostPublicKey:  pubKey,
 	}, nil
 }
 
@@ -592,8 +674,8 @@ func (d *Daemon) rpcSetup(ctx context.Context, raw json.RawMessage) (any, error)
 	}
 
 	d.mu.Lock()
-	if params.SessionID != "" {
-		d.sessionID = params.SessionID
+	if params.EnvID != "" {
+		d.envID = params.EnvID
 	}
 	if params.DefaultBranch != "" {
 		d.defaultBranch = params.DefaultBranch
@@ -608,88 +690,129 @@ func (d *Daemon) rpcSetup(ctx context.Context, raw json.RawMessage) (any, error)
 		d.gitToken = params.GitToken
 	}
 	d.persistent = params.Persistent
+	d.sshEnabled = params.SSHEnabled
 	d.env = make(map[string]string, len(params.Env))
 	for k, v := range params.Env {
+		if k == "LITCHI_INTERNAL_TOKEN" || k == "LITCHI_INTERNAL_URL" {
+			continue
+		}
 		d.env[k] = v
 	}
-	if params.ClaudeAuth != nil {
-		authCopy := *params.ClaudeAuth
-		d.claudeAuth = &authCopy
-	}
-	if params.LLMProxy != nil {
-		lpCopy := *params.LLMProxy
-		d.llmProxy = &lpCopy
-	}
-	protected := d.protectedBranchesLocked(nil)
 	gitToken := d.gitToken
+	protected := d.protectedBranchesLocked(nil)
+	askpassErr := d.writeGitAskpassLocked(gitToken)
+	envFileErr := d.writeRuntimeEnvFileLocked()
 	d.mu.Unlock()
+
+	if askpassErr != nil {
+		return nil, askpassErr
+	}
+	if envFileErr != nil {
+		return nil, envFileErr
+	}
 
 	if err := os.MkdirAll(d.cfg.Workspace, 0o755); err != nil {
 		return nil, fmt.Errorf("create workspace: %w", err)
 	}
 
-	// Start zero-host-exposure LLM proxy loopback relay when enabled.
-	if params.LLMProxy != nil && params.LLMProxy.Enabled {
-		if err := d.ensureLLMProxyRelay(); err != nil {
+	// Materialize RAM-only runtime_files + ephemeral_runtime_files strictly inside tmpfs.
+	allRuntimeFiles := make([]protocol.RuntimeFile, 0, len(params.RuntimeFiles)+len(params.EphemeralRuntimeFiles))
+	allRuntimeFiles = append(allRuntimeFiles, params.RuntimeFiles...)
+	allRuntimeFiles = append(allRuntimeFiles, params.EphemeralRuntimeFiles...)
+	if err := d.applyRuntimeFiles(allRuntimeFiles); err != nil {
+		return nil, err
+	}
+
+	// Apply ephemeral SSH authorized_keys (replace=true on fresh setup).
+	if _, err := d.applySSHAuthorizedKeys(params.SSHAuthorizedKeys, true); err != nil {
+		return nil, err
+	}
+
+	// Setup repositories: v2 explicit params.Repos, v1 single RepoURL, or Golden Snapshot / blueprint repos.
+	var tracked []trackedRepo
+	switch {
+	case len(params.Repos) > 0:
+		norm, err := normalizeRepoSpecs(d.cfg.Workspace, params.Repos)
+		if err != nil {
 			return nil, err
 		}
-	}
-
-	// Write runtime-only OAuth credentials if supplied (never logged).
-	if params.ClaudeAuth != nil && params.ClaudeAuth.Mode == "oauth_copy" {
-		if err := writeRuntimeClaudeAuth(params.ClaudeAuth); err != nil {
-			return nil, fmt.Errorf("write runtime claude auth: %w", err)
+		if err := d.setupRepos(ctx, norm, params.BranchName, gitToken, false); err != nil {
+			return nil, err
 		}
-	}
-
-	// Clone repo and checkout working branch if RepoURL is specified, or checkout
-	// the working branch on a pre-cloned Golden Snapshot workspace.
-	if strings.TrimSpace(params.RepoURL) != "" {
+		tracked = norm
+	case strings.TrimSpace(params.RepoURL) != "":
 		if err := d.setupGitRepo(ctx, params.RepoURL, params.DefaultBranch, params.BranchName, gitToken); err != nil {
 			return nil, err
 		}
-	} else if strings.TrimSpace(params.BranchName) != "" {
-		if _, err := os.Stat(filepath.Join(d.cfg.Workspace, ".git")); err == nil {
-			if out, err := d.runGit(ctx, "checkout", "-B", params.BranchName); err != nil {
-				return nil, fmt.Errorf("git checkout -B %q failed: %w (%s)", params.BranchName, err, strings.TrimSpace(out))
+		tracked = []trackedRepo{{
+			Name:          "workspace",
+			URL:           strings.TrimSpace(params.RepoURL),
+			RelPath:       ".",
+			AbsDir:        filepath.Clean(d.cfg.Workspace),
+			DefaultBranch: strings.TrimSpace(params.DefaultBranch),
+			Branch:        strings.TrimSpace(params.BranchName),
+			Primary:       true,
+		}}
+	}
+
+	// Load blueprint from inline YAML, /workspace/litchi.yaml, or primary repo litchi.yaml.
+	bp, err := d.loadBlueprint(params.BlueprintYAML, tracked)
+	if err != nil {
+		return nil, err
+	}
+
+	// If no explicit Repos/RepoURL were provided in params, check blueprint v2 repos or snapshot single-repo branch checkout.
+	if len(tracked) == 0 {
+		if bp.IsMultiRepo() {
+			norm, err := normalizeRepoSpecs(d.cfg.Workspace, blueprintReposToProtocol(bp.OrderedRepos()))
+			if err != nil {
+				return nil, err
+			}
+			if err := d.setupRepos(ctx, norm, params.BranchName, gitToken, false); err != nil {
+				return nil, err
+			}
+			tracked = norm
+		} else if strings.TrimSpace(params.BranchName) != "" {
+			if _, sErr := os.Stat(filepath.Join(d.cfg.Workspace, ".git")); sErr == nil {
+				if err := checkoutGitBranch(ctx, d.cfg.Workspace, os.Environ(), params.BranchName); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
 
-	// Install git pre-push guardrail hook whenever workspace is a git repository.
-	if err := InstallPrePushHook(d.cfg.Workspace, protected); err != nil {
-		return nil, fmt.Errorf("install git pre-push hook: %w", err)
+	// Initialize clean local umbrella git root when workspace.orca_root == "workspace"
+	// and no repository is cloned directly at ".".
+	if bp.EffectiveOrcaRoot() == blueprint.OrcaRootWorkspace && len(tracked) > 0 {
+		if err := d.ensureUmbrellaGitRoot(ctx, tracked); err != nil {
+			return nil, err
+		}
 	}
 
-	// Parse blueprint from inline override or workspace litchi.yaml.
-	bp, err := d.loadBlueprint(params.BlueprintYAML)
-	if err != nil {
-		return nil, err
-	}
 	bpCopy := bp
 	d.mu.Lock()
 	d.blueprint = &bpCopy
+	d.trackedRepos = tracked
+	d.repos = trackedToProtocolRepos(tracked)
 	d.mu.Unlock()
 
+	// Install git pre-push guardrail hooks across every repository in the workspace.
+	if err := d.installAllPrePushHooks(tracked, protected); err != nil {
+		return nil, err
+	}
+
+	if err := d.writeWorkspaceMetadata(); err != nil {
+		return nil, fmt.Errorf("write workspace metadata: %w", err)
+	}
+
+	// Materialize workspace.env_files as RAM-only tmpfs symlinks.
+	if err := d.applyWorkspaceEnvFiles(ctx, bp.Workspace.EnvFiles); err != nil {
+		return nil, err
+	}
+
 	// Run blueprint start commands sequentially.
-	for _, cmdStr := range bp.Start.Commands {
-		if strings.TrimSpace(cmdStr) == "" {
-			continue
-		}
-		d.emitEvent(protocol.EventLog, map[string]any{
-			"source":  "vm.setup",
-			"command": cmdStr,
-		})
-		out, err := d.runShellCommand(ctx, cmdStr)
-		if len(out) > 0 {
-			d.emitEvent(protocol.EventLog, map[string]any{
-				"source": "vm.setup",
-				"text":   adapters.SanitizeString(string(out)),
-			})
-		}
-		if err != nil {
-			return nil, fmt.Errorf("start command %q failed: %w (%s)", cmdStr, err, strings.TrimSpace(string(out)))
-		}
+	if err := d.runCommandSteps(ctx, "vm.setup", bp.Start.Commands, d.MergedProcessEnv(), gitToken); err != nil {
+		return nil, err
 	}
 
 	// Start blueprint services and block until every service passes its readiness gate.
@@ -697,13 +820,35 @@ func (d *Daemon) rpcSetup(ctx context.Context, raw json.RawMessage) (any, error)
 		return nil, err
 	}
 
-	d.ensurePersistentBrowserAndOpenURL(ctx, d.firstReadyServiceURL())
+	// Poll ephemeral SSH host public key if SSH is enabled or keys were provided.
+	var sshPubKey string
+	if params.SSHEnabled || len(params.SSHAuthorizedKeys) > 0 {
+		pubKey, _, sshErr := d.pollSSHHostPublicKey(ctx, params.SSHEnabled)
+		if sshErr != nil {
+			return nil, sshErr
+		}
+		sshPubKey = pubKey
+	}
 
-	return map[string]any{"ok": true}, nil
+	// Invoke registered post-setup hooks (if any).
+	d.hooksMu.RLock()
+	hooks := append([]func(context.Context, protocol.VMSetupParams) error(nil), d.postSetupHooks...)
+	d.hooksMu.RUnlock()
+	for _, fn := range hooks {
+		if err := fn(ctx, params); err != nil {
+			return nil, err
+		}
+	}
+
+	return protocol.VMSetupResult{
+		OK:               true,
+		SSHHostPublicKey: sshPubKey,
+		Services:         d.ServiceStates(),
+	}, nil
 }
 
 func (d *Daemon) rpcResume(ctx context.Context, raw json.RawMessage) (any, error) {
-	var params protocol.SessionResumeParams
+	var params protocol.VMResumeParams
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &params); err != nil {
 			return nil, fmt.Errorf("invalid vm.resume params: %w", err)
@@ -711,23 +856,19 @@ func (d *Daemon) rpcResume(ctx context.Context, raw json.RawMessage) (any, error
 	}
 
 	d.mu.Lock()
-	if params.SessionID != "" {
-		d.sessionID = params.SessionID
-	}
-	if params.CLIAdapter != "" {
-		d.cliAdapter = params.CLIAdapter
+	if params.EnvID != "" {
+		d.envID = params.EnvID
 	}
 	if len(params.RuntimeEnv) > 0 {
 		if d.env == nil {
 			d.env = make(map[string]string, len(params.RuntimeEnv))
 		}
 		for k, v := range params.RuntimeEnv {
+			if k == "LITCHI_INTERNAL_TOKEN" || k == "LITCHI_INTERNAL_URL" {
+				continue
+			}
 			d.env[k] = v
 		}
-	}
-	if params.ClaudeAuth != nil {
-		authCopy := *params.ClaudeAuth
-		d.claudeAuth = &authCopy
 	}
 	if params.GitToken != "" {
 		d.gitToken = params.GitToken
@@ -735,83 +876,100 @@ func (d *Daemon) rpcResume(ctx context.Context, raw json.RawMessage) (any, error
 	if len(params.ProtectBranches) > 0 {
 		d.protectBranches = append([]string(nil), params.ProtectBranches...)
 	}
-	if params.LLMProxy != nil {
-		lpCopy := *params.LLMProxy
-		if lpCopy.Token == "" && params.LLMProxyToken != "" {
-			lpCopy.Token = params.LLMProxyToken
-		}
-		d.llmProxy = &lpCopy
-	} else if params.LLMProxyToken != "" {
-		if d.llmProxy == nil {
-			d.llmProxy = &protocol.LLMProxyRuntimeConfig{Enabled: true, Token: params.LLMProxyToken}
-		} else {
-			d.llmProxy.Enabled = true
-			d.llmProxy.Token = params.LLMProxyToken
-		}
-	}
-	llmEnabled := d.llmProxy != nil && d.llmProxy.Enabled
+	d.sshEnabled = params.SSHEnabled
+	gitToken := d.gitToken
 	protected := d.protectedBranchesLocked(nil)
+	askpassErr := d.writeGitAskpassLocked(gitToken)
+	envFileErr := d.writeRuntimeEnvFileLocked()
 	d.mu.Unlock()
 
-	if llmEnabled {
-		if err := d.ensureLLMProxyRelay(); err != nil {
-			return nil, err
-		}
+	if askpassErr != nil {
+		return nil, askpassErr
 	}
-	if params.ClaudeAuth != nil && params.ClaudeAuth.Mode == "oauth_copy" {
-		if err := writeRuntimeClaudeAuth(params.ClaudeAuth); err != nil {
-			return nil, fmt.Errorf("write runtime claude auth: %w", err)
-		}
-	}
-	if err := InstallPrePushHook(d.cfg.Workspace, protected); err != nil {
-		return nil, fmt.Errorf("install git pre-push hook: %w", err)
+	if envFileErr != nil {
+		return nil, envFileErr
 	}
 
-	// Auto-heal environment on resume: reload blueprint, run resume.commands,
-	// and restart services waiting for full readiness before returning.
+	allRuntimeFiles := make([]protocol.RuntimeFile, 0, len(params.RuntimeFiles)+len(params.EphemeralRuntimeFiles))
+	allRuntimeFiles = append(allRuntimeFiles, params.RuntimeFiles...)
+	allRuntimeFiles = append(allRuntimeFiles, params.EphemeralRuntimeFiles...)
+	if err := d.applyRuntimeFiles(allRuntimeFiles); err != nil {
+		return nil, err
+	}
+
+	if _, err := d.applySSHAuthorizedKeys(params.SSHAuthorizedKeys, true); err != nil {
+		return nil, err
+	}
+
 	bp, err := d.loadBlueprintForResume(params.BlueprintYAML)
 	if err != nil {
 		return nil, err
 	}
+
 	bpCopy := bp
 	d.mu.Lock()
 	d.blueprint = &bpCopy
+	if len(d.trackedRepos) == 0 && bp.IsMultiRepo() {
+		if norm, nErr := normalizeRepoSpecs(d.cfg.Workspace, blueprintReposToProtocol(bp.OrderedRepos())); nErr == nil {
+			d.trackedRepos = norm
+			d.repos = trackedToProtocolRepos(norm)
+		}
+	}
+	tracked := append([]trackedRepo(nil), d.trackedRepos...)
 	d.mu.Unlock()
 
-	for _, cmdStr := range bp.Resume.Commands {
-		if strings.TrimSpace(cmdStr) == "" {
-			continue
-		}
-		d.emitEvent(protocol.EventLog, map[string]any{
-			"source":  "vm.resume",
-			"command": cmdStr,
-		})
-		out, err := d.runShellCommand(ctx, cmdStr)
-		if len(out) > 0 {
-			d.emitEvent(protocol.EventLog, map[string]any{
-				"source": "vm.resume",
-				"text":   adapters.SanitizeString(string(out)),
-			})
-		}
-		if err != nil {
-			return nil, fmt.Errorf("resume command %q failed: %w (%s)", cmdStr, err, strings.TrimSpace(string(out)))
-		}
+	if len(tracked) == 0 {
+		tracked = d.resolveTrackedRepos()
+	}
+
+	if err := d.installAllPrePushHooks(tracked, protected); err != nil {
+		return nil, err
+	}
+	if err := d.writeWorkspaceMetadata(); err != nil {
+		return nil, fmt.Errorf("write workspace metadata: %w", err)
+	}
+	if err := d.applyWorkspaceEnvFiles(ctx, bp.Workspace.EnvFiles); err != nil {
+		return nil, err
+	}
+
+	if err := d.runCommandSteps(ctx, "vm.resume", bp.Resume.Commands, d.MergedProcessEnv(), gitToken); err != nil {
+		return nil, err
 	}
 
 	if err := d.startAndWaitServices(ctx, bp); err != nil {
 		return nil, err
 	}
 
-	d.ensurePersistentBrowserAndOpenURL(ctx, d.firstReadyServiceURL())
+	var sshPubKey string
+	if params.SSHEnabled || len(params.SSHAuthorizedKeys) > 0 {
+		pubKey, _, sshErr := d.pollSSHHostPublicKey(ctx, params.SSHEnabled)
+		if sshErr != nil {
+			return nil, sshErr
+		}
+		sshPubKey = pubKey
+	}
 
-	return map[string]any{"ok": true}, nil
+	d.hooksMu.RLock()
+	hooks := append([]func(context.Context, protocol.VMResumeParams) error(nil), d.postResumeHook...)
+	d.hooksMu.RUnlock()
+	for _, fn := range hooks {
+		if err := fn(ctx, params); err != nil {
+			return nil, err
+		}
+	}
+
+	return protocol.VMResumeResult{
+		OK:               true,
+		SSHHostPublicKey: sshPubKey,
+		Services:         d.ServiceStates(),
+	}, nil
 }
 
 // rpcSnapshotBuildSteps runs blueprint build.packages and build.commands inside
 // a template instance with zero runtime secrets so Golden Snapshots remain clean.
-// Optional params.GitToken is transient, memory-only, passed strictly to
-// setupGitRepo for ephemeral GIT_ASKPASS clone/fetch, and never exposed to
-// build.commands or persisted to disk.
+// Optional params.GitToken is transient, memory-only, passed strictly to ephemeral
+// GIT_ASKPASS clone/fetch, never stored on daemon state, never written to tmpfs
+// or disk, and never exposed to build.commands.
 func (d *Daemon) rpcSnapshotBuildSteps(ctx context.Context, raw json.RawMessage) (any, error) {
 	var params protocol.VMSnapshotBuildStepsParams
 	if len(raw) > 0 {
@@ -824,16 +982,48 @@ func (d *Daemon) rpcSnapshotBuildSteps(ctx context.Context, raw json.RawMessage)
 		return nil, fmt.Errorf("create workspace: %w", err)
 	}
 
-	if strings.TrimSpace(params.RepoURL) != "" {
+	var tracked []trackedRepo
+	switch {
+	case len(params.Repos) > 0:
+		norm, err := normalizeRepoSpecs(d.cfg.Workspace, params.Repos)
+		if err != nil {
+			return nil, err
+		}
+		if err := d.setupRepos(ctx, norm, "", params.GitToken, true); err != nil {
+			return nil, err
+		}
+		tracked = norm
+	case strings.TrimSpace(params.RepoURL) != "":
 		if err := d.setupGitRepo(ctx, params.RepoURL, params.DefaultBranch, "", params.GitToken); err != nil {
 			return nil, err
 		}
+		tracked = []trackedRepo{{
+			Name:          "workspace",
+			URL:           strings.TrimSpace(params.RepoURL),
+			RelPath:       ".",
+			AbsDir:        filepath.Clean(d.cfg.Workspace),
+			DefaultBranch: strings.TrimSpace(params.DefaultBranch),
+			Primary:       true,
+		}}
 	}
 
-	bp, err := d.loadBlueprint(params.BlueprintYAML)
+	bp, err := d.loadBlueprint(params.BlueprintYAML, tracked)
 	if err != nil {
 		return nil, err
 	}
+
+	if len(tracked) == 0 && bp.IsMultiRepo() {
+		norm, err := normalizeRepoSpecs(d.cfg.Workspace, blueprintReposToProtocol(bp.OrderedRepos()))
+		if err != nil {
+			return nil, err
+		}
+		if err := d.setupRepos(ctx, norm, "", params.GitToken, true); err != nil {
+			return nil, err
+		}
+		tracked = norm
+	}
+
+	cleanEnv := cleanSnapshotBuildEnv(os.Environ())
 
 	// Install build.packages when apt-get is available inside Linux VMs.
 	if len(bp.Build.Packages) > 0 {
@@ -854,18 +1044,18 @@ func (d *Daemon) rpcSnapshotBuildSteps(ctx context.Context, raw json.RawMessage)
 				if os.Geteuid() == 0 {
 					args := append([]string{"install", "-y", "--no-install-recommends"}, pkgs...)
 					upd := exec.CommandContext(ctx, "apt-get", "update", "-qq")
-					upd.Env = append(cleanSnapshotBuildEnv(os.Environ()), "DEBIAN_FRONTEND=noninteractive")
+					upd.Env = append(cleanEnv, "DEBIAN_FRONTEND=noninteractive")
 					_, _ = upd.CombinedOutput()
 					installCmd = exec.CommandContext(ctx, "apt-get", args...)
 				} else if sudoPath, sErr := exec.LookPath("sudo"); sErr == nil && sudoPath != "" {
 					upd := exec.CommandContext(ctx, "sudo", "-n", "apt-get", "update", "-qq")
-					upd.Env = append(cleanSnapshotBuildEnv(os.Environ()), "DEBIAN_FRONTEND=noninteractive")
+					upd.Env = append(cleanEnv, "DEBIAN_FRONTEND=noninteractive")
 					_, _ = upd.CombinedOutput()
 					args := append([]string{"-n", "apt-get", "install", "-y", "--no-install-recommends"}, pkgs...)
 					installCmd = exec.CommandContext(ctx, "sudo", args...)
 				}
 				if installCmd != nil {
-					installCmd.Env = append(cleanSnapshotBuildEnv(os.Environ()), "DEBIAN_FRONTEND=noninteractive")
+					installCmd.Env = append(cleanEnv, "DEBIAN_FRONTEND=noninteractive")
 					if out, iErr := installCmd.CombinedOutput(); iErr != nil {
 						return nil, fmt.Errorf("install build packages failed: %w (%s)", iErr, strings.TrimSpace(string(out)))
 					}
@@ -875,57 +1065,69 @@ func (d *Daemon) rpcSnapshotBuildSteps(ctx context.Context, raw json.RawMessage)
 	}
 
 	// Run build.commands with clean non-secret environment (never expose GitToken or Vault secrets).
-	cleanEnv := cleanSnapshotBuildEnv(os.Environ())
-	for _, cmdStr := range bp.Build.Commands {
-		if strings.TrimSpace(cmdStr) == "" {
-			continue
-		}
-		d.emitEvent(protocol.EventLog, map[string]any{
-			"source":  "vm.snapshot.build_steps",
-			"command": cmdStr,
-		})
-		cmd := exec.CommandContext(ctx, "sh", "-c", cmdStr)
-		cmd.Dir = d.cfg.Workspace
-		cmd.Env = cleanEnv
-		out, err := cmd.CombinedOutput()
-		sanitizedOut := redactGitToken(string(out), params.GitToken)
-		if len(sanitizedOut) > 0 {
-			d.emitEvent(protocol.EventLog, map[string]any{
-				"source": "vm.snapshot.build_steps",
-				"text":   adapters.SanitizeString(sanitizedOut),
-			})
-		}
-		if err != nil {
-			return nil, fmt.Errorf("build command %q failed: %w (%s)", cmdStr, err, strings.TrimSpace(sanitizedOut))
-		}
+	if err := d.runCommandSteps(ctx, "vm.snapshot.build_steps", bp.Build.Commands, cleanEnv, params.GitToken); err != nil {
+		return nil, err
 	}
 
-	// Security hygiene: ensure zero runtime auth files or persisted git
-	// credentials remain before snapshotting.
-	home := os.Getenv("HOME")
-	if home == "" {
-		home, _ = os.UserHomeDir()
-	}
+	// Scrub any ambient CLI auth dirs before final Golden Snapshot hygiene verification.
+	home := d.HomeDir()
 	if home != "" {
 		_ = os.Remove(filepath.Join(home, ".claude", ".credentials.json"))
 		_ = os.Remove(filepath.Join(home, ".claude.json"))
+		_ = os.Remove(filepath.Join(home, ".codex", "auth.json"))
+		_ = os.Remove(filepath.Join(home, ".config", "opencode", "auth.json"))
 		_ = os.RemoveAll(filepath.Join(home, ".gemini"))
 		_ = os.RemoveAll(filepath.Join(home, ".config", "antigravity"))
 		_ = os.RemoveAll(filepath.Join(home, ".config", "gcloud"))
 	}
-	if err := verifyCleanGitCredentials(d.cfg.Workspace, home, params.GitToken); err != nil {
+
+	repoDirs := make([]string, 0, len(tracked))
+	for _, r := range tracked {
+		repoDirs = append(repoDirs, r.AbsDir)
+	}
+	if err := verifyCleanSnapshotWorkspace(d.cfg.Workspace, home, d.RunDir(), repoDirs, params.GitToken); err != nil {
 		return nil, err
 	}
 
 	var baseSHA string
-	if _, err := os.Stat(filepath.Join(d.cfg.Workspace, ".git")); err == nil {
-		if out, err := d.runGit(ctx, "rev-parse", "HEAD"); err == nil {
+	var repoCommits map[string]string
+	if len(tracked) > 0 {
+		repoCommits = make(map[string]string, len(tracked))
+		primary, _ := findTargetRepo(tracked, "")
+		for _, r := range tracked {
+			if _, sErr := os.Stat(filepath.Join(r.AbsDir, ".git")); sErr == nil {
+				if out, gErr := runGitInDir(ctx, r.AbsDir, cleanEnv, "rev-parse", "HEAD"); gErr == nil {
+					sha := strings.TrimSpace(out)
+					if sha != "" {
+						repoCommits[r.Name] = sha
+						if r.Name == primary.Name && r.RelPath == primary.RelPath {
+							baseSHA = sha
+						}
+					}
+				}
+			}
+		}
+		if baseSHA == "" {
+			for _, r := range tracked {
+				if sha := repoCommits[r.Name]; sha != "" {
+					baseSHA = sha
+					break
+				}
+			}
+		}
+	} else if _, sErr := os.Stat(filepath.Join(d.cfg.Workspace, ".git")); sErr == nil {
+		if out, gErr := runGitInDir(ctx, d.cfg.Workspace, cleanEnv, "rev-parse", "HEAD"); gErr == nil {
 			baseSHA = strings.TrimSpace(out)
 		}
 	}
 
+	if len(repoCommits) == 0 {
+		repoCommits = nil
+	}
+
 	return protocol.VMSnapshotBuildStepsResult{
 		BaseCommitSHA: baseSHA,
+		RepoCommits:   repoCommits,
 	}, nil
 }
 
@@ -946,31 +1148,8 @@ func cleanSnapshotBuildEnv(env []string) []string {
 		"GOOGLE_APPLICATION_CREDENTIALS_JSON",
 		"AGY_ADC_AUTH",
 		"LITCHI_INTERNAL_TOKEN",
+		"LITCHI_INTERNAL_URL",
 	)
-}
-
-func (d *Daemon) ensureLLMProxyRelay() error {
-	d.mu.Lock()
-	existing := d.llmRelay
-	d.mu.Unlock()
-	if existing != nil {
-		return nil
-	}
-
-	relay, err := startLLMProxyRelay(d.ctx, d, d.cfg.LLMProxyAddr)
-	if err != nil {
-		return err
-	}
-
-	d.mu.Lock()
-	if d.llmRelay != nil {
-		d.mu.Unlock()
-		_ = relay.Close()
-		return nil
-	}
-	d.llmRelay = relay
-	d.mu.Unlock()
-	return nil
 }
 
 func (d *Daemon) protectedBranchesLocked(extra []string) []string {
@@ -997,400 +1176,47 @@ func isSafePackageName(pkg string) bool {
 	return true
 }
 
-func (d *Daemon) snapshotAgentRuntimeLocked() (sessionID, internalURL string, envCopy map[string]string, authCopy *protocol.ClaudeAuthBundle) {
-	sessionID = d.sessionID
-	internalURL = d.internalURL
-	envCopy = make(map[string]string, len(d.env))
-	for k, v := range d.env {
-		envCopy[k] = v
+func (d *Daemon) loadBlueprint(inlineYAML string, tracked []trackedRepo) (blueprint.Blueprint, error) {
+	if strings.TrimSpace(inlineYAML) != "" {
+		return blueprint.Parse([]byte(inlineYAML))
 	}
-	if d.claudeAuth != nil {
-		cp := *d.claudeAuth
-		authCopy = &cp
-	}
-	if d.llmProxy != nil && d.llmProxy.Enabled && d.llmRelay != nil {
-		envCopy["ANTHROPIC_BASE_URL"] = d.llmRelay.AnthropicBaseURL()
-		envCopy["OPENAI_BASE_URL"] = d.llmRelay.OpenAIBaseURL()
-		envCopy["GOOGLE_GEMINI_BASE_URL"] = d.llmRelay.GeminiBaseURL()
-		if d.llmProxy.Token != "" {
-			envCopy["ANTHROPIC_API_KEY"] = d.llmProxy.Token
-			envCopy["OPENAI_API_KEY"] = d.llmProxy.Token
-			envCopy["GEMINI_API_KEY"] = d.llmProxy.Token
-		}
-		// Never let raw host API key override the ephemeral LLM proxy token.
-		if authCopy != nil {
-			authCopy.APIKey = ""
+	candidates := []string{filepath.Join(d.cfg.Workspace, "litchi.yaml")}
+	if len(tracked) > 0 {
+		if primary, ok := findTargetRepo(tracked, ""); ok && primary.AbsDir != filepath.Clean(d.cfg.Workspace) {
+			candidates = append(candidates, filepath.Join(primary.AbsDir, "litchi.yaml"))
 		}
 	}
-	return sessionID, internalURL, envCopy, authCopy
+	for _, bpPath := range candidates {
+		data, err := os.ReadFile(bpPath)
+		if err == nil {
+			return blueprint.Parse(data)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return blueprint.Blueprint{}, fmt.Errorf("read %s: %w", bpPath, err)
+		}
+	}
+	return blueprint.Default(), nil
 }
 
-func (d *Daemon) newAgyStartConfig(sessionID, internalURL, prompt string, envCopy map[string]string, authCopy *protocol.ClaudeAuthBundle) adapters.StartConfig {
-	return adapters.StartConfig{
-		SessionID:         sessionID,
-		Workspace:         d.cfg.Workspace,
-		Prompt:            prompt,
-		ClaudeBin:         d.cfg.ClaudeBin,
-		CodexBin:          d.cfg.CodexBin,
-		OpenCodeBin:       d.cfg.OpenCodeBin,
-		AgyBin:            d.cfg.AgyBin,
-		MCPPath:           d.cfg.MCPPath,
-		InternalURL:       internalURL,
-		InternalToken:     d.internalToken,
-		Env:               envCopy,
-		Auth:              authCopy,
-		EnvironmentPrompt: d.buildEnvironmentPrompt(),
+func (d *Daemon) loadBlueprintForResume(inlineYAML string) (blueprint.Blueprint, error) {
+	if strings.TrimSpace(inlineYAML) != "" {
+		return blueprint.Parse([]byte(inlineYAML))
 	}
-}
-
-func (d *Daemon) startAgyAdapter(ctx context.Context, gen uint64, startCfg adapters.StartConfig) (adapters.Adapter, error) {
-	adapter := adapters.NewAgyAdapter()
-	cb := adapters.Callbacks{
-		OnEvent: func(eventType protocol.EventType, payload any) {
-			d.emitEvent(eventType, payload)
-		},
-		OnState: func(state protocol.SessionState, reason string) {
-			d.emitState(state, reason, "", nil)
-		},
-		OnAuthRequired: func(reason string) {
-			d.handleAgyAuthRequired(gen, adapter, reason)
-		},
+	bpPath := filepath.Join(d.cfg.Workspace, "litchi.yaml")
+	data, err := os.ReadFile(bpPath)
+	if err == nil {
+		return blueprint.Parse(data)
 	}
-	if err := adapter.Start(ctx, startCfg, cb); err != nil {
-		return nil, err
+	if !errors.Is(err, os.ErrNotExist) {
+		return blueprint.Blueprint{}, fmt.Errorf("read %s: %w", bpPath, err)
 	}
-	return adapter, nil
-}
-
-func (d *Daemon) rpcAgentStart(ctx context.Context, raw json.RawMessage) (any, error) {
-	var params protocol.VMAgentStartParams
-	if err := json.Unmarshal(raw, &params); err != nil {
-		return nil, fmt.Errorf("invalid vm.agent.start params: %w", err)
-	}
-
-	d.cancelAgyLogin()
-
 	d.mu.Lock()
-	d.agentGen++
-	gen := d.agentGen
-	if params.SessionID != "" {
-		d.sessionID = params.SessionID
-	}
-	if params.CLIAdapter != "" {
-		d.cliAdapter = params.CLIAdapter
-	}
-	d.lastPrompt = params.Prompt
-	prevAdapter := d.adapter
-	d.adapter = nil
-	sessionID, internalURL, envCopy, authCopy := d.snapshotAgentRuntimeLocked()
+	existing := d.blueprint
 	d.mu.Unlock()
-
-	if prevAdapter != nil {
-		_ = prevAdapter.Stop(ctx)
+	if existing != nil {
+		return *existing, nil
 	}
-
-	if isAgyCLIAdapter(params.CLIAdapter) {
-		agyEnvMap, agyEnvList := buildAgyLoginEnv(envCopy)
-		startCfg := d.newAgyStartConfig(sessionID, internalURL, params.Prompt, envCopy, authCopy)
-
-		if !agyHasDirectAuth(agyEnvMap) {
-			if statusErr := d.checkAgyLoginStatus(ctx, agyEnvList); statusErr != nil {
-				spec := agyLoginFlowSpec{
-					gen:        gen,
-					startCfg:   startCfg,
-					agyEnvList: agyEnvList,
-				}
-				if err := d.startAgyLoginFlow(ctx, spec); err != nil {
-					if !errors.Is(err, context.Canceled) {
-						d.emitEvent(protocol.EventError, map[string]any{"message": err.Error()})
-						d.emitState(protocol.StateFailed, err.Error(), "", nil)
-					}
-					return nil, err
-				}
-				return map[string]any{"ok": true}, nil
-			}
-		}
-
-		d.emitStateSync(ctx, protocol.StateRunning, "agent starting", "", nil)
-		adapter, err := d.startAgyAdapter(ctx, gen, startCfg)
-		if err != nil {
-			d.emitEvent(protocol.EventError, map[string]any{"message": err.Error()})
-			d.emitState(protocol.StateFailed, err.Error(), "", nil)
-			return nil, err
-		}
-
-		adapterDone := false
-		select {
-		case <-adapter.Done():
-			adapterDone = true
-		default:
-		}
-
-		d.mu.Lock()
-		superseded := d.agentGen != gen
-		if !superseded && !d.agyLoginActive && !adapterDone {
-			d.adapter = adapter
-		}
-		d.mu.Unlock()
-
-		if superseded {
-			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = adapter.Stop(stopCtx)
-			cancel()
-		}
-		return map[string]any{"ok": true}, nil
-	}
-
-	var adapter adapters.Adapter
-	switch strings.ToLower(strings.TrimSpace(params.CLIAdapter)) {
-	case "", "claude-code", "claude":
-		adapter = adapters.NewClaudeAdapter()
-	case "codex":
-		adapter = adapters.NewCodexAdapter()
-	case "opencode":
-		adapter = adapters.NewOpenCodeAdapter()
-	default:
-		return nil, fmt.Errorf("unsupported cli_adapter %q", params.CLIAdapter)
-	}
-
-	d.emitStateSync(ctx, protocol.StateRunning, "agent starting", "", nil)
-
-	envPrompt := d.buildEnvironmentPrompt()
-
-	startCfg := adapters.StartConfig{
-		SessionID:         sessionID,
-		Workspace:         d.cfg.Workspace,
-		Prompt:            params.Prompt,
-		ClaudeBin:         d.cfg.ClaudeBin,
-		CodexBin:          d.cfg.CodexBin,
-		OpenCodeBin:       d.cfg.OpenCodeBin,
-		AgyBin:            d.cfg.AgyBin,
-		MCPPath:           d.cfg.MCPPath,
-		InternalURL:       internalURL,
-		InternalToken:     d.internalToken,
-		Env:               envCopy,
-		Auth:              authCopy,
-		EnvironmentPrompt: envPrompt,
-	}
-	cb := adapters.Callbacks{
-		OnEvent: func(eventType protocol.EventType, payload any) {
-			d.emitEvent(eventType, payload)
-		},
-		OnState: func(state protocol.SessionState, reason string) {
-			d.emitState(state, reason, "", nil)
-		},
-	}
-
-	if err := adapter.Start(ctx, startCfg, cb); err != nil {
-		d.emitEvent(protocol.EventError, map[string]any{"message": err.Error()})
-		d.emitState(protocol.StateFailed, err.Error(), "", nil)
-		return nil, err
-	}
-
-	d.mu.Lock()
-	d.adapter = adapter
-	d.mu.Unlock()
-
-	return map[string]any{"ok": true}, nil
-}
-
-func (d *Daemon) rpcAgentSendMessage(ctx context.Context, raw json.RawMessage) (any, error) {
-	var params protocol.SessionMessageParams
-	if err := json.Unmarshal(raw, &params); err != nil {
-		return nil, fmt.Errorf("invalid vm.agent.send_message params: %w", err)
-	}
-
-	d.mu.Lock()
-	if d.agyLoginActive {
-		d.mu.Unlock()
-		return nil, errors.New("google antigravity login is in progress; reply to the pending login request with the authorization code, 'retry', or 'cancel'")
-	}
-	adapter := d.adapter
-	cliAdapter := d.cliAdapter
-	sessionID := d.sessionID
-	d.lastPrompt = params.Message
-	d.mu.Unlock()
-
-	adapterExited := false
-	if adapter != nil {
-		select {
-		case <-adapter.Done():
-			adapterExited = true
-		default:
-		}
-	}
-	if adapter == nil || adapterExited {
-		if sessionID == "" {
-			sessionID = params.SessionID
-		}
-		startRaw, err := json.Marshal(protocol.VMAgentStartParams{
-			SessionID:  sessionID,
-			CLIAdapter: cliAdapter,
-			Prompt:     params.Message,
-		})
-		if err != nil {
-			return nil, err
-		}
-		return d.rpcAgentStart(ctx, startRaw)
-	}
-
-	d.emitStateSync(ctx, protocol.StateRunning, "processing follow-up message", "", nil)
-	if err := adapter.SendMessage(ctx, params.Message); err != nil {
-		return nil, err
-	}
-	return map[string]any{"ok": true}, nil
-}
-
-func (d *Daemon) rpcAgentHumanReply(ctx context.Context, raw json.RawMessage) (any, error) {
-	var params protocol.SessionHumanReplyParams
-	if err := json.Unmarshal(raw, &params); err != nil {
-		return nil, fmt.Errorf("invalid vm.agent.human_reply params: %w", err)
-	}
-
-	d.mu.Lock()
-	reqID := strings.TrimSpace(params.RequestID)
-	if reqID == "" {
-		reqID = d.lastHumanReqID
-	}
-	ch, ok := d.pendingHuman[reqID]
-	if !ok && len(d.pendingHuman) == 1 {
-		for id, pendingCh := range d.pendingHuman {
-			reqID = id
-			ch = pendingCh
-			ok = true
-			break
-		}
-	}
-	if ok {
-		delete(d.pendingHuman, reqID)
-		if d.lastHumanReqID == reqID {
-			d.lastHumanReqID = ""
-		}
-	}
-	d.mu.Unlock()
-
-	if !ok {
-		return nil, fmt.Errorf("no pending human request matching %q", params.RequestID)
-	}
-
-	// Commit running state upstream BEFORE unblocking the agent so a fast
-	// completion (ready_for_review) can never race ahead of "human replied".
-	d.emitStateSync(ctx, protocol.StateRunning, "human replied", "", nil)
-
-	ch <- params.Reply
-	close(ch)
-
-	return map[string]any{"ok": true, "request_id": reqID}, nil
-}
-
-func (d *Daemon) rpcAgentTakeover(_ context.Context, raw json.RawMessage) (any, error) {
-	var params protocol.SessionTakeoverParams
-	if err := json.Unmarshal(raw, &params); err != nil {
-		return nil, fmt.Errorf("invalid vm.agent.takeover params: %w", err)
-	}
-
-	d.mu.Lock()
-	d.takeoverActive = params.Active
-	d.mu.Unlock()
-
-	return map[string]any{"ok": true, "active": params.Active}, nil
-}
-
-func (d *Daemon) rpcAgentStop(ctx context.Context, _ json.RawMessage) (any, error) {
-	d.mu.Lock()
-	d.agentGen++
-	d.mu.Unlock()
-
-	d.cancelAgyLogin()
-	d.cancelAllPendingHuman()
-	d.stopAgentAndServices(ctx)
-	return map[string]any{"ok": true}, nil
-}
-
-func (d *Daemon) rpcGitDiff(ctx context.Context, _ json.RawMessage) (any, error) {
-	res := protocol.SessionDiffResult{
-		ChangedFiles: []string{},
-	}
-
-	if _, err := os.Stat(filepath.Join(d.cfg.Workspace, ".git")); err != nil {
-		return res, nil
-	}
-
-	if branchOut, err := d.runGit(ctx, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
-		res.Branch = strings.TrimSpace(branchOut)
-	}
-
-	diffOut, err := d.runGit(ctx, "diff", "HEAD")
-	if err != nil {
-		diffOut, _ = d.runGit(ctx, "diff")
-	}
-	if len(diffOut) > maxDiffOutputSize {
-		diffOut = diffOut[:maxDiffOutputSize] + "\n... [diff truncated]\n"
-	}
-	res.Diff = diffOut
-
-	fileSet := make(map[string]struct{})
-	namesOut, err := d.runGit(ctx, "diff", "--name-only", "HEAD")
-	if err != nil {
-		namesOut, _ = d.runGit(ctx, "diff", "--name-only")
-	}
-	for _, line := range strings.Split(namesOut, "\n") {
-		if f := strings.TrimSpace(line); f != "" {
-			fileSet[f] = struct{}{}
-		}
-	}
-	if untrackedOut, err := d.runGit(ctx, "ls-files", "--others", "--exclude-standard"); err == nil {
-		for _, line := range strings.Split(untrackedOut, "\n") {
-			if f := strings.TrimSpace(line); f != "" {
-				fileSet[f] = struct{}{}
-			}
-		}
-	}
-
-	files := make([]string, 0, len(fileSet))
-	for f := range fileSet {
-		files = append(files, f)
-	}
-	sort.Strings(files)
-	res.ChangedFiles = files
-	return res, nil
-}
-
-func (d *Daemon) rpcGitPush(ctx context.Context, raw json.RawMessage) (any, error) {
-	var params protocol.SessionPushParams
-	if len(raw) > 0 {
-		if err := json.Unmarshal(raw, &params); err != nil {
-			return nil, fmt.Errorf("invalid vm.git.push params: %w", err)
-		}
-	}
-
-	d.mu.Lock()
-	token := params.GitToken
-	if token == "" {
-		token = d.gitToken
-	}
-	remoteBranch := params.RemoteBranch
-	if remoteBranch == "" {
-		remoteBranch = d.branchName
-	}
-	protected := d.protectedBranchesLocked(params.ProtectBranches)
-	d.mu.Unlock()
-
-	out, err := SafeGitPush(ctx, d.cfg.Workspace, GitPushOptions{
-		RemoteBranch:      remoteBranch,
-		CommitMessage:     params.CommitMessage,
-		GitToken:          token,
-		ProtectedBranches: protected,
-		BaseEnv:           d.mergedProcessEnv(),
-	})
-	if err != nil {
-		return nil, err
-	}
-	return protocol.SessionPushResult{
-		Branch:    out.Branch,
-		CommitSHA: out.CommitSHA,
-		Pushed:    out.Pushed,
-	}, nil
+	return blueprint.Default(), nil
 }
 
 func (d *Daemon) rpcPTYResize(_ context.Context, raw json.RawMessage) (any, error) {
@@ -1445,7 +1271,7 @@ func (d *Daemon) handlePTYStream(ctx context.Context, stream *yamux.Stream, hdr 
 
 	cmd := exec.Command(command[0], command[1:]...)
 	cmd.Dir = d.cfg.Workspace
-	cmd.Env = append(d.mergedProcessEnv(), "TERM=xterm-256color")
+	cmd.Env = append(d.MergedProcessEnv(), "TERM=xterm-256color")
 
 	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: cols, Rows: rows})
 	if err != nil {
@@ -1470,14 +1296,12 @@ func (d *Daemon) handlePTYStream(ctx context.Context, stream *yamux.Stream, hdr 
 		close(cmdDone)
 	}()
 
-	// Copy PTY output -> yamux stream; drains all output until PTY closes or hits EOF/EIO.
 	outDone := make(chan struct{})
 	go func() {
 		defer close(outDone)
 		_, _ = io.Copy(stream, ptmx)
 	}()
 
-	// Copy yamux stream -> PTY input.
 	inDone := make(chan struct{})
 	go func() {
 		defer close(inDone)
@@ -1486,10 +1310,8 @@ func (d *Daemon) handlePTYStream(ctx context.Context, stream *yamux.Stream, hdr 
 
 	select {
 	case <-outDone:
-		// Process exited and all PTY output drained.
 		_ = stream.Close()
 	case <-inDone:
-		// Client closed terminal stream; terminate the shell.
 		if cmd.Process != nil {
 			_ = cmd.Process.Signal(syscall.SIGTERM)
 		}
@@ -1553,7 +1375,8 @@ func (d *Daemon) handleTCPDialStream(ctx context.Context, stream *yamux.Stream, 
 	wg.Wait()
 }
 
-// validateLoopbackTarget enforces strict 127.0.0.1:<port> confinement for StreamTCPDial.
+// validateLoopbackTarget enforces strict 127.0.0.1:<port> confinement and blocks
+// internal reserved control/CDP/LLM-relay ports (9101, 9102, 9222) on StreamTCPDial.
 func validateLoopbackTarget(target string) (string, error) {
 	if !strings.HasPrefix(target, "127.0.0.1:") {
 		return "", fmt.Errorf("target %q rejected: only 127.0.0.1:<port> is permitted", target)
@@ -1569,782 +1392,10 @@ func validateLoopbackTarget(target string) (string, error) {
 	if err != nil || port < 1 || port > 65535 {
 		return "", fmt.Errorf("invalid target port %q", portStr)
 	}
+	if protocol.IsBlockedTCPDialPort(port) {
+		return "", fmt.Errorf("target port %d rejected: reserved internal port", port)
+	}
 	return fmt.Sprintf("127.0.0.1:%d", port), nil
-}
-
-// Internal Loopback HTTP API (used by litchi-mcp and agent scripts)
-
-func (d *Daemon) internalHTTPHandler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /internal/progress", d.httpProgress)
-	mux.HandleFunc("POST /internal/artifact", d.httpArtifact)
-	mux.HandleFunc("POST /internal/preview", d.httpPreview)
-	mux.HandleFunc("POST /internal/human-request", d.httpHumanRequest)
-	mux.HandleFunc("GET /internal/takeover-state", d.httpTakeoverState)
-
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if d.internalToken != "" {
-			auth := r.Header.Get("Authorization")
-			want := "Bearer " + d.internalToken
-			if subtle.ConstantTimeCompare([]byte(auth), []byte(want)) != 1 {
-				writeJSONError(w, http.StatusUnauthorized, "unauthorized")
-				return
-			}
-		}
-		mux.ServeHTTP(w, r)
-	})
-}
-
-func (d *Daemon) httpProgress(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Phase   string `json:"phase"`
-		Summary string `json:"summary"`
-	}
-	if err := decodeJSONBody(r, &req, 1<<20); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	d.emitEvent(protocol.EventProgress, map[string]any{
-		"phase":   req.Phase,
-		"summary": req.Summary,
-	})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-}
-
-func (d *Daemon) httpArtifact(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Name     string `json:"name"`
-		Kind     string `json:"kind"`
-		MimeType string `json:"mime_type"`
-		DataB64  string `json:"data_b64"`
-	}
-	if err := decodeJSONBody(r, &req, maxHTTPBodyBytes); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if strings.TrimSpace(req.Name) == "" {
-		writeJSONError(w, http.StatusBadRequest, "name is required")
-		return
-	}
-
-	var res protocol.ArtifactUploadResult
-	err := d.callUpstream(r.Context(), "server.session.artifact", protocol.ArtifactUploadParams{
-		SessionID: d.getSessionID(),
-		Name:      req.Name,
-		Kind:      req.Kind,
-		MimeType:  req.MimeType,
-		DataB64:   req.DataB64,
-	}, &res)
-	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (d *Daemon) httpPreview(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Name string `json:"name"`
-		Port int    `json:"port"`
-	}
-	if err := decodeJSONBody(r, &req, 1<<20); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if req.Port < 1 || req.Port > 65535 {
-		writeJSONError(w, http.StatusBadRequest, "invalid port")
-		return
-	}
-
-	var res protocol.PreviewRegisterResult
-	err := d.callUpstream(r.Context(), "server.session.preview", protocol.PreviewRegisterParams{
-		SessionID: d.getSessionID(),
-		Name:      req.Name,
-		Port:      req.Port,
-	}, &res)
-	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (d *Daemon) httpHumanRequest(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Question             string `json:"question"`
-		Reason               string `json:"reason"`
-		NeedsBrowserTakeover bool   `json:"needs_browser_takeover"`
-	}
-	if err := decodeJSONBody(r, &req, 1<<20); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
-	requestID := uuid.NewString()
-	replyCh := make(chan string, 1)
-
-	d.mu.Lock()
-	d.pendingHuman[requestID] = replyCh
-	d.lastHumanReqID = requestID
-	d.mu.Unlock()
-
-	defer func() {
-		d.mu.Lock()
-		delete(d.pendingHuman, requestID)
-		if d.lastHumanReqID == requestID {
-			d.lastHumanReqID = ""
-		}
-		d.mu.Unlock()
-	}()
-
-	d.emitEvent(protocol.EventHumanRequest, map[string]any{
-		"request_id":             requestID,
-		"question":               req.Question,
-		"reason":                 req.Reason,
-		"needs_browser_takeover": req.NeedsBrowserTakeover,
-	})
-
-	stateReason := req.Question
-	if stateReason == "" {
-		stateReason = req.Reason
-	}
-	d.emitState(protocol.StateNeedsHuman, stateReason, requestID, nil)
-
-	select {
-	case reply, ok := <-replyCh:
-		if !ok {
-			writeJSONError(w, http.StatusServiceUnavailable, "session stopped while waiting for human input")
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"request_id": requestID,
-			"reply":      reply,
-		})
-	case <-r.Context().Done():
-		writeJSONError(w, http.StatusRequestTimeout, "human request canceled")
-	case <-d.ctx.Done():
-		writeJSONError(w, http.StatusServiceUnavailable, "daemon shutting down")
-	}
-}
-
-func (d *Daemon) httpTakeoverState(w http.ResponseWriter, _ *http.Request) {
-	d.mu.Lock()
-	active := d.takeoverActive
-	d.mu.Unlock()
-	writeJSON(w, http.StatusOK, map[string]any{"active": active})
-}
-
-// Helpers for setup, services, git, and auth
-
-func writeRuntimeClaudeAuth(auth *protocol.ClaudeAuthBundle) error {
-	if auth == nil || auth.Mode != "oauth_copy" {
-		return nil
-	}
-	home := os.Getenv("HOME")
-	if home == "" {
-		var err error
-		home, err = os.UserHomeDir()
-		if err != nil {
-			return fmt.Errorf("resolve home dir: %w", err)
-		}
-	}
-	if strings.TrimSpace(auth.CredentialsJSON) != "" {
-		claudeDir := filepath.Join(home, ".claude")
-		if err := os.MkdirAll(claudeDir, 0o700); err != nil {
-			return err
-		}
-		if err := os.WriteFile(filepath.Join(claudeDir, ".credentials.json"), []byte(auth.CredentialsJSON), 0o600); err != nil {
-			return err
-		}
-	}
-	if strings.TrimSpace(auth.ClaudeJSON) != "" {
-		if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(auth.ClaudeJSON), 0o600); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (d *Daemon) setupGitRepo(ctx context.Context, repoURL, defaultBranch, branchName, gitToken string) error {
-	if err := os.MkdirAll(d.cfg.Workspace, 0o755); err != nil {
-		return fmt.Errorf("ensure workspace %q: %w", d.cfg.Workspace, err)
-	}
-
-	baseEnv := os.Environ()
-	hasValidRepo := false
-	gitDir := filepath.Join(d.cfg.Workspace, ".git")
-	if _, err := os.Stat(gitDir); err == nil {
-		insideOut, insideErr := runGitInDir(ctx, d.cfg.Workspace, baseEnv, "rev-parse", "--is-inside-work-tree")
-		_, headErr := runGitInDir(ctx, d.cfg.Workspace, baseEnv, "rev-parse", "--verify", "HEAD")
-		originOut, originErr := runGitInDir(ctx, d.cfg.Workspace, baseEnv, "remote", "get-url", "origin")
-		if insideErr == nil && strings.TrimSpace(insideOut) == "true" &&
-			headErr == nil &&
-			originErr == nil && sameGitRepoURL(originOut, repoURL) {
-			hasValidRepo = true
-		}
-	}
-
-	if hasValidRepo {
-		if out, err := runGitWithAuth(ctx, d.cfg.Workspace, baseEnv, gitToken, "fetch", "--all"); err != nil {
-			return fmt.Errorf("git fetch failed: %w (%s)", err, strings.TrimSpace(out))
-		}
-	} else {
-		// Ensure workspace is cleanly empty before cloning (handles pre-existing empty
-		// /workspace, leftover files from a partial clone, or corrupt/stale .git).
-		if err := clearDirContents(d.cfg.Workspace); err != nil {
-			return fmt.Errorf("prepare workspace %q for clone: %w", d.cfg.Workspace, err)
-		}
-		defaultBranch = strings.TrimSpace(defaultBranch)
-		if defaultBranch != "" {
-			out, err := runGitWithAuth(ctx, "", baseEnv, gitToken, "clone", "--branch", defaultBranch, repoURL, d.cfg.Workspace)
-			if err != nil {
-				// Clean any partial clone artifacts before retrying without --branch
-				// in case defaultBranch wasn't present on remote.
-				_ = clearDirContents(d.cfg.Workspace)
-				out2, err2 := runGitWithAuth(ctx, "", baseEnv, gitToken, "clone", repoURL, d.cfg.Workspace)
-				if err2 != nil {
-					msg1 := strings.TrimSpace(out)
-					msg2 := strings.TrimSpace(out2)
-					if msg1 == "" || msg1 == msg2 {
-						return fmt.Errorf("git clone failed: %w (%s)", err2, msg2)
-					}
-					return fmt.Errorf("git clone failed: %w (%s / %s)", err2, msg1, msg2)
-				}
-			}
-		} else {
-			out, err := runGitWithAuth(ctx, "", baseEnv, gitToken, "clone", repoURL, d.cfg.Workspace)
-			if err != nil {
-				return fmt.Errorf("git clone failed: %w (%s)", err, strings.TrimSpace(out))
-			}
-		}
-	}
-
-	if strings.TrimSpace(branchName) != "" {
-		if out, err := d.runGit(ctx, "checkout", "-B", branchName); err != nil {
-			return fmt.Errorf("git checkout -B %q failed: %w (%s)", branchName, err, strings.TrimSpace(out))
-		}
-	}
-	return nil
-}
-
-func clearDirContents(dir string) error {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return os.MkdirAll(dir, 0o755)
-		}
-		return err
-	}
-	for _, entry := range entries {
-		if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func sameGitRepoURL(a, b string) bool {
-	return normalizeGitRepoURL(a) == normalizeGitRepoURL(b)
-}
-
-func normalizeGitRepoURL(raw string) string {
-	s := strings.TrimSpace(raw)
-	s = strings.TrimRight(s, "/")
-	s = strings.TrimSuffix(s, ".git")
-	return s
-}
-
-func (d *Daemon) loadBlueprint(inlineYAML string) (blueprint.Blueprint, error) {
-	if strings.TrimSpace(inlineYAML) != "" {
-		return blueprint.Parse([]byte(inlineYAML))
-	}
-	bpPath := filepath.Join(d.cfg.Workspace, "litchi.yaml")
-	data, err := os.ReadFile(bpPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return blueprint.Default(), nil
-		}
-		return blueprint.Blueprint{}, fmt.Errorf("read %s: %w", bpPath, err)
-	}
-	return blueprint.Parse(data)
-}
-
-func (d *Daemon) loadBlueprintForResume(inlineYAML string) (blueprint.Blueprint, error) {
-	if strings.TrimSpace(inlineYAML) != "" {
-		return blueprint.Parse([]byte(inlineYAML))
-	}
-	bpPath := filepath.Join(d.cfg.Workspace, "litchi.yaml")
-	data, err := os.ReadFile(bpPath)
-	if err == nil {
-		return blueprint.Parse(data)
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return blueprint.Blueprint{}, fmt.Errorf("read %s: %w", bpPath, err)
-	}
-	d.mu.Lock()
-	existing := d.blueprint
-	d.mu.Unlock()
-	if existing != nil {
-		return *existing, nil
-	}
-	return blueprint.Default(), nil
-}
-
-func (d *Daemon) runShellCommand(ctx context.Context, command string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "sh", "-c", command)
-	cmd.Dir = d.cfg.Workspace
-	cmd.Env = d.mergedProcessEnv()
-	return cmd.CombinedOutput()
-}
-
-func (d *Daemon) runGit(ctx context.Context, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = d.cfg.Workspace
-	cmd.Env = d.mergedProcessEnv()
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
-	err := cmd.Run()
-	return buf.String(), err
-}
-
-func (d *Daemon) startAndWaitServices(ctx context.Context, bp blueprint.Blueprint) error {
-	d.stopServices()
-
-	for i, svc := range bp.Services {
-		if strings.TrimSpace(svc.Command) == "" {
-			continue
-		}
-		rs, err := d.startService(svc, i)
-		if err != nil {
-			d.stopServices()
-			return fmt.Errorf("start service %q: %w", svc.Name, err)
-		}
-
-		if svc.Preview && svc.Port > 0 {
-			pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			var previewRes protocol.PreviewRegisterResult
-			_ = d.callUpstream(pCtx, "server.session.preview", protocol.PreviewRegisterParams{
-				SessionID: d.getSessionID(),
-				Name:      rs.name,
-				Port:      svc.Port,
-			}, &previewRes)
-			cancel()
-		}
-
-		if err := d.waitServiceReady(ctx, svc, rs); err != nil {
-			d.stopServices()
-			return err
-		}
-
-		readyURL := strings.TrimSpace(svc.ReadyURL)
-		serviceURL := ""
-		if svc.Port > 0 {
-			serviceURL = fmt.Sprintf("http://127.0.0.1:%d", svc.Port)
-		} else if readyURL != "" {
-			serviceURL = readyURL
-		}
-
-		status := serviceStatus{
-			Name:     rs.name,
-			Port:     svc.Port,
-			Preview:  svc.Preview,
-			URL:      serviceURL,
-			ReadyURL: readyURL,
-			LogPath:  rs.logPath,
-			Ready:    true,
-		}
-		d.mu.Lock()
-		d.serviceStates = append(d.serviceStates, status)
-		d.mu.Unlock()
-
-		readyTarget := readyURL
-		if readyTarget == "" {
-			readyTarget = serviceURL
-		}
-		if readyTarget == "" {
-			readyTarget = "running"
-		}
-		d.emitEvent(protocol.EventLog, map[string]any{
-			"source":    "vm.services",
-			"service":   status.Name,
-			"port":      status.Port,
-			"url":       status.URL,
-			"ready_url": status.ReadyURL,
-			"log_path":  status.LogPath,
-			"status":    "ready",
-			"text":      fmt.Sprintf("service %s is READY (%s)", status.Name, readyTarget),
-		})
-	}
-	return nil
-}
-
-func (d *Daemon) startService(svc blueprint.ServiceSpec, idx int) (*runningService, error) {
-	safeName := sanitizeServiceName(svc.Name, svc.Port, idx)
-	displayName := strings.TrimSpace(svc.Name)
-	if displayName == "" {
-		displayName = safeName
-	}
-	logPath := filepath.Join("/tmp", fmt.Sprintf("litchi-service-%s.log", safeName))
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return nil, fmt.Errorf("open service log %s: %w", logPath, err)
-	}
-
-	cmd := exec.Command("sh", "-c", svc.Command)
-	cmd.Dir = d.cfg.Workspace
-	cmd.Env = d.mergedProcessEnv()
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-
-	if err := cmd.Start(); err != nil {
-		_ = logFile.Close()
-		return nil, err
-	}
-	_ = logFile.Close()
-
-	rs := &runningService{
-		name:    displayName,
-		cmd:     cmd,
-		done:    make(chan struct{}),
-		logPath: logPath,
-	}
-	go func() {
-		waitErr := cmd.Wait()
-		rs.exitMu.Lock()
-		rs.exitErr = waitErr
-		rs.exitMu.Unlock()
-		close(rs.done)
-	}()
-
-	d.mu.Lock()
-	d.services = append(d.services, rs)
-	d.mu.Unlock()
-	return rs, nil
-}
-
-func (d *Daemon) waitServiceReady(ctx context.Context, svc blueprint.ServiceSpec, rs *runningService) error {
-	readyURL := strings.TrimSpace(svc.ReadyURL)
-	if readyURL == "" && svc.Port <= 0 {
-		select {
-		case <-rs.done:
-			return formatServiceExitError(rs.name, rs)
-		default:
-			return nil
-		}
-	}
-
-	timeout := svc.ReadyTimeoutDuration()
-	waitCtx, waitCancel := context.WithTimeout(ctx, timeout)
-	defer waitCancel()
-
-	// Cancel in-flight readiness probes immediately if the service process exits.
-	probeCtx, probeCancel := context.WithCancel(waitCtx)
-	defer probeCancel()
-	go func() {
-		select {
-		case <-rs.done:
-			probeCancel()
-		case <-probeCtx.Done():
-		}
-	}()
-
-	var (
-		pollInterval time.Duration
-		probe        func(context.Context) (bool, string)
-	)
-	if readyURL != "" {
-		pollInterval = serviceHTTPPollInterval
-		transport := &http.Transport{DisableKeepAlives: true}
-		defer transport.CloseIdleConnections()
-		client := &http.Client{
-			Timeout:   serviceHTTPProbeTimeout,
-			Transport: transport,
-			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
-		probe = func(pCtx context.Context) (bool, string) {
-			reqCtx, reqCancel := context.WithTimeout(pCtx, serviceHTTPProbeTimeout)
-			defer reqCancel()
-			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, readyURL, nil)
-			if err != nil {
-				return false, err.Error()
-			}
-			resp, err := client.Do(req)
-			if err != nil {
-				return false, err.Error()
-			}
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-			if resp.StatusCode >= 200 && resp.StatusCode < 400 {
-				return true, fmt.Sprintf("HTTP %d", resp.StatusCode)
-			}
-			return false, fmt.Sprintf("HTTP %d", resp.StatusCode)
-		}
-	} else {
-		pollInterval = serviceTCPPollInterval
-		addr := fmt.Sprintf("127.0.0.1:%d", svc.Port)
-		dialer := &net.Dialer{Timeout: serviceTCPProbeTimeout}
-		probe = func(pCtx context.Context) (bool, string) {
-			dialCtx, dialCancel := context.WithTimeout(pCtx, serviceTCPProbeTimeout)
-			defer dialCancel()
-			conn, err := dialer.DialContext(dialCtx, "tcp", addr)
-			if err != nil {
-				return false, err.Error()
-			}
-			_ = conn.Close()
-			return true, "tcp connected"
-		}
-	}
-
-	ticker := time.NewTicker(pollInterval)
-	defer ticker.Stop()
-
-	var lastReason string
-	for {
-		select {
-		case <-rs.done:
-			return formatServiceExitError(rs.name, rs)
-		default:
-		}
-
-		if ok, detail := probe(probeCtx); ok {
-			return nil
-		} else {
-			lastReason = detail
-		}
-
-		select {
-		case <-rs.done:
-			return formatServiceExitError(rs.name, rs)
-		default:
-		}
-
-		select {
-		case <-rs.done:
-			return formatServiceExitError(rs.name, rs)
-		case <-waitCtx.Done():
-			if ctx.Err() != nil {
-				return fmt.Errorf("service %q readiness canceled: %w", rs.name, ctx.Err())
-			}
-			tail := readLogTail(rs.logPath, serviceLogTailBytes)
-			if tail != "" {
-				return fmt.Errorf("service %q timed out waiting for readiness after %s (last check: %s); log tail (%s):\n%s",
-					rs.name, timeout, lastReason, rs.logPath, tail)
-			}
-			return fmt.Errorf("service %q timed out waiting for readiness after %s (last check: %s; log: %s)",
-				rs.name, timeout, lastReason, rs.logPath)
-		case <-ticker.C:
-		}
-	}
-}
-
-func formatServiceExitError(name string, rs *runningService) error {
-	exitDesc := "exited with status 0"
-	if err := rs.getExitErr(); err != nil {
-		exitDesc = err.Error()
-	}
-	tail := readLogTail(rs.logPath, serviceLogTailBytes)
-	if tail != "" {
-		return fmt.Errorf("service %q exited before becoming ready (%s); log tail (%s):\n%s",
-			name, exitDesc, rs.logPath, tail)
-	}
-	return fmt.Errorf("service %q exited before becoming ready (%s; log: %s)",
-		name, exitDesc, rs.logPath)
-}
-
-func readLogTail(path string, maxBytes int64) string {
-	if path == "" || maxBytes <= 0 {
-		return ""
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return ""
-	}
-	size := info.Size()
-	offset := int64(0)
-	if size > maxBytes {
-		offset = size - maxBytes
-	}
-	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return ""
-	}
-	b, err := io.ReadAll(io.LimitReader(f, maxBytes))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(b))
-}
-
-func sanitizeServiceName(name string, port, idx int) string {
-	raw := strings.ToLower(strings.TrimSpace(name))
-	var b strings.Builder
-	lastDash := false
-	for _, r := range raw {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' {
-			b.WriteRune(r)
-			lastDash = false
-		} else if b.Len() > 0 && !lastDash {
-			b.WriteByte('-')
-			lastDash = true
-		}
-	}
-	safe := strings.Trim(b.String(), "-")
-	if safe != "" {
-		return safe
-	}
-	if port > 0 {
-		return fmt.Sprintf("port-%d", port)
-	}
-	return fmt.Sprintf("svc-%d", idx)
-}
-
-func (d *Daemon) firstReadyServiceURL() string {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	resolveURL := func(svc serviceStatus) string {
-		if u := strings.TrimSpace(svc.URL); u != "" {
-			return u
-		}
-		if svc.Port > 0 {
-			return fmt.Sprintf("http://127.0.0.1:%d", svc.Port)
-		}
-		if u := strings.TrimSpace(svc.ReadyURL); u != "" {
-			return u
-		}
-		return ""
-	}
-
-	// Prefer services explicitly marked preview: true.
-	for _, svc := range d.serviceStates {
-		if !svc.Ready || !svc.Preview {
-			continue
-		}
-		if u := resolveURL(svc); u != "" {
-			return u
-		}
-	}
-	for _, svc := range d.serviceStates {
-		if !svc.Ready {
-			continue
-		}
-		if u := resolveURL(svc); u != "" {
-			return u
-		}
-	}
-	return ""
-}
-
-func (d *Daemon) buildEnvironmentPrompt() string {
-	d.mu.Lock()
-	services := append([]serviceStatus(nil), d.serviceStates...)
-	var instructions string
-	if d.blueprint != nil {
-		instructions = strings.TrimSpace(d.blueprint.Agent.Instructions)
-	}
-	workspace := d.cfg.Workspace
-	d.mu.Unlock()
-
-	if len(services) == 0 && instructions == "" {
-		return ""
-	}
-	if workspace == "" {
-		workspace = DefaultWorkspace
-	}
-
-	var b strings.Builder
-	b.WriteString("## Pre-Configured & Running Local Environment\n\n")
-	fmt.Fprintf(&b, "This VM already has the project workspace (`%s`), dependencies, and backing services provisioned and running. Always test and browse against the local URLs below (NEVER external/production URLs unless explicitly requested). Do NOT reinstall dependencies, rebuild Docker images, or restart services unless your task modifies them or a service stopped.\n", workspace)
-
-	if len(services) > 0 {
-		b.WriteString("\n### Running Services\n")
-		for _, svc := range services {
-			statusLabel := "STARTING"
-			if svc.Ready {
-				statusLabel = "READY"
-			}
-			var target string
-			switch {
-			case svc.Port > 0:
-				target = fmt.Sprintf("http://127.0.0.1:%d", svc.Port)
-			case svc.URL != "":
-				target = svc.URL
-			default:
-				target = "background worker"
-			}
-			fmt.Fprintf(&b, "- %s: %s [status: %s]", svc.Name, target, statusLabel)
-			if svc.LogPath != "" {
-				fmt.Fprintf(&b, " (logs: %s)", svc.LogPath)
-			}
-			if svc.ReadyURL != "" {
-				fmt.Fprintf(&b, " (healthcheck: %s)", svc.ReadyURL)
-			}
-			b.WriteByte('\n')
-		}
-	}
-
-	if instructions != "" {
-		b.WriteString("\n### Project Environment Notes\n")
-		b.WriteString(instructions)
-		b.WriteByte('\n')
-	}
-
-	return strings.TrimSpace(b.String())
-}
-
-func (d *Daemon) stopServices() {
-	d.mu.Lock()
-	svcs := d.services
-	d.services = nil
-	d.serviceStates = nil
-	d.mu.Unlock()
-
-	for _, svc := range svcs {
-		if svc.cmd != nil && svc.cmd.Process != nil {
-			pid := svc.cmd.Process.Pid
-			_ = syscall.Kill(-pid, syscall.SIGTERM)
-			_ = svc.cmd.Process.Signal(syscall.SIGTERM)
-			select {
-			case <-svc.done:
-			case <-time.After(2 * time.Second):
-				_ = syscall.Kill(-pid, syscall.SIGKILL)
-				_ = svc.cmd.Process.Kill()
-				<-svc.done
-			}
-		}
-	}
-}
-
-func (d *Daemon) stopAgentAndServices(ctx context.Context) {
-	d.mu.Lock()
-	adapter := d.adapter
-	d.adapter = nil
-	d.mu.Unlock()
-
-	if adapter != nil {
-		_ = adapter.Stop(ctx)
-	}
-	d.stopServices()
-}
-
-func (d *Daemon) cancelAllPendingHuman() {
-	d.mu.Lock()
-	pending := d.pendingHuman
-	d.pendingHuman = make(map[string]chan string)
-	d.lastHumanReqID = ""
-	d.mu.Unlock()
-
-	for _, ch := range pending {
-		close(ch)
-	}
 }
 
 func (d *Daemon) closeAllPTYs() {
@@ -2358,74 +1409,44 @@ func (d *Daemon) closeAllPTYs() {
 	}
 }
 
-func (d *Daemon) mergedProcessEnv() []string {
+// MergedProcessEnv returns the current OS environment merged with Layer 1 runtime
+// environment variables (never including L2 LITCHI_INTERNAL_TOKEN/URL).
+func (d *Daemon) MergedProcessEnv() []string {
 	envMap := make(map[string]string)
 	for _, kv := range os.Environ() {
 		if k, v, ok := strings.Cut(kv, "="); ok {
+			if k == "LITCHI_INTERNAL_TOKEN" || k == "LITCHI_INTERNAL_URL" {
+				continue
+			}
 			envMap[k] = v
 		}
 	}
 
 	d.mu.Lock()
 	for k, v := range d.env {
+		if k == "LITCHI_INTERNAL_TOKEN" || k == "LITCHI_INTERNAL_URL" {
+			continue
+		}
 		envMap[k] = v
 	}
-	if d.llmProxy != nil && d.llmProxy.Enabled && d.llmRelay != nil {
-		envMap["ANTHROPIC_BASE_URL"] = d.llmRelay.AnthropicBaseURL()
-		envMap["OPENAI_BASE_URL"] = d.llmRelay.OpenAIBaseURL()
-		envMap["GOOGLE_GEMINI_BASE_URL"] = d.llmRelay.GeminiBaseURL()
-		if d.llmProxy.Token != "" {
-			envMap["ANTHROPIC_API_KEY"] = d.llmProxy.Token
-			envMap["OPENAI_API_KEY"] = d.llmProxy.Token
-			envMap["GEMINI_API_KEY"] = d.llmProxy.Token
-		}
+	if d.envID != "" {
+		envMap["LITCHI_ENV_ID"] = d.envID
 	}
-	if d.internalURL != "" {
-		envMap["LITCHI_INTERNAL_URL"] = d.internalURL
+	if d.cfg.Workspace != "" {
+		envMap["LITCHI_WORKSPACE_ROOT"] = d.cfg.Workspace
 	}
-	if d.sessionID != "" {
-		envMap["LITCHI_SESSION_ID"] = d.sessionID
+	if d.gitToken != "" {
+		envMap["GIT_ASKPASS"] = filepath.Join(d.runDirLocked(), "git-askpass.sh")
+		envMap["GIT_TERMINAL_PROMPT"] = "0"
+		envMap["GCM_INTERACTIVE"] = "never"
 	}
 	d.mu.Unlock()
-
-	if d.internalToken != "" {
-		envMap["LITCHI_INTERNAL_TOKEN"] = d.internalToken
-	}
 
 	out := make([]string, 0, len(envMap))
 	for k, v := range envMap {
 		out = append(out, k+"="+v)
 	}
 	return out
-}
-
-func decodeJSONBody(r *http.Request, dst any, maxBytes int64) error {
-	defer r.Body.Close()
-	lr := io.LimitReader(r.Body, maxBytes+1)
-	b, err := io.ReadAll(lr)
-	if err != nil {
-		return fmt.Errorf("read request body: %w", err)
-	}
-	if int64(len(b)) > maxBytes {
-		return fmt.Errorf("request body exceeds %d bytes", maxBytes)
-	}
-	if len(bytes.TrimSpace(b)) == 0 {
-		return nil
-	}
-	if err := json.Unmarshal(b, dst); err != nil {
-		return fmt.Errorf("invalid json: %w", err)
-	}
-	return nil
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-func writeJSONError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
 }
 
 // RunBridge connects stdin/stdout directly to the VM Agent daemon's Unix socket.

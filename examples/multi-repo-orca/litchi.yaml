@@ -1,0 +1,101 @@
+# Open Litchi v2 Multi-Repo Blueprint Reference
+# Provisions a pre-warmed Golden Snapshot VM with interconnected web + api repositories,
+# RAM-only tmpfs .env symlinks, health-gated services, and wildcard Review App previews.
+version: 2
+name: shopstack
+
+runtime:
+  type: vm
+  vcpu: 4
+  memory: 8GiB
+  disk: 30GiB
+  timeout: 120m
+  idle_timeout: 45m
+
+workspace:
+  # "primary" opens Orca Desktop directly inside /workspace/web (the primary repo);
+  # set to "workspace" to initialize a local umbrella /workspace/.git root spanning all repos.
+  orca_root: primary
+  # Materialized at runtime as RAM-only tmpfs symlinks under /run/litchi/envfiles/
+  # (never written into Golden Snapshots, never overwrites regular or git-tracked files).
+  env_files:
+    - path: api/.env.local
+      keys: [DATABASE_URL, REDIS_URL, STRIPE_SECRET_KEY]
+    - path: web/.env.local
+      keys: [NEXT_PUBLIC_API_URL]
+
+repos:
+  - name: web
+    url: https://github.com/acme/shopstack-web.git
+    branch: main
+    path: web
+    primary: true
+    protect_branches: [main, release]
+  - name: api
+    url: https://github.com/acme/shopstack-api.git
+    branch: main
+    path: api
+    protect_branches: [main, release]
+
+# Baked into the project's Golden Snapshot with ZERO runtime secrets.
+build:
+  packages:
+    - postgresql-client
+    - jq
+  commands:
+    - cmd: npm ci
+      workdir: web
+    - cmd: go mod download
+      workdir: api
+
+# Runs once on fresh environment creation (after Vault env + tmpfs env_files are injected).
+start:
+  commands:
+    - cmd: docker compose up -d postgres redis
+      workdir: api
+    - cmd: go run ./cmd/migrate
+      workdir: api
+
+# Auto-heals backing services when resuming from hibernation.
+resume:
+  commands:
+    - cmd: docker compose up -d postgres redis
+      workdir: api
+
+services:
+  - name: api
+    workdir: api
+    command: go run ./cmd/api
+    port: 8080
+    preview: true
+    ready_url: http://127.0.0.1:8080/healthz
+    ready_timeout: 90s
+    env:
+      PORT: "8080"
+
+  - name: web
+    workdir: web
+    command: npm run dev -- --hostname 127.0.0.1 --port 3000
+    port: 3000
+    preview: true
+    preserve_host: false
+    ready_url: http://127.0.0.1:3000/
+    ready_timeout: 90s
+    env:
+      API_UPSTREAM: http://127.0.0.1:8080
+
+verify:
+  commands:
+    - cmd: go test ./...
+      workdir: api
+    - cmd: npm run typecheck
+      workdir: web
+
+# Optional Layer 2 Autonomous Agent Runner hints (ignored in pure Hub / coreonly mode).
+agent:
+  default_cli: claude-code
+  browser: true
+  instructions: |
+    Both repositories are checked out under /workspace/web and /workspace/api.
+    Local services are already running at http://127.0.0.1:3000 (web) and http://127.0.0.1:8080 (api).
+    Always verify changes against the local endpoints and run `go test ./...` / `npm run typecheck`.

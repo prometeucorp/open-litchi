@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Package multi-platform Open Litchi release artifacts, VM bundles, SHA-256
-# checksums, and rendered Homebrew formula into dist/release/.
+# Package multi-platform Open Litchi v2 release artifacts (litchi-server, litchi CLI,
+# litchi-node), VM bundles, SHA-256 checksums, and rendered Homebrew formula into
+# dist/release/.
 set -euo pipefail
 
 export COPYFILE_DISABLE=1
@@ -19,16 +20,17 @@ SKIP_WEB="${SKIP_WEB:-0}"
 SKIP_MCP="${SKIP_MCP:-0}"
 
 VERSION_PKG="github.com/prometeucorp/open-litchi/internal/version"
-WEBUI_EMBED="${REPO_ROOT}/internal/controlplane/webui/dist"
+WEBUI_EMBED="${REPO_ROOT}/internal/hub/webui/dist"
 HOMEBREW_TMPL="${REPO_ROOT}/packaging/homebrew/open-litchi.rb.tmpl"
 
 usage() {
   cat <<'EOF'
 Usage: package-release.sh [OPTIONS]
 
-Build embedded Web UI and litchi-mcp once, cross-compile static Go binaries,
-package tar.gz archives and litchi-vm-bundle archives, generate checksums.txt,
-and render the Homebrew formula from packaging/homebrew/open-litchi.rb.tmpl.
+Build embedded Web UI and litchi-mcp once, cross-compile static Go binaries
+(litchi-server, litchi, litchi-node, litchi-vm-agent), package tar.gz archives
+and litchi-vm-bundle archives, generate checksums.txt, and render the Homebrew
+formula from packaging/homebrew/open-litchi.rb.tmpl.
 
 Options:
   --version <ver>       Release version/tag (default: git describe or dev)
@@ -119,7 +121,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Derive RELEASE_TAG (e.g. v0.1.0 or edge) and ARCHIVE_VER (e.g. 0.1.0 or edge)
+# Derive RELEASE_TAG (e.g. v0.3.0 or edge) and ARCHIVE_VER (e.g. 0.3.0 or edge)
 if [[ -z "$RELEASE_TAG" ]]; then
   if [[ "$VERSION" == v* ]]; then
     RELEASE_TAG="$VERSION"
@@ -153,6 +155,7 @@ required_files=(
   "${REPO_ROOT}/vm-image/systemd/litchi-vnc.service"
   "${REPO_ROOT}/vm-image/systemd/litchi-browser.service"
   "${REPO_ROOT}/vm-image/systemd/litchi-vm-agent.service"
+  "${REPO_ROOT}/vm-image/systemd/ssh-10-litchi.conf"
   "${REPO_ROOT}/scripts/setup-incus-network.sh"
   "${REPO_ROOT}/scripts/litchi-node.service.tmpl"
   "${REPO_ROOT}/packages/litchi-mcp/package.json"
@@ -165,7 +168,7 @@ done
 
 log "Packaging Open Litchi version=${VERSION_LDFLAG} (archive=${ARCHIVE_VER}, commit=${COMMIT}, date=${BUILD_DATE})"
 
-# 1. Build embedded Web UI once
+# 1. Build embedded Web UI once (with L1/L2 boundary checks)
 if [[ "$SKIP_WEB" -eq 0 ]]; then
   log "Building embedded Web UI (packages/web)..."
   (
@@ -173,7 +176,9 @@ if [[ "$SKIP_WEB" -eq 0 ]]; then
     if [[ ! -d node_modules ]]; then
       npm ci
     fi
+    npx tsc -p tsconfig.hub.json --noEmit
     npm run build
+    npm run check:boundaries -- --check-dist
   )
   mkdir -p "$WEBUI_EMBED"
   rm -rf "${WEBUI_EMBED:?}"/*
@@ -245,21 +250,40 @@ package_binary_archive() {
   log "Created ${OUT_DIR}/${archive_name}"
 }
 
-# 4. Cross-compile and archive litchi-server
+# 4. Cross-compile and archive thin `litchi` CLI (also bundled into litchi-server archives for Homebrew)
 for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
   goos="${target%/*}"
   goarch="${target#*/}"
-  package_binary_archive "litchi-server" "./cmd/litchi-server" "$goos" "$goarch"
+  package_binary_archive "litchi" "./cmd/litchi" "$goos" "$goarch"
 done
 
-# 5. Cross-compile and archive litchi-node
+# 5. Cross-compile and archive litchi-server (bundled alongside matching `litchi` CLI binary)
+for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
+  goos="${target%/*}"
+  goarch="${target#*/}"
+  stage_dir="${STAGE_ROOT}/litchi-server_${goos}_${goarch}"
+  archive_name="litchi-server_${ARCHIVE_VER}_${goos}_${goarch}.tar.gz"
+
+  mkdir -p "$stage_dir"
+  build_go_binary "./cmd/litchi-server" "$goos" "$goarch" "${stage_dir}/litchi-server"
+  cp "${STAGE_ROOT}/litchi_${goos}_${goarch}/litchi" "${stage_dir}/litchi"
+  chmod 0755 "${stage_dir}/litchi"
+  cp "${REPO_ROOT}/LICENSE" "${stage_dir}/LICENSE"
+  cp "${REPO_ROOT}/README.md" "${stage_dir}/README.md"
+
+  tar -C "$stage_dir" -czf "${OUT_DIR}/${archive_name}" \
+    litchi-server litchi LICENSE README.md
+  log "Created ${OUT_DIR}/${archive_name}"
+done
+
+# 6. Cross-compile and archive litchi-node
 for target in linux/amd64 linux/arm64 darwin/arm64 darwin/amd64; do
   goos="${target%/*}"
   goarch="${target#*/}"
   package_binary_archive "litchi-node" "./cmd/litchi-node" "$goos" "$goarch"
 done
 
-# 6. Cross-compile litchi-vm-agent (linux/amd64, linux/arm64) and package litchi-vm-bundle
+# 7. Cross-compile litchi-vm-agent (linux/amd64, linux/arm64) and package litchi-vm-bundle
 for goarch in amd64 arm64; do
   bundle_stage="${STAGE_ROOT}/litchi-vm-bundle_linux_${goarch}"
   archive_name="litchi-vm-bundle_${ARCHIVE_VER}_linux_${goarch}.tar.gz"
@@ -277,10 +301,11 @@ for goarch in amd64 arm64; do
   cp "${REPO_ROOT}/packages/litchi-mcp/package-lock.json" "${bundle_stage}/litchi-mcp/package-lock.json"
   chmod 0755 "${bundle_stage}/litchi-mcp/dist/index.js"
 
-  # vm-image builder & systemd units
+  # vm-image builder, systemd units, and loopback OpenSSH drop-in
   cp "${REPO_ROOT}/vm-image/build-base.sh" "${bundle_stage}/vm-image/build-base.sh"
   chmod 0755 "${bundle_stage}/vm-image/build-base.sh"
   cp "${REPO_ROOT}/vm-image/systemd/"*.service "${bundle_stage}/vm-image/systemd/"
+  cp "${REPO_ROOT}/vm-image/systemd/"*.conf "${bundle_stage}/vm-image/systemd/"
 
   # host network isolation script & systemd unit template
   cp "${REPO_ROOT}/scripts/setup-incus-network.sh" "${bundle_stage}/scripts/setup-incus-network.sh"
@@ -295,7 +320,7 @@ for goarch in amd64 arm64; do
   log "Created ${OUT_DIR}/${archive_name}"
 done
 
-# 7. Generate SHA-256 checksums.txt
+# 8. Generate SHA-256 checksums.txt
 log "Generating checksums.txt..."
 CHECKSUMS_FILE="${OUT_DIR}/checksums.txt"
 : > "$CHECKSUMS_FILE"
@@ -309,7 +334,7 @@ CHECKSUMS_FILE="${OUT_DIR}/checksums.txt"
   done
 )
 
-# 8. Render Homebrew formula from packaging/homebrew/open-litchi.rb.tmpl
+# 9. Render Homebrew formula from packaging/homebrew/open-litchi.rb.tmpl
 log "Rendering Homebrew formula..."
 SHA_DARWIN_ARM64="$(sha256_file "${OUT_DIR}/litchi-server_${ARCHIVE_VER}_darwin_arm64.tar.gz")"
 SHA_DARWIN_AMD64="$(sha256_file "${OUT_DIR}/litchi-server_${ARCHIVE_VER}_darwin_amd64.tar.gz")"

@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/prometeucorp/open-litchi/internal/sanitize"
 )
 
 const zeroGitSHA = "0000000000000000000000000000000000000000"
@@ -53,8 +55,8 @@ func IsProtectedBranch(branch string, protected []string) bool {
 // InstallPrePushHook writes an executable .git/hooks/pre-push script that rejects
 // any push, deletion, or force-push targeting protected branches (main, master,
 // and any extra configured branches).
-func InstallPrePushHook(workspace string, protected []string) error {
-	gitDir := filepath.Join(workspace, ".git")
+func InstallPrePushHook(repoDir string, protected []string) error {
+	gitDir := filepath.Join(repoDir, ".git")
 	info, err := os.Stat(gitDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -74,7 +76,6 @@ func InstallPrePushHook(workspace string, protected []string) error {
 	branches := NormalizeProtectedBranches(protected)
 	var patternParts []string
 	for _, b := range branches {
-		// Shell-safe literal escaping for single-quoted pattern checks.
 		if isSafeBranchToken(b) {
 			patternParts = append(patternParts, b)
 		}
@@ -146,17 +147,15 @@ type GitPushOutput struct {
 	Pushed    bool
 }
 
-// SafeGitPush stages/commits pending workspace changes (when CommitMessage is
-// non-empty or when uncommitted changes exist with a default message), verifies
-// the target branch is NOT protected, and pushes via ephemeral GIT_ASKPASS
-// without ever writing credentials to .git/config or disk.
-func SafeGitPush(ctx context.Context, workspace string, opts GitPushOptions) (GitPushOutput, error) {
-	if _, err := os.Stat(filepath.Join(workspace, ".git")); err != nil {
+// SafeGitPush stages/commits pending repository changes when CommitMessage is
+// non-empty, verifies the target branch is NOT protected, and pushes via
+// ephemeral GIT_ASKPASS without ever writing credentials to .git/config or disk.
+func SafeGitPush(ctx context.Context, repoDir string, opts GitPushOptions) (GitPushOutput, error) {
+	if _, err := os.Stat(filepath.Join(repoDir, ".git")); err != nil {
 		return GitPushOutput{}, errors.New("workspace is not a git repository")
 	}
 
-	// Ensure pre-push guardrail hook is installed even if repo was initialized externally.
-	_ = InstallPrePushHook(workspace, opts.ProtectedBranches)
+	_ = InstallPrePushHook(repoDir, opts.ProtectedBranches)
 
 	baseEnv := opts.BaseEnv
 	if len(baseEnv) == 0 {
@@ -165,7 +164,7 @@ func SafeGitPush(ctx context.Context, workspace string, opts GitPushOptions) (Gi
 
 	branch := strings.TrimSpace(strings.TrimPrefix(opts.RemoteBranch, "refs/heads/"))
 	if branch == "" {
-		out, err := runGitInDir(ctx, workspace, baseEnv, "rev-parse", "--abbrev-ref", "HEAD")
+		out, err := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--abbrev-ref", "HEAD")
 		if err != nil {
 			return GitPushOutput{}, fmt.Errorf("resolve current git branch: %w", err)
 		}
@@ -178,31 +177,30 @@ func SafeGitPush(ctx context.Context, workspace string, opts GitPushOptions) (Gi
 		return GitPushOutput{}, fmt.Errorf("git guardrail: pushing to protected branch %q is forbidden", branch)
 	}
 
-	// Stage and commit uncommitted changes when CommitMessage is provided.
 	if strings.TrimSpace(opts.CommitMessage) != "" {
-		statusOut, err := runGitInDir(ctx, workspace, baseEnv, "status", "--porcelain")
+		statusOut, err := runGitInDir(ctx, repoDir, baseEnv, "status", "--porcelain")
 		if err != nil {
 			return GitPushOutput{}, fmt.Errorf("git status: %w", err)
 		}
 		if strings.TrimSpace(statusOut) != "" {
-			if out, err := runGitInDir(ctx, workspace, baseEnv, "add", "-A"); err != nil {
+			if out, err := runGitInDir(ctx, repoDir, baseEnv, "add", "-A"); err != nil {
 				return GitPushOutput{}, fmt.Errorf("git add: %w (%s)", err, strings.TrimSpace(out))
 			}
 			commitEnv := append([]string(nil), baseEnv...)
-			commitEnv = ensureGitIdentityEnv(ctx, workspace, commitEnv)
-			if out, err := runGitInDir(ctx, workspace, commitEnv, "commit", "-m", opts.CommitMessage); err != nil {
+			commitEnv = ensureGitIdentityEnv(ctx, repoDir, commitEnv)
+			if out, err := runGitInDir(ctx, repoDir, commitEnv, "commit", "-m", opts.CommitMessage); err != nil {
 				return GitPushOutput{}, fmt.Errorf("git commit: %w (%s)", err, strings.TrimSpace(out))
 			}
 		}
 	}
 
-	shaOut, err := runGitInDir(ctx, workspace, baseEnv, "rev-parse", "HEAD")
+	shaOut, err := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "HEAD")
 	if err != nil {
 		return GitPushOutput{}, fmt.Errorf("git rev-parse HEAD: %w", err)
 	}
 	commitSHA := strings.TrimSpace(shaOut)
 
-	out, err := runGitWithAuth(ctx, workspace, baseEnv, opts.GitToken, "push", "-u", "origin", "HEAD:refs/heads/"+branch)
+	out, err := runGitWithAuth(ctx, repoDir, baseEnv, opts.GitToken, "push", "-u", "origin", "HEAD:refs/heads/"+branch)
 	if err != nil {
 		return GitPushOutput{
 			Branch:    branch,
@@ -239,8 +237,6 @@ func runGitWithAuth(ctx context.Context, dir string, baseEnv []string, gitToken 
 
 	fullArgs := make([]string, 0, len(args)+2)
 	if gitToken != "" {
-		// Prevent any system/global credential.helper from saving the transient
-		// GIT_ASKPASS token to ~/.git-credentials or an OS keychain.
 		fullArgs = append(fullArgs, "-c", "credential.helper=")
 
 		f, err := os.CreateTemp("", "litchi-askpass-*")
@@ -248,7 +244,6 @@ func runGitWithAuth(ctx context.Context, dir string, baseEnv []string, gitToken 
 			return "", fmt.Errorf("create ephemeral askpass helper: %w", err)
 		}
 		askpassPath := f.Name()
-		// Token stays strictly in child env memory and is never written to the helper file.
 		const helper = `#!/bin/sh
 case "${1:-}" in
   *Username*|*username*) printf '%s\n' "x-access-token" ;;
@@ -280,20 +275,9 @@ esac
 
 	out, err := runGitInDir(ctx, dir, cmdEnv, fullArgs...)
 	if gitToken != "" {
-		out = redactGitToken(out, gitToken)
+		out = sanitize.RedactToken(out, gitToken)
 	}
 	return out, err
-}
-
-func redactGitToken(s, token string) string {
-	if token == "" || s == "" {
-		return s
-	}
-	s = strings.ReplaceAll(s, token, "[REDACTED]")
-	if escaped := url.QueryEscape(token); escaped != "" && escaped != token {
-		s = strings.ReplaceAll(s, escaped, "[REDACTED]")
-	}
-	return s
 }
 
 func filterEnvKeys(env []string, dropKeys ...string) []string {
@@ -313,10 +297,10 @@ func filterEnvKeys(env []string, dropKeys ...string) []string {
 	return out
 }
 
-// verifyCleanGitCredentials verifies that neither .git/config nor user git
+// verifyCleanGitCredentials verifies that neither repoDir/.git/config nor user git
 // credential stores contain persisted tokens before finalizing a Golden Snapshot.
-func verifyCleanGitCredentials(workspace, homeDir, gitToken string) error {
-	gitCfgPath := filepath.Join(workspace, ".git", "config")
+func verifyCleanGitCredentials(repoDir, homeDir, gitToken string) error {
+	gitCfgPath := filepath.Join(repoDir, ".git", "config")
 	if raw, err := os.ReadFile(gitCfgPath); err == nil {
 		cfgText := string(raw)
 		if gitToken != "" {
@@ -377,13 +361,13 @@ func runGitInDir(ctx context.Context, dir string, env []string, args ...string) 
 	return buf.String(), err
 }
 
-func ensureGitIdentityEnv(ctx context.Context, workspace string, env []string) []string {
+func ensureGitIdentityEnv(ctx context.Context, repoDir string, env []string) []string {
 	hasName := false
 	hasEmail := false
-	if out, err := runGitInDir(ctx, workspace, env, "config", "--get", "user.name"); err == nil && strings.TrimSpace(out) != "" {
+	if out, err := runGitInDir(ctx, repoDir, env, "config", "--get", "user.name"); err == nil && strings.TrimSpace(out) != "" {
 		hasName = true
 	}
-	if out, err := runGitInDir(ctx, workspace, env, "config", "--get", "user.email"); err == nil && strings.TrimSpace(out) != "" {
+	if out, err := runGitInDir(ctx, repoDir, env, "config", "--get", "user.email"); err == nil && strings.TrimSpace(out) != "" {
 		hasEmail = true
 	}
 	if !hasName {

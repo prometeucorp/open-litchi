@@ -2,11 +2,16 @@ package mock
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net"
+	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -16,56 +21,191 @@ import (
 	"github.com/prometeucorp/open-litchi/internal/sandbox"
 )
 
+// TestMain intercepts self-re-exec helper invocations when LITCHI_MOCK_HELPER_AGENT=1
+// so unit tests exercise the real Unix-socket yamux bridge without importing or
+// building cmd/litchi-vm-agent.
+func TestMain(m *testing.M) {
+	if os.Getenv("LITCHI_MOCK_HELPER_AGENT") == "1" {
+		runHelperVMAgent(os.Args[1:])
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func runHelperVMAgent(args []string) {
+	var sockPath, workspace string
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--sock":
+			if i+1 < len(args) {
+				sockPath = args[i+1]
+				i++
+			}
+		case "--workspace":
+			if i+1 < len(args) {
+				workspace = args[i+1]
+				i++
+			}
+		}
+	}
+	if sockPath == "" {
+		os.Exit(2)
+	}
+	_ = os.Remove(sockPath)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "helper listen unix %s: %v\n", sockPath, err)
+		os.Exit(1)
+	}
+	defer func() {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+	}()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGTERM, os.Interrupt)
+	go func() {
+		<-sigCh
+		_ = ln.Close()
+	}()
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go serveHelperBridge(conn, workspace)
+	}
+}
+
+func serveHelperBridge(conn net.Conn, workspace string) {
+	defer conn.Close()
+	mux, err := yamux.Server(conn, protocol.YamuxConfig())
+	if err != nil {
+		return
+	}
+	defer mux.Close()
+
+	for {
+		stream, err := mux.AcceptStream()
+		if err != nil {
+			return
+		}
+		go func(s net.Conn) {
+			defer s.Close()
+			hdr, err := protocol.ReadStreamHeader(s)
+			if err != nil {
+				return
+			}
+			switch hdr.Kind {
+			case protocol.StreamRPC:
+				rpc := protocol.NewRPCConn(s)
+				rpc.Handle(protocol.RPCVMHealth, func(context.Context, json.RawMessage) (any, error) {
+					return protocol.VMHealthResult{
+						OK:        true,
+						EnvID:     os.Getenv("TEST_BOOTSTRAP_ENV_ID"),
+						Workspace: workspace,
+					}, nil
+				})
+				_ = rpc.Serve()
+			case protocol.StreamPTY:
+				cmdArgs := hdr.Command
+				if len(cmdArgs) == 0 {
+					cmdArgs = []string{"/bin/sh"}
+				}
+				cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
+				cmd.Dir = workspace
+				cmd.Stdout = s
+				cmd.Stderr = s
+				_ = cmd.Run()
+			case protocol.StreamTCPDial:
+				upstream, err := net.DialTimeout("tcp", hdr.Target, 2*time.Second)
+				if err != nil {
+					return
+				}
+				defer upstream.Close()
+				_, _ = io.Copy(s, upstream)
+			}
+		}(stream)
+	}
+}
+
+func writeHelperWrapper(t *testing.T) string {
+	t.Helper()
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	wrapper := filepath.Join(t.TempDir(), "fake-vm-agent")
+	script := fmt.Sprintf("#!/bin/sh\nexport LITCHI_MOCK_HELPER_AGENT=1\nexec %q \"$@\"\n", testBin)
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatalf("write helper wrapper: %v", err)
+	}
+	return wrapper
+}
+
 func TestMockDriverLifecycleAndStreams(t *testing.T) {
 	tmp := t.TempDir()
-	vmAgentBin := filepath.Join(tmp, "litchi-vm-agent")
-
-	buildCmd := exec.Command("go", "build", "-o", vmAgentBin, "../../../cmd/litchi-vm-agent")
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("build litchi-vm-agent: %v\n%s", err, string(out))
-	}
+	vmAgentBin := writeHelperWrapper(t)
 
 	drv := New(Config{
 		VMAgentBin: vmAgentBin,
 		BaseDir:    filepath.Join(tmp, "deeply", "nested", "mock-sandboxes"),
 	})
 
+	capsStatic := drv.Capabilities()
+	if capsStatic.Provider != "mock" || capsStatic.ProviderKind != "self_hosted" || !capsStatic.SupportsSnapshots || !capsStatic.SupportsHibernate {
+		t.Fatalf("unexpected static capabilities: %+v", capsStatic)
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
 	const instName = "litchi-test-01"
-	if err := drv.Create(ctx, sandbox.CreateSpec{
-		Name:        instName,
-		RuntimeType: sandbox.RuntimeVM,
-		VCPU:        2,
-		MemoryMB:    2048,
-		DiskGB:      10,
-	}); err != nil {
+	ref, err := drv.Create(ctx, sandbox.CreateSpec{
+		EnvID:        "env-test-01",
+		Name:         instName,
+		RuntimeType:  sandbox.RuntimeVM,
+		VCPU:         2,
+		MemoryMB:     2048,
+		DiskGB:       10,
+		BootstrapEnv: map[string]string{"TEST_BOOTSTRAP_ENV_ID": "env-test-01"},
+	})
+	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	defer func() { _ = drv.Delete(context.Background(), instName) }()
+	defer func() { _ = drv.Delete(context.Background(), ref) }()
+
+	if ref.ID != instName || ref.Name != instName {
+		t.Fatalf("unexpected ref: %+v", ref)
+	}
 
 	managed, err := drv.ListManaged(ctx)
-	if err != nil || len(managed) != 1 || managed[0] != instName {
-		t.Fatalf("ListManaged: got %v err=%v", managed, err)
+	if err != nil || len(managed) != 1 || managed[0].Ref.Name != instName || managed[0].EnvID != "env-test-01" || managed[0].State != "stopped" {
+		t.Fatalf("ListManaged: got %+v err=%v", managed, err)
 	}
 
-	if err := drv.Start(ctx, instName); err != nil {
+	if err := drv.Start(ctx, ref); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	if err := drv.WaitReady(ctx, instName, 10*time.Second); err != nil {
+	if err := drv.WaitReady(ctx, ref, 10*time.Second); err != nil {
 		t.Fatalf("WaitReady: %v", err)
+	}
+
+	st, err := drv.Inspect(ctx, ref)
+	if err != nil || st.State != "running" || st.EnvID != "env-test-01" {
+		t.Fatalf("Inspect running = (%+v, %v)", st, err)
 	}
 
 	caps, err := drv.HostInfo(ctx)
 	if err != nil {
 		t.Fatalf("HostInfo: %v", err)
 	}
-	if caps.Driver != "mock" || caps.ActiveSessions != 1 {
+	if caps.Driver != "mock" || caps.ActiveEnvironments != 1 {
 		t.Fatalf("unexpected HostInfo: %+v", caps)
 	}
 
-	bridge, err := drv.OpenBridge(ctx, instName)
+	bridge, err := drv.OpenBridge(ctx, ref)
 	if err != nil {
 		t.Fatalf("OpenBridge: %v", err)
 	}
@@ -82,7 +222,7 @@ func TestMockDriverLifecycleAndStreams(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open rpc stream: %v", err)
 	}
-	if err := protocol.WriteStreamHeader(rpcStream, protocol.StreamHeader{Kind: protocol.StreamRPC}); err != nil {
+	if err := protocol.WriteStreamHeader(rpcStream, protocol.StreamHeader{Kind: protocol.StreamRPC, EnvID: "env-test-01"}); err != nil {
 		t.Fatalf("write rpc header: %v", err)
 	}
 	rpc := protocol.NewRPCConn(rpcStream)
@@ -90,11 +230,11 @@ func TestMockDriverLifecycleAndStreams(t *testing.T) {
 	defer rpc.Close()
 
 	var health protocol.VMHealthResult
-	if err := rpc.Call(ctx, "vm.health", nil, &health); err != nil {
+	if err := rpc.Call(ctx, protocol.RPCVMHealth, nil, &health); err != nil {
 		t.Fatalf("vm.health: %v", err)
 	}
-	if !health.OK {
-		t.Fatalf("expected health OK, got %+v", health)
+	if !health.OK || health.EnvID != "env-test-01" {
+		t.Fatalf("expected health OK with BootstrapEnv EnvID, got %+v", health)
 	}
 
 	// 2. StreamPTY -> echo command
@@ -104,6 +244,7 @@ func TestMockDriverLifecycleAndStreams(t *testing.T) {
 	}
 	if err := protocol.WriteStreamHeader(ptyStream, protocol.StreamHeader{
 		Kind:    protocol.StreamPTY,
+		EnvID:   "env-test-01",
 		Cols:    80,
 		Rows:    24,
 		Command: []string{"/bin/sh", "-c", "echo MOCK-PTY-WORKS"},
@@ -140,6 +281,7 @@ func TestMockDriverLifecycleAndStreams(t *testing.T) {
 	}
 	if err := protocol.WriteStreamHeader(tcpStream, protocol.StreamHeader{
 		Kind:   protocol.StreamTCPDial,
+		EnvID:  "env-test-01",
 		Target: ln.Addr().String(),
 	}); err != nil {
 		t.Fatalf("write tcp header: %v", err)
@@ -154,26 +296,25 @@ func TestMockDriverLifecycleAndStreams(t *testing.T) {
 	}
 
 	// 4. Stop and Delete
-	if err := drv.Stop(ctx, instName, false); err != nil {
+	if err := drv.Stop(ctx, ref, false); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
-	if err := drv.Delete(ctx, instName); err != nil {
+	if err := drv.Delete(ctx, ref); err != nil {
 		t.Fatalf("Delete: %v", err)
+	}
+	missing, err := drv.Inspect(ctx, ref)
+	if err != nil || missing.State != "missing" {
+		t.Fatalf("expected missing after delete, got %+v err=%v", missing, err)
 	}
 	managedAfter, err := drv.ListManaged(ctx)
 	if err != nil || len(managedAfter) != 0 {
-		t.Fatalf("expected 0 managed instances after delete, got %v err=%v", managedAfter, err)
+		t.Fatalf("expected 0 managed instances after delete, got %+v err=%v", managedAfter, err)
 	}
 }
 
 func TestMockDriverSnapshotAndHibernateResume(t *testing.T) {
 	tmp := t.TempDir()
-	vmAgentBin := filepath.Join(tmp, "litchi-vm-agent")
-
-	buildCmd := exec.Command("go", "build", "-o", vmAgentBin, "../../../cmd/litchi-vm-agent")
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("build litchi-vm-agent: %v\n%s", err, string(out))
-	}
+	vmAgentBin := writeHelperWrapper(t)
 
 	drv := New(Config{
 		VMAgentBin: vmAgentBin,
@@ -186,79 +327,34 @@ func TestMockDriverSnapshotAndHibernateResume(t *testing.T) {
 	// 1. Create template instance, write golden marker inside workspace, stop & snapshot.
 	const tplName = "litchi-tpl-proj-01"
 	const snapName = "snap-01"
-	if err := drv.Create(ctx, sandbox.CreateSpec{Name: tplName, RuntimeType: sandbox.RuntimeVM}); err != nil {
+	tplRef, err := drv.Create(ctx, sandbox.CreateSpec{Name: tplName, RuntimeType: sandbox.RuntimeVM})
+	if err != nil {
 		t.Fatalf("Create template: %v", err)
 	}
-	defer func() { _ = drv.Delete(context.Background(), tplName) }()
+	defer func() { _ = drv.Delete(context.Background(), tplRef) }()
 
-	if err := drv.Start(ctx, tplName); err != nil {
+	if err := drv.Start(ctx, tplRef); err != nil {
 		t.Fatalf("Start template: %v", err)
 	}
-	if err := drv.WaitReady(ctx, tplName, 10*time.Second); err != nil {
+	if err := drv.WaitReady(ctx, tplRef, 10*time.Second); err != nil {
 		t.Fatalf("WaitReady template: %v", err)
 	}
 
-	// Write a golden build artifact inside the template workspace via PTY.
-	tplBridge, err := drv.OpenBridge(ctx, tplName)
-	if err != nil {
-		t.Fatalf("OpenBridge template: %v", err)
-	}
-	tplMux, err := yamux.Client(tplBridge, protocol.YamuxConfig())
-	if err != nil {
-		t.Fatalf("yamux template: %v", err)
-	}
-	pStream, err := tplMux.OpenStream()
-	if err != nil {
-		t.Fatalf("open template pty: %v", err)
-	}
-	_ = protocol.WriteStreamHeader(pStream, protocol.StreamHeader{
-		Kind:    protocol.StreamPTY,
-		Command: []string{"/bin/sh", "-c", "printf 'GOLDEN-CACHE-OK' > .golden-marker"},
-	})
-	_, _ = io.ReadAll(pStream)
-	_ = pStream.Close()
-	_ = tplMux.Close()
-	_ = tplBridge.Close()
-
-	if err := drv.Stop(ctx, tplName, false); err != nil {
-		t.Fatalf("Stop template: %v", err)
-	}
-	if err := drv.CreateSnapshot(ctx, tplName, snapName); err != nil {
-		t.Fatalf("CreateSnapshot: %v", err)
-	}
-
-	// 2. Clone a new session instance from the Golden Snapshot.
-	const sessInst = "litchi-sess-cow-1"
-	if err := drv.CreateFromSnapshot(ctx, sandbox.CreateSpec{
-		Name:        sessInst,
-		RuntimeType: sandbox.RuntimeVM,
-	}, tplName+"/"+snapName); err != nil {
-		t.Fatalf("CreateFromSnapshot: %v", err)
-	}
-	defer func() { _ = drv.Delete(context.Background(), sessInst) }()
-
-	if err := drv.Start(ctx, sessInst); err != nil {
-		t.Fatalf("Start cloned instance: %v", err)
-	}
-	if err := drv.WaitReady(ctx, sessInst, 10*time.Second); err != nil {
-		t.Fatalf("WaitReady cloned instance: %v", err)
-	}
-
-	runPTYCmd := func(inst, shellCmd string) string {
+	runPTYCmd := func(ref sandbox.InstanceRef, shellCmd string) string {
 		t.Helper()
-		b, err := drv.OpenBridge(ctx, inst)
+		b, err := drv.OpenBridge(ctx, ref)
 		if err != nil {
-			t.Fatalf("OpenBridge %s: %v", inst, err)
+			t.Fatalf("OpenBridge %s: %v", ref.Name, err)
 		}
 		defer b.Close()
 		m, err := yamux.Client(b, protocol.YamuxConfig())
 		if err != nil {
-			t.Fatalf("yamux %s: %v", inst, err)
+			t.Fatalf("yamux %s: %v", ref.Name, err)
 		}
 		defer m.Close()
 		s, err := m.OpenStream()
 		if err != nil {
-			t.Fatalf("OpenStream %s: %v", inst, err)
+			t.Fatalf("OpenStream %s: %v", ref.Name, err)
 		}
 		defer s.Close()
 		if err := protocol.WriteStreamHeader(s, protocol.StreamHeader{
@@ -271,36 +367,68 @@ func TestMockDriverSnapshotAndHibernateResume(t *testing.T) {
 		return string(out)
 	}
 
-	if got := runPTYCmd(sessInst, "cat .golden-marker"); !strings.Contains(got, "GOLDEN-CACHE-OK") {
+	_ = runPTYCmd(tplRef, "printf 'GOLDEN-CACHE-OK' > .golden-marker")
+
+	if err := drv.Stop(ctx, tplRef, false); err != nil {
+		t.Fatalf("Stop template: %v", err)
+	}
+	snapRef, err := drv.CreateSnapshot(ctx, tplRef, snapName)
+	if err != nil {
+		t.Fatalf("CreateSnapshot: %v", err)
+	}
+	if snapRef.Ref != tplName+"/"+snapName || snapRef.SizeBytes <= 0 {
+		t.Fatalf("unexpected SnapshotRef: %+v", snapRef)
+	}
+
+	// 2. Clone a new env instance from the Golden Snapshot.
+	const envInst = "litchi-env-cow-1"
+	envRef, err := drv.CreateFromSnapshot(ctx, sandbox.CreateSpec{
+		EnvID:       "env-cow-1",
+		Name:        envInst,
+		RuntimeType: sandbox.RuntimeVM,
+	}, snapRef.Ref)
+	if err != nil {
+		t.Fatalf("CreateFromSnapshot: %v", err)
+	}
+	defer func() { _ = drv.Delete(context.Background(), envRef) }()
+
+	if err := drv.Start(ctx, envRef); err != nil {
+		t.Fatalf("Start cloned instance: %v", err)
+	}
+	if err := drv.WaitReady(ctx, envRef, 10*time.Second); err != nil {
+		t.Fatalf("WaitReady cloned instance: %v", err)
+	}
+
+	if got := runPTYCmd(envRef, "cat .golden-marker"); !strings.Contains(got, "GOLDEN-CACHE-OK") {
 		t.Fatalf("cloned snapshot workspace missing .golden-marker; got %q", got)
 	}
 
-	// 3. Write session-specific state, Hibernate, Resume, verify BOTH files survived!
-	_ = runPTYCmd(sessInst, "printf 'SESSION-DELTA-OK' > session-work.txt")
+	// 3. Write env-specific state, Hibernate, Resume, verify BOTH files survived.
+	_ = runPTYCmd(envRef, "printf 'ENV-DELTA-OK' > env-work.txt")
 
-	if err := drv.Hibernate(ctx, sessInst); err != nil {
+	if err := drv.Hibernate(ctx, envRef); err != nil {
 		t.Fatalf("Hibernate: %v", err)
 	}
 	capsHib, err := drv.HostInfo(ctx)
 	if err != nil {
 		t.Fatalf("HostInfo while hibernated: %v", err)
 	}
-	if capsHib.ActiveSessions != 0 {
-		t.Fatalf("expected 0 active sessions while hibernated, got %d", capsHib.ActiveSessions)
+	if capsHib.ActiveEnvironments != 0 {
+		t.Fatalf("expected 0 active environments while hibernated, got %d", capsHib.ActiveEnvironments)
 	}
 
-	if err := drv.Resume(ctx, sessInst); err != nil {
+	if err := drv.Resume(ctx, envRef); err != nil {
 		t.Fatalf("Resume: %v", err)
 	}
-	if got := runPTYCmd(sessInst, "cat .golden-marker && echo ':' && cat session-work.txt"); !strings.Contains(got, "GOLDEN-CACHE-OK") || !strings.Contains(got, "SESSION-DELTA-OK") {
+	if got := runPTYCmd(envRef, "cat .golden-marker && echo ':' && cat env-work.txt"); !strings.Contains(got, "GOLDEN-CACHE-OK") || !strings.Contains(got, "ENV-DELTA-OK") {
 		t.Fatalf("workspace delta lost across hibernate/resume; got %q", got)
 	}
 
 	// 4. DeleteSnapshot cleanup.
-	if err := drv.DeleteSnapshot(ctx, tplName, snapName); err != nil {
+	if err := drv.DeleteSnapshot(ctx, snapRef.Ref); err != nil {
 		t.Fatalf("DeleteSnapshot: %v", err)
 	}
-	if err := drv.CreateFromSnapshot(ctx, sandbox.CreateSpec{Name: "litchi-should-fail"}, tplName+"/"+snapName); err == nil {
+	if _, err := drv.CreateFromSnapshot(ctx, sandbox.CreateSpec{Name: "litchi-should-fail"}, snapRef.Ref); err == nil {
 		t.Fatal("expected CreateFromSnapshot to fail after DeleteSnapshot")
 	}
 }

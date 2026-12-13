@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +21,7 @@ import (
 	"github.com/prometeucorp/open-litchi/internal/blueprint"
 	"github.com/prometeucorp/open-litchi/internal/protocol"
 	"github.com/prometeucorp/open-litchi/internal/sandbox"
+	"github.com/prometeucorp/open-litchi/internal/sanitize"
 	"github.com/prometeucorp/open-litchi/internal/version"
 )
 
@@ -33,10 +33,20 @@ const (
 	defaultWaitReadyTimeout   = 2 * time.Minute
 	defaultSetupTimeout       = 5 * time.Minute
 	defaultResumeTimeout      = 4 * time.Minute
-	defaultSessionTimeoutSec  = 3600
 )
 
-// Config configures a Node Daemon instance.
+// VMForwarderFunc handles an upstream JSON-RPC call initiated by a VM Agent for envID.
+type VMForwarderFunc func(ctx context.Context, envID string, rawParams json.RawMessage) (any, error)
+
+// VMStreamHandlerFunc handles an upstream yamux stream opened by a VM Agent for envID.
+type VMStreamHandlerFunc func(envID string, hdr protocol.StreamHeader, vmStream io.ReadWriteCloser)
+
+// EnvLifecycleHook runs before an environment is stopped, hibernated, or destroyed
+// while its VM RPC bridge is still live so extensions (such as L2 nodeplugin) can
+// gracefully halt agents without coupling L1 to L2.
+type EnvLifecycleHook func(ctx context.Context, envID string, force bool)
+
+// Config configures a Layer 1 Node Daemon instance.
 type Config struct {
 	ServerURL          string
 	NodeID             string
@@ -47,9 +57,6 @@ type Config struct {
 	BaseImageVM        string
 	BaseImageContainer string
 	Profile            string
-	ClaudeAuthMode     string
-	AnthropicKeyFile   string
-	ClaudeHome         string
 	GitAuthMode        string
 	GHBin              string
 	HeartbeatInterval  time.Duration
@@ -57,7 +64,7 @@ type Config struct {
 }
 
 // Daemon maintains the outbound tunnel to the Control Plane and manages
-// sandbox instances and multiplexed streams on this node.
+// Layer 1 sandbox environments, Golden Snapshots, and multiplexed streams.
 type Daemon struct {
 	cfg    Config
 	logger *log.Logger
@@ -69,8 +76,17 @@ type Daemon struct {
 	srvMux *yamux.Session
 	srvRPC *protocol.RPCConn
 
-	sessionsMu sync.RWMutex
-	sessions   map[string]*activeSession
+	envsMu sync.RWMutex
+	envs   map[string]*activeEnv
+
+	extMu                  sync.RWMutex
+	autonomousSupported    bool
+	extServerRPC           map[string]protocol.RPCHandler
+	extVMForwarders        map[string]VMForwarderFunc
+	extVMStreamHandlers    map[protocol.StreamKind]VMStreamHandlerFunc
+	beforeHibernateHooks   []EnvLifecycleHook
+	beforeStopHooks        []EnvLifecycleHook
+	beforeDestroyHooks     []EnvLifecycleHook
 
 	baseImgMu        sync.Mutex
 	baseImgCheckedAt time.Time
@@ -93,41 +109,31 @@ type baseImageProgressState struct {
 	version         string
 }
 
-type activeSession struct {
-	sessionID    string
-	instanceName string
+type activeEnv struct {
+	envID string
+	ref   sandbox.InstanceRef
 
-	stateForwardMu sync.Mutex
-
-	mu          sync.Mutex
-	bridgeConn  io.ReadWriteCloser
-	vmMux       *yamux.Session
-	vmRPC       *protocol.RPCConn
-	timeoutDur  time.Duration
-	watchdog    *time.Timer
-	watchdogGen uint64
-	cancel      context.CancelFunc
-	closed      bool
+	mu         sync.Mutex
+	bridgeConn io.ReadWriteCloser
+	vmMux      *yamux.Session
+	vmRPC      *protocol.RPCConn
+	cancel     context.CancelFunc
+	closed     bool
 }
 
-func (s *activeSession) close() {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
+func (e *activeEnv) close() {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
 		return
 	}
-	s.closed = true
-	wd := s.watchdog
-	s.watchdog = nil
-	rpcConn := s.vmRPC
-	mux := s.vmMux
-	bridge := s.bridgeConn
-	cancel := s.cancel
-	s.mu.Unlock()
+	e.closed = true
+	rpcConn := e.vmRPC
+	mux := e.vmMux
+	bridge := e.bridgeConn
+	cancel := e.cancel
+	e.mu.Unlock()
 
-	if wd != nil {
-		wd.Stop()
-	}
 	if rpcConn != nil {
 		_ = rpcConn.Close()
 	}
@@ -142,76 +148,31 @@ func (s *activeSession) close() {
 	}
 }
 
-func (s *activeSession) isClosed() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.closed
+func (e *activeEnv) isClosed() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.closed
 }
 
-func (s *activeSession) getTimeoutDur() time.Duration {
-	s.mu.Lock()
-	d := s.timeoutDur
-	s.mu.Unlock()
-	if d <= 0 {
-		return time.Duration(defaultSessionTimeoutSec) * time.Second
-	}
-	return d
-}
-
-func (s *activeSession) stopWatchdog() {
-	s.mu.Lock()
-	s.watchdogGen++
-	if s.watchdog != nil {
-		s.watchdog.Stop()
-		s.watchdog = nil
-	}
-	s.mu.Unlock()
-}
-
-func (s *activeSession) setWatchdog(d time.Duration, fn func()) {
-	if d <= 0 {
-		d = time.Duration(defaultSessionTimeoutSec) * time.Second
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return
-	}
-	s.watchdogGen++
-	gen := s.watchdogGen
-	if s.watchdog != nil {
-		s.watchdog.Stop()
-	}
-	s.watchdog = time.AfterFunc(d, func() {
-		s.mu.Lock()
-		active := !s.closed && s.watchdogGen == gen
-		s.mu.Unlock()
-		if !active {
-			return
-		}
-		fn()
-	})
-}
-
-func (s *activeSession) getMux() *yamux.Session {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
+func (e *activeEnv) getMux() *yamux.Session {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
 		return nil
 	}
-	return s.vmMux
+	return e.vmMux
 }
 
-func (s *activeSession) getRPC() *protocol.RPCConn {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
+func (e *activeEnv) getRPC() *protocol.RPCConn {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
 		return nil
 	}
-	return s.vmRPC
+	return e.vmRPC
 }
 
-// New constructs a Daemon with sane defaults applied.
+// New constructs a pure Layer 1 Node Daemon with sane defaults applied.
 func New(cfg Config) *Daemon {
 	if strings.TrimSpace(cfg.NodeName) == "" {
 		if host, err := os.Hostname(); err == nil && strings.TrimSpace(host) != "" {
@@ -235,9 +196,6 @@ func New(cfg Config) *Daemon {
 	if strings.TrimSpace(cfg.Profile) == "" {
 		cfg.Profile = defaultProfile
 	}
-	if strings.TrimSpace(cfg.ClaudeAuthMode) == "" {
-		cfg.ClaudeAuthMode = AuthModeNone
-	}
 	if strings.TrimSpace(cfg.GitAuthMode) == "" {
 		cfg.GitAuthMode = GitAuthModeNone
 	}
@@ -246,23 +204,208 @@ func New(cfg Config) *Daemon {
 	}
 
 	return &Daemon{
-		cfg:      cfg,
-		logger:   log.New(os.Stderr, "[litchi-node] ", log.LstdFlags),
-		sessions: make(map[string]*activeSession),
+		cfg:                 cfg,
+		logger:              log.New(os.Stderr, "[litchi-node] ", log.LstdFlags),
+		envs:                make(map[string]*activeEnv),
+		extServerRPC:        make(map[string]protocol.RPCHandler),
+		extVMForwarders:     make(map[string]VMForwarderFunc),
+		extVMStreamHandlers: make(map[protocol.StreamKind]VMStreamHandlerFunc),
 	}
 }
 
-// Run connects to the Control Plane and maintains the tunnel with exponential
-// backoff until ctx is cancelled.
+// --- Layer 2 IoC Extension Surface ---
+
+// SetAutonomousSupported sets whether this node advertises L2 autonomous runner support.
+func (d *Daemon) SetAutonomousSupported(supported bool) {
+	d.extMu.Lock()
+	d.autonomousSupported = supported
+	d.extMu.Unlock()
+}
+
+// AutonomousSupported reports whether L2 autonomous support is advertised.
+func (d *Daemon) AutonomousSupported() bool {
+	d.extMu.RLock()
+	v := d.autonomousSupported
+	d.extMu.RUnlock()
+	return v
+}
+
+// RegisterServerRPCHandler registers a Server -> Node JSON-RPC handler (used by L2 nodeplugin).
+func (d *Daemon) RegisterServerRPCHandler(method string, h protocol.RPCHandler) {
+	if strings.TrimSpace(method) == "" || h == nil {
+		return
+	}
+	d.extMu.Lock()
+	d.extServerRPC[method] = h
+	d.extMu.Unlock()
+
+	if srvRPC := d.getServerRPC(); srvRPC != nil {
+		srvRPC.Handle(method, h)
+	}
+}
+
+// RegisterVMForwarder registers a VM -> Server JSON-RPC handler applied to all VM bridges.
+func (d *Daemon) RegisterVMForwarder(method string, h VMForwarderFunc) {
+	if strings.TrimSpace(method) == "" || h == nil {
+		return
+	}
+	d.extMu.Lock()
+	d.extVMForwarders[method] = h
+	d.extMu.Unlock()
+
+	d.envsMu.RLock()
+	active := make([]*activeEnv, 0, len(d.envs))
+	for _, env := range d.envs {
+		active = append(active, env)
+	}
+	d.envsMu.RUnlock()
+
+	for _, env := range active {
+		if vmRPC := env.getRPC(); vmRPC != nil {
+			envID := env.envID
+			vmRPC.Handle(method, func(ctx context.Context, raw json.RawMessage) (any, error) {
+				return h(ctx, envID, raw)
+			})
+		}
+	}
+}
+
+// RegisterVMStreamHandler registers a handler for VM-initiated yamux streams of kind
+// (such as L2 StreamLLMProxy).
+func (d *Daemon) RegisterVMStreamHandler(kind protocol.StreamKind, h VMStreamHandlerFunc) {
+	if kind == "" || h == nil {
+		return
+	}
+	d.extMu.Lock()
+	d.extVMStreamHandlers[kind] = h
+	d.extMu.Unlock()
+}
+
+// RegisterEnvBeforeHibernateHook registers a hook invoked before hibernating an environment.
+func (d *Daemon) RegisterEnvBeforeHibernateHook(fn EnvLifecycleHook) {
+	if fn == nil {
+		return
+	}
+	d.extMu.Lock()
+	d.beforeHibernateHooks = append(d.beforeHibernateHooks, fn)
+	d.extMu.Unlock()
+}
+
+// RegisterEnvBeforeStopHook registers a hook invoked before stopping an environment.
+func (d *Daemon) RegisterEnvBeforeStopHook(fn EnvLifecycleHook) {
+	if fn == nil {
+		return
+	}
+	d.extMu.Lock()
+	d.beforeStopHooks = append(d.beforeStopHooks, fn)
+	d.extMu.Unlock()
+}
+
+// RegisterEnvBeforeDestroyHook registers a hook invoked before destroying an environment.
+func (d *Daemon) RegisterEnvBeforeDestroyHook(fn EnvLifecycleHook) {
+	if fn == nil {
+		return
+	}
+	d.extMu.Lock()
+	d.beforeDestroyHooks = append(d.beforeDestroyHooks, fn)
+	d.extMu.Unlock()
+}
+
+// GetEnvRPC returns the live VM Agent JSON-RPC connection for an active environment.
+func (d *Daemon) GetEnvRPC(envID string) (*protocol.RPCConn, bool) {
+	env := d.getEnv(envID)
+	if env == nil {
+		return nil, false
+	}
+	vmRPC := env.getRPC()
+	if vmRPC == nil {
+		return nil, false
+	}
+	return vmRPC, true
+}
+
+// GetEnvMux returns the live VM yamux session for an active environment.
+func (d *Daemon) GetEnvMux(envID string) (*yamux.Session, bool) {
+	env := d.getEnv(envID)
+	if env == nil {
+		return nil, false
+	}
+	mux := env.getMux()
+	if mux == nil {
+		return nil, false
+	}
+	return mux, true
+}
+
+// GetEnvInstanceRef returns the sandbox InstanceRef for an active environment.
+func (d *Daemon) GetEnvInstanceRef(envID string) (sandbox.InstanceRef, bool) {
+	env := d.getEnv(envID)
+	if env == nil {
+		return sandbox.InstanceRef{}, false
+	}
+	return env.ref, true
+}
+
+// ForwardToServer forwards a JSON-RPC request from this node (or an L2 plugin) to the Control Plane.
+func (d *Daemon) ForwardToServer(ctx context.Context, method string, rawParams json.RawMessage) (any, error) {
+	srvRPC := d.getServerRPC()
+	if srvRPC == nil {
+		return nil, errors.New("control plane disconnected")
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	var rawOut json.RawMessage
+	if err := srvRPC.Call(callCtx, method, rawParams, &rawOut); err != nil {
+		return nil, err
+	}
+	if len(rawOut) == 0 {
+		return nil, nil
+	}
+	return rawOut, nil
+}
+
+// NotifyServer sends a fire-and-forget JSON-RPC notification to the Control Plane.
+func (d *Daemon) NotifyServer(method string, params any) error {
+	srvRPC := d.getServerRPC()
+	if srvRPC == nil {
+		return errors.New("control plane disconnected")
+	}
+	return srvRPC.Notify(method, params)
+}
+
+// OpenServerStream opens a new yamux stream toward the Control Plane and writes hdr.
+func (d *Daemon) OpenServerStream(hdr protocol.StreamHeader) (io.ReadWriteCloser, error) {
+	srvMux := d.getServerMux()
+	if srvMux == nil {
+		return nil, errors.New("control plane tunnel disconnected")
+	}
+	srvStream, err := srvMux.Open()
+	if err != nil {
+		return nil, err
+	}
+	if err := protocol.WriteStreamHeader(srvStream, hdr); err != nil {
+		_ = srvStream.Close()
+		return nil, err
+	}
+	return srvStream, nil
+}
+
+// RunContext returns the daemon's active lifecycle context (or context.Background if not yet running).
+func (d *Daemon) RunContext() context.Context {
+	return d.runContext()
+}
+
+// --- Core Lifecycle ---
+
+// Run connects to the Control Plane over WebSocket and maintains the tunnel
+// with exponential backoff until ctx is cancelled.
 func (d *Daemon) Run(ctx context.Context) error {
 	if strings.TrimSpace(d.cfg.ServerURL) == "" {
 		return errors.New("server URL is required")
 	}
 	if d.cfg.Driver == nil {
 		return errors.New("sandbox driver is required")
-	}
-	if err := ValidateAuthMode(d.cfg.ClaudeAuthMode); err != nil {
-		return err
 	}
 	if err := ValidateGitAuthMode(d.cfg.GitAuthMode); err != nil {
 		return err
@@ -274,7 +417,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.runMu.Unlock()
 	defer func() {
 		runCancel()
-		d.closeAllSessionBridges()
+		d.closeAllEnvBridges()
 	}()
 
 	const (
@@ -352,17 +495,17 @@ func (d *Daemon) getServerMux() *yamux.Session {
 	return mux
 }
 
-func (d *Daemon) closeAllSessionBridges() {
-	d.sessionsMu.Lock()
-	list := make([]*activeSession, 0, len(d.sessions))
-	for id, s := range d.sessions {
-		list = append(list, s)
-		delete(d.sessions, id)
+func (d *Daemon) closeAllEnvBridges() {
+	d.envsMu.Lock()
+	list := make([]*activeEnv, 0, len(d.envs))
+	for id, e := range d.envs {
+		list = append(list, e)
+		delete(d.envs, id)
 	}
-	d.sessionsMu.Unlock()
+	d.envsMu.Unlock()
 
-	for _, s := range list {
-		s.close()
+	for _, e := range list {
+		e.close()
 	}
 }
 
@@ -387,7 +530,33 @@ func (d *Daemon) connectAndServe(ctx context.Context) (registered bool, err erro
 	netConn := websocket.NetConn(connCtx, ws, websocket.MessageBinary)
 	defer netConn.Close()
 
-	srvMux, err := yamux.Client(netConn, protocol.YamuxConfig())
+	return d.ServeConn(connCtx, netConn)
+}
+
+// ServeConn runs the node yamux/JSON-RPC session over an already-established
+// full-duplex transport (WebSocket NetConn or in-process net.Pipe for direct cloud nodes).
+func (d *Daemon) ServeConn(ctx context.Context, conn io.ReadWriteCloser) (registered bool, err error) {
+	if d.cfg.Driver == nil {
+		return false, errors.New("sandbox driver is required")
+	}
+
+	d.runMu.Lock()
+	var runCancel context.CancelFunc
+	if d.runCtx == nil {
+		d.runCtx, runCancel = context.WithCancel(ctx)
+	}
+	d.runMu.Unlock()
+	if runCancel != nil {
+		defer func() {
+			runCancel()
+			d.runMu.Lock()
+			d.runCtx = nil
+			d.runMu.Unlock()
+			d.closeAllEnvBridges()
+		}()
+	}
+
+	srvMux, err := yamux.Client(conn, protocol.YamuxConfig())
 	if err != nil {
 		return false, fmt.Errorf("yamux client: %w", err)
 	}
@@ -416,12 +585,12 @@ func (d *Daemon) connectAndServe(ctx context.Context) (registered bool, err erro
 
 	// Reconcile any pre-existing litchi-* instances before registration so the
 	// reported capabilities reflect live managed instances and active bridges.
-	managed := d.reconcileManagedInstances(connCtx)
-	caps := d.collectCapabilities(connCtx, managed)
+	managed := d.reconcileManagedInstances(ctx)
+	caps := d.collectCapabilities(ctx, managed)
 
-	regCtx, regCancel := context.WithTimeout(connCtx, 15*time.Second)
+	regCtx, regCancel := context.WithTimeout(ctx, 15*time.Second)
 	var regRes protocol.NodeRegisterResult
-	err = srvRPC.Call(regCtx, "server.node.register", protocol.NodeRegisterParams{
+	err = srvRPC.Call(regCtx, protocol.RPCServerNodeRegister, protocol.NodeRegisterParams{
 		NodeID:       d.cfg.NodeID,
 		Name:         d.cfg.NodeName,
 		Tags:         d.cfg.Tags,
@@ -429,31 +598,31 @@ func (d *Daemon) connectAndServe(ctx context.Context) (registered bool, err erro
 	}, &regRes)
 	regCancel()
 	if err != nil {
-		return false, fmt.Errorf("server.node.register: %w", err)
+		return false, fmt.Errorf("%s: %w", protocol.RPCServerNodeRegister, err)
 	}
 	if !regRes.Accepted {
 		return false, errors.New("server rejected node registration")
 	}
 	registered = true
-	d.logger.Printf("registered node %s (%s) driver=%s managed=%d active=%d",
-		d.cfg.NodeID, d.cfg.NodeName, caps.Driver, len(managed), caps.ActiveSessions)
+	d.logger.Printf("registered node %s (%s) driver=%s autonomous=%t managed=%d active=%d",
+		d.cfg.NodeID, d.cfg.NodeName, caps.Driver, caps.AutonomousSupported, len(managed), caps.ActiveEnvironments)
 
-	go d.acceptServerStreams(connCtx, srvMux)
+	go d.acceptServerStreams(ctx, srvMux)
 
 	ticker := time.NewTicker(d.cfg.HeartbeatInterval)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-connCtx.Done():
-			return registered, connCtx.Err()
+		case <-ctx.Done():
+			return registered, ctx.Err()
 		case serveErr := <-rpcDone:
 			return registered, fmt.Errorf("rpc stream closed: %w", serveErr)
 		case <-srvMux.CloseChan():
 			return registered, errors.New("yamux session closed")
 		case <-ticker.C:
-			hbCaps := d.collectCapabilities(connCtx, nil)
-			if err := srvRPC.Notify("server.node.heartbeat", protocol.NodeHeartbeatParams{
+			hbCaps := d.collectCapabilities(ctx, nil)
+			if err := srvRPC.Notify(protocol.RPCServerNodeHeartbeat, protocol.NodeHeartbeatParams{
 				NodeID:       d.cfg.NodeID,
 				Capabilities: hbCaps,
 				Timestamp:    time.Now().UTC(),
@@ -465,22 +634,29 @@ func (d *Daemon) connectAndServe(ctx context.Context) (registered bool, err erro
 }
 
 func (d *Daemon) registerServerRPCHandlers(rpcConn *protocol.RPCConn) {
-	rpcConn.Handle("node.session.start", d.handleSessionStart)
-	rpcConn.Handle("node.session.send_message", d.proxyToVM("vm.agent.send_message"))
-	rpcConn.Handle("node.session.human_reply", d.proxyToVM("vm.agent.human_reply"))
-	rpcConn.Handle("node.session.takeover", d.proxyToVM("vm.agent.takeover"))
-	rpcConn.Handle("node.session.diff", d.proxyToVM("vm.git.diff"))
-	rpcConn.Handle("node.session.push", d.handleSessionPush)
-	rpcConn.Handle("node.session.pty_resize", d.proxyToVM("vm.pty.resize"))
-	rpcConn.Handle("node.pty.resize", d.proxyToVM("vm.pty.resize"))
-	rpcConn.Handle("node.session.stop", d.handleSessionStop)
-	rpcConn.Handle("node.session.hibernate", d.handleSessionHibernate)
-	rpcConn.Handle("node.session.resume", d.handleSessionResume)
-	rpcConn.Handle("node.session.destroy", d.handleSessionDestroy)
-	rpcConn.Handle("node.snapshot.build", d.handleSnapshotBuild)
-	rpcConn.Handle("node.snapshot.delete", d.handleSnapshotDelete)
-	rpcConn.Handle("node.self_update", d.handleSelfUpdate)
-	rpcConn.Handle("node.update_base_image", d.handleUpdateBaseImage)
+	// Layer 1 Environment Hub RPCs
+	rpcConn.Handle(protocol.RPCNodeEnvCreate, d.handleEnvCreate)
+	rpcConn.Handle(protocol.RPCNodeEnvStop, d.handleEnvStop)
+	rpcConn.Handle(protocol.RPCNodeEnvHibernate, d.handleEnvHibernate)
+	rpcConn.Handle(protocol.RPCNodeEnvResume, d.handleEnvResume)
+	rpcConn.Handle(protocol.RPCNodeEnvDestroy, d.handleEnvDestroy)
+	rpcConn.Handle(protocol.RPCNodeEnvGitDiff, d.proxyEnvToVM(protocol.RPCVMGitDiff))
+	rpcConn.Handle(protocol.RPCNodeEnvGitPush, d.handleEnvGitPush)
+	rpcConn.Handle(protocol.RPCNodeEnvServices, d.proxyEnvToVM(protocol.RPCVMServicesStatus))
+	rpcConn.Handle(protocol.RPCNodeEnvServiceRestart, d.proxyEnvToVM(protocol.RPCVMServicesRestart))
+	rpcConn.Handle(protocol.RPCNodeEnvSSHKeys, d.proxyEnvToVM(protocol.RPCVMSSHKeys))
+	rpcConn.Handle(protocol.RPCNodeEnvPTYResize, d.proxyEnvToVM(protocol.RPCVMPTYResize))
+	rpcConn.Handle(protocol.RPCNodeSnapshotBuild, d.handleSnapshotBuild)
+	rpcConn.Handle(protocol.RPCNodeSnapshotDelete, d.handleSnapshotDelete)
+	rpcConn.Handle(protocol.RPCNodeSelfUpdate, d.handleSelfUpdate)
+	rpcConn.Handle(protocol.RPCNodeUpdateBaseImage, d.handleUpdateBaseImage)
+
+	// Extension RPCs registered by Layer 2 plugins (e.g. node.run.*)
+	d.extMu.RLock()
+	for method, h := range d.extServerRPC {
+		rpcConn.Handle(method, h)
+	}
+	d.extMu.RUnlock()
 }
 
 func (d *Daemon) collectCapabilities(ctx context.Context, managed []string) protocol.NodeCapabilities {
@@ -489,15 +665,16 @@ func (d *Daemon) collectCapabilities(ctx context.Context, managed []string) prot
 		listed, err := d.cfg.Driver.ListManaged(listCtx)
 		cancel()
 		if err == nil {
-			managed = filterManagedNames(listed)
+			managed = extractManagedNames(listed)
 		}
 	}
-	d.sessionsMu.RLock()
-	activeCount := len(d.sessions)
-	d.sessionsMu.RUnlock()
+	d.envsMu.RLock()
+	activeCount := len(d.envs)
+	d.envsMu.RUnlock()
 
 	caps := CollectHostCapabilities(ctx, d.cfg.Driver, activeCount, managed)
 	caps.Version = version.Version
+	caps.AutonomousSupported = d.AutonomousSupported()
 	caps.BaseImageName = d.cfg.BaseImageVM
 	ready, infoText := d.inspectBaseImage(ctx)
 	caps.BaseImageReady = ready
@@ -513,13 +690,11 @@ func (d *Daemon) collectCapabilities(ctx context.Context, managed []string) prot
 	return caps
 }
 
-func (d *Daemon) isBaseImageReady(ctx context.Context) bool {
-	ready, _ := d.inspectBaseImage(ctx)
-	return ready
-}
-
 func (d *Daemon) inspectBaseImage(ctx context.Context) (bool, string) {
-	if d.cfg.Driver != nil && d.cfg.Driver.Name() == "mock" {
+	hooks := d.effectiveUpdateHooks()
+	im, hasImgMgr := d.cfg.Driver.(sandbox.ImageManager)
+	if !hasImgMgr && hooks.BaseImageCheckFn == nil {
+		// Drivers without local base images (mock, cloud OCI drivers) are always image-ready.
 		return true, ""
 	}
 
@@ -538,7 +713,6 @@ func (d *Daemon) inspectBaseImage(ctx context.Context) (bool, string) {
 		alias = defaultBaseImageVM
 	}
 
-	hooks := d.effectiveUpdateHooks()
 	var (
 		ready    bool
 		infoText string
@@ -547,11 +721,11 @@ func (d *Daemon) inspectBaseImage(ctx context.Context) (bool, string) {
 		ready = hooks.BaseImageCheckFn(ctx, alias)
 	} else {
 		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		out, err := exec.CommandContext(checkCtx, hooks.IncusBin, "image", "info", alias).CombinedOutput()
+		r, info, err := im.CheckBaseImage(checkCtx, alias)
 		cancel()
-		ready = err == nil
-		if ready {
-			infoText = string(out)
+		if err == nil {
+			ready = r
+			infoText = info
 		}
 	}
 
@@ -578,28 +752,39 @@ func (d *Daemon) reconcileManagedInstances(ctx context.Context) []string {
 		d.logger.Printf("list managed instances failed during reconcile: %v", err)
 		return nil
 	}
-	managed := filterManagedNames(listed)
-	for _, instName := range managed {
-		// Skip snapshot template instances; they are stopped golden templates, not live sessions.
+	managed := extractManagedNames(listed)
+	for _, st := range listed {
+		instName := st.Ref.Name
+		if instName == "" {
+			instName = st.Ref.ID
+		}
+		if !strings.HasPrefix(instName, "litchi-") {
+			continue
+		}
+		// Skip snapshot template instances; they are stopped golden templates, not live envs.
 		if strings.HasPrefix(instName, "litchi-tpl-") {
+			continue
+		}
+		// Only probe running instances (or unknown state).
+		if st.State != "" && st.State != "running" {
 			continue
 		}
 		if d.hasActiveInstance(instName) {
 			continue
 		}
-		d.tryReconcileInstance(ctx, instName)
+		d.tryReconcileInstance(ctx, st)
 	}
 	return managed
 }
 
-func (d *Daemon) tryReconcileInstance(ctx context.Context, instName string) {
-	sessCtx, sessCancel := context.WithCancel(d.runContext())
-	probeTimer := time.AfterFunc(5*time.Second, sessCancel)
+func (d *Daemon) tryReconcileInstance(ctx context.Context, st sandbox.InstanceStatus) {
+	envCtx, envCancel := context.WithCancel(d.runContext())
+	probeTimer := time.AfterFunc(5*time.Second, envCancel)
 
-	bridge, err := d.cfg.Driver.OpenBridge(sessCtx, instName)
+	bridge, err := d.cfg.Driver.OpenBridge(envCtx, st.Ref)
 	if err != nil {
 		probeTimer.Stop()
-		sessCancel()
+		envCancel()
 		return
 	}
 
@@ -607,7 +792,7 @@ func (d *Daemon) tryReconcileInstance(ctx context.Context, instName string) {
 	if err != nil {
 		probeTimer.Stop()
 		_ = bridge.Close()
-		sessCancel()
+		envCancel()
 		return
 	}
 
@@ -616,7 +801,7 @@ func (d *Daemon) tryReconcileInstance(ctx context.Context, instName string) {
 		probeTimer.Stop()
 		_ = vmMux.Close()
 		_ = bridge.Close()
-		sessCancel()
+		envCancel()
 		return
 	}
 	if err := protocol.WriteStreamHeader(rpcStream, protocol.StreamHeader{Kind: protocol.StreamRPC}); err != nil {
@@ -624,87 +809,120 @@ func (d *Daemon) tryReconcileInstance(ctx context.Context, instName string) {
 		_ = rpcStream.Close()
 		_ = vmMux.Close()
 		_ = bridge.Close()
-		sessCancel()
+		envCancel()
 		return
 	}
 
 	vmRPC := protocol.NewRPCConn(rpcStream)
-	sess := &activeSession{
-		instanceName: instName,
-		bridgeConn:   bridge,
-		vmMux:        vmMux,
-		vmRPC:        vmRPC,
-		timeoutDur:   time.Duration(defaultSessionTimeoutSec) * time.Second,
-		cancel:       sessCancel,
+	env := &activeEnv{
+		ref:        st.Ref,
+		bridgeConn: bridge,
+		vmMux:      vmMux,
+		vmRPC:      vmRPC,
+		cancel:     envCancel,
 	}
-	d.registerVMForwarders(sess, vmRPC)
-	go d.watchSessionRPC(sess)
+	go d.watchEnvRPC(env)
 
 	healthCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	var health protocol.VMHealthResult
-	err = vmRPC.Call(healthCtx, "vm.health", nil, &health)
+	err = vmRPC.Call(healthCtx, protocol.RPCVMHealth, nil, &health)
 	cancel()
-	if !probeTimer.Stop() || err != nil || !health.OK || strings.TrimSpace(health.SessionID) == "" {
-		sess.close()
+
+	// VMHealthResult.UnmarshalJSON automatically maps legacy v0.2.0 "session_id" -> EnvID.
+	envID := strings.TrimSpace(health.EnvID)
+	if envID == "" {
+		envID = strings.TrimSpace(st.EnvID)
+	}
+	if !probeTimer.Stop() || err != nil || !health.OK || envID == "" {
+		env.close()
 		return
 	}
 
-	sess.sessionID = health.SessionID
+	env.envID = envID
+	d.registerVMForwarders(env, vmRPC)
 
-	d.sessionsMu.Lock()
-	if _, exists := d.sessions[sess.sessionID]; exists {
-		d.sessionsMu.Unlock()
-		sess.close()
+	d.envsMu.Lock()
+	if _, exists := d.envs[env.envID]; exists {
+		d.envsMu.Unlock()
+		env.close()
 		return
 	}
-	d.sessions[sess.sessionID] = sess
-	d.sessionsMu.Unlock()
+	d.envs[env.envID] = env
+	d.envsMu.Unlock()
 
-	go d.acceptVMStreams(sess)
+	go d.acceptVMStreams(env)
 
-	d.logger.Printf("reconciled running instance %s for session %s", instName, sess.sessionID)
+	d.logger.Printf("reconciled running instance %s for environment %s", st.Ref.Name, env.envID)
 }
 
 func (d *Daemon) hasActiveInstance(instName string) bool {
-	d.sessionsMu.RLock()
-	defer d.sessionsMu.RUnlock()
-	for _, s := range d.sessions {
-		if s.instanceName == instName {
+	d.envsMu.RLock()
+	defer d.envsMu.RUnlock()
+	for _, e := range d.envs {
+		if e.ref.Name == instName || e.ref.ID == instName {
 			return true
 		}
 	}
 	return false
 }
 
-func (d *Daemon) getSession(sessionID string) *activeSession {
-	d.sessionsMu.RLock()
-	s := d.sessions[sessionID]
-	d.sessionsMu.RUnlock()
-	return s
+func (d *Daemon) getEnv(envID string) *activeEnv {
+	d.envsMu.RLock()
+	e := d.envs[envID]
+	d.envsMu.RUnlock()
+	return e
 }
 
-func (d *Daemon) removeSession(sessionID string) *activeSession {
-	d.sessionsMu.Lock()
-	s := d.sessions[sessionID]
-	delete(d.sessions, sessionID)
-	d.sessionsMu.Unlock()
-	return s
+func (d *Daemon) removeEnv(envID string) *activeEnv {
+	d.envsMu.Lock()
+	e := d.envs[envID]
+	delete(d.envs, envID)
+	d.envsMu.Unlock()
+	return e
 }
 
-func (d *Daemon) handleSessionStart(ctx context.Context, rawParams json.RawMessage) (any, error) {
-	var params protocol.SessionStartParams
+func (d *Daemon) fireLifecycleHooks(ctx context.Context, hooks []EnvLifecycleHook, envID string, force bool) {
+	for _, fn := range hooks {
+		fn(ctx, envID, force)
+	}
+}
+
+func (d *Daemon) snapshotBeforeHibernateHooks() []EnvLifecycleHook {
+	d.extMu.RLock()
+	out := append([]EnvLifecycleHook(nil), d.beforeHibernateHooks...)
+	d.extMu.RUnlock()
+	return out
+}
+
+func (d *Daemon) snapshotBeforeStopHooks() []EnvLifecycleHook {
+	d.extMu.RLock()
+	out := append([]EnvLifecycleHook(nil), d.beforeStopHooks...)
+	d.extMu.RUnlock()
+	return out
+}
+
+func (d *Daemon) snapshotBeforeDestroyHooks() []EnvLifecycleHook {
+	d.extMu.RLock()
+	out := append([]EnvLifecycleHook(nil), d.beforeDestroyHooks...)
+	d.extMu.RUnlock()
+	return out
+}
+
+// --- Layer 1 Environment Lifecycle RPC Handlers ---
+
+func (d *Daemon) handleEnvCreate(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	var params protocol.EnvCreateParams
 	if err := json.Unmarshal(rawParams, &params); err != nil {
-		return nil, fmt.Errorf("invalid session start params: %w", err)
+		return nil, fmt.Errorf("invalid env create params: %w", err)
 	}
-	if strings.TrimSpace(params.SessionID) == "" {
-		return nil, errors.New("session_id is required")
+	if strings.TrimSpace(params.EnvID) == "" {
+		return nil, errors.New("env_id is required")
+	}
+	if existing := d.getEnv(params.EnvID); existing != nil {
+		return nil, fmt.Errorf("environment %s is already active on this node", params.EnvID)
 	}
 
-	if existing := d.getSession(params.SessionID); existing != nil {
-		return nil, fmt.Errorf("session %s is already active", params.SessionID)
-	}
-
-	// Apply defaults from optional blueprint YAML first, then hard defaults.
+	// Apply L1 defaults from optional blueprint YAML (zero L2 Agent decoding).
 	if strings.TrimSpace(params.BlueprintYAML) != "" {
 		bp, err := blueprint.Parse([]byte(params.BlueprintYAML))
 		if err != nil {
@@ -722,12 +940,6 @@ func (d *Daemon) handleSessionStart(ctx context.Context, rawParams json.RawMessa
 		if params.DiskGB <= 0 {
 			params.DiskGB = bp.DiskGB()
 		}
-		if params.TimeoutSec <= 0 {
-			params.TimeoutSec = int(bp.TimeoutDuration().Seconds())
-		}
-		if params.CLIAdapter == "" {
-			params.CLIAdapter = bp.Agent.DefaultCLI
-		}
 	}
 
 	if params.RuntimeType == "" {
@@ -742,44 +954,21 @@ func (d *Daemon) handleSessionStart(ctx context.Context, rawParams json.RawMessa
 	if params.DiskGB <= 0 {
 		params.DiskGB = 25
 	}
-	if params.TimeoutSec <= 0 {
-		params.TimeoutSec = defaultSessionTimeoutSec
-	}
-	if params.CLIAdapter == "" {
-		params.CLIAdapter = "claude-code"
-	}
 
-	var runtimeType sandbox.RuntimeType
-	var imageAlias string
-	switch strings.ToLower(strings.TrimSpace(params.RuntimeType)) {
-	case string(sandbox.RuntimeVM):
-		runtimeType = sandbox.RuntimeVM
-		imageAlias = d.cfg.BaseImageVM
-	case string(sandbox.RuntimeContainer):
-		runtimeType = sandbox.RuntimeContainer
-		imageAlias = d.cfg.BaseImageContainer
-	default:
-		return nil, fmt.Errorf("unsupported runtime_type %q", params.RuntimeType)
-	}
-
-	authBundle, err := ResolveSessionClaudeAuth(AuthConfig{
-		Mode:             d.cfg.ClaudeAuthMode,
-		AnthropicKeyFile: d.cfg.AnthropicKeyFile,
-		ClaudeHome:       d.cfg.ClaudeHome,
-	}, params.Env, params.LLMProxy, nil)
+	runtimeType, imageRef, err := d.resolveRuntimeAndImage(params.RuntimeType)
 	if err != nil {
-		return nil, fmt.Errorf("load claude auth: %w", err)
+		return nil, err
 	}
 
-	instanceName := instanceNameForSession(params.SessionID)
+	instanceName := instanceNameForEnv(params.EnvID)
 	branchName := params.BranchName
 	if strings.TrimSpace(branchName) == "" {
-		branchName = "litchi/" + shortSessionID(params.SessionID)
+		branchName = "litchi/" + shortEnvID(params.EnvID)
 	}
 
-	d.notifySessionState(protocol.SessionStateNotification{
-		SessionID:    params.SessionID,
-		State:        protocol.StateProvisioning,
+	d.notifyEnvState(protocol.EnvStateNotification{
+		EnvID:        params.EnvID,
+		State:        protocol.EnvStateCreating,
 		InstanceName: instanceName,
 	})
 
@@ -787,317 +976,304 @@ func (d *Daemon) handleSessionStart(ctx context.Context, rawParams json.RawMessa
 	defer opCancel()
 
 	spec := sandbox.CreateSpec{
+		EnvID:       params.EnvID,
 		Name:        instanceName,
 		RuntimeType: runtimeType,
-		ImageAlias:  imageAlias,
+		Image:       imageRef,
 		Profile:     d.cfg.Profile,
+		Region:      strings.TrimSpace(params.Region),
 		VCPU:        params.VCPU,
 		MemoryMB:    params.MemoryMB,
 		DiskGB:      params.DiskGB,
+		Labels: map[string]string{
+			"litchi.managed": "true",
+			"litchi.env_id":  params.EnvID,
+		},
+		ProviderOpts: params.ProviderOpts,
 	}
+
+	var ref sandbox.InstanceRef
 	if snapSource := strings.TrimSpace(params.SnapshotSourceName); snapSource != "" {
-		if err := d.cfg.Driver.CreateFromSnapshot(opCtx, spec, snapSource); err != nil {
+		snapper, ok := d.cfg.Driver.(sandbox.Snapshotter)
+		if !ok {
+			return nil, fmt.Errorf("create sandbox %s from snapshot %s: %w", instanceName, snapSource, sandbox.ErrUnsupported)
+		}
+		ref, err = snapper.CreateFromSnapshot(opCtx, spec, snapSource)
+		if err != nil {
 			return nil, fmt.Errorf("create sandbox %s from snapshot %s: %w", instanceName, snapSource, err)
 		}
 	} else {
-		if err := d.cfg.Driver.Create(opCtx, spec); err != nil {
+		ref, err = d.cfg.Driver.Create(opCtx, spec)
+		if err != nil {
 			return nil, fmt.Errorf("create sandbox %s: %w", instanceName, err)
 		}
 	}
+	if ref.Name == "" {
+		ref.Name = instanceName
+	}
+	if ref.ID == "" {
+		ref.ID = instanceName
+	}
 
-	var sess *activeSession
+	var env *activeEnv
 	cleanupOnError := func() {
-		if sess != nil {
-			d.removeSession(params.SessionID)
-			sess.close()
+		if env != nil {
+			d.removeEnv(params.EnvID)
+			env.close()
 		}
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		_ = d.cfg.Driver.Stop(cleanCtx, instanceName, true)
-		_ = d.cfg.Driver.Delete(cleanCtx, instanceName)
+		_ = d.cfg.Driver.Stop(cleanCtx, ref, true)
+		_ = d.cfg.Driver.Delete(cleanCtx, ref)
 	}
 
-	if err := d.cfg.Driver.Start(opCtx, instanceName); err != nil {
+	if err := d.cfg.Driver.Start(opCtx, ref); err != nil {
 		cleanupOnError()
-		return nil, fmt.Errorf("start sandbox %s: %w", instanceName, err)
+		return nil, fmt.Errorf("start sandbox %s: %w", ref.Name, err)
 	}
 
-	if err := d.cfg.Driver.WaitReady(opCtx, instanceName, defaultWaitReadyTimeout); err != nil {
+	if err := d.cfg.Driver.WaitReady(opCtx, ref, defaultWaitReadyTimeout); err != nil {
 		cleanupOnError()
-		return nil, fmt.Errorf("wait sandbox ready %s: %w", instanceName, err)
+		return nil, fmt.Errorf("wait sandbox ready %s: %w", ref.Name, err)
 	}
 
-	// The bridge context must live for the entire session lifetime, independent
-	// of the RPC call's short-lived context.
-	sessCtx, sessCancel := context.WithCancel(d.runContext())
-	bridgeConn, err := d.cfg.Driver.OpenBridge(sessCtx, instanceName)
+	// The bridge context must live for the entire environment lifetime, independent
+	// of this RPC call's short-lived context.
+	envCtx, envCancel := context.WithCancel(d.runContext())
+	bridgeConn, err := d.cfg.Driver.OpenBridge(envCtx, ref)
 	if err != nil {
-		sessCancel()
+		envCancel()
 		cleanupOnError()
-		return nil, fmt.Errorf("open vm bridge %s: %w", instanceName, err)
+		return nil, fmt.Errorf("open vm bridge %s: %w", ref.Name, err)
 	}
 
 	vmMux, err := yamux.Client(bridgeConn, protocol.YamuxConfig())
 	if err != nil {
 		_ = bridgeConn.Close()
-		sessCancel()
+		envCancel()
 		cleanupOnError()
-		return nil, fmt.Errorf("create vm yamux %s: %w", instanceName, err)
+		return nil, fmt.Errorf("create vm yamux %s: %w", ref.Name, err)
 	}
 
 	rpcStream, err := vmMux.Open()
 	if err != nil {
 		_ = vmMux.Close()
 		_ = bridgeConn.Close()
-		sessCancel()
+		envCancel()
 		cleanupOnError()
-		return nil, fmt.Errorf("open vm rpc stream %s: %w", instanceName, err)
+		return nil, fmt.Errorf("open vm rpc stream %s: %w", ref.Name, err)
 	}
 	if err := protocol.WriteStreamHeader(rpcStream, protocol.StreamHeader{
-		Kind:      protocol.StreamRPC,
-		SessionID: params.SessionID,
+		Kind:  protocol.StreamRPC,
+		EnvID: params.EnvID,
 	}); err != nil {
 		_ = rpcStream.Close()
 		_ = vmMux.Close()
 		_ = bridgeConn.Close()
-		sessCancel()
+		envCancel()
 		cleanupOnError()
-		return nil, fmt.Errorf("write vm rpc header %s: %w", instanceName, err)
-	}
-
-	timeoutDur := time.Duration(params.TimeoutSec) * time.Second
-	if timeoutDur <= 0 {
-		timeoutDur = time.Duration(defaultSessionTimeoutSec) * time.Second
+		return nil, fmt.Errorf("write vm rpc header %s: %w", ref.Name, err)
 	}
 
 	vmRPC := protocol.NewRPCConn(rpcStream)
-	sess = &activeSession{
-		sessionID:    params.SessionID,
-		instanceName: instanceName,
-		bridgeConn:   bridgeConn,
-		vmMux:        vmMux,
-		vmRPC:        vmRPC,
-		timeoutDur:   timeoutDur,
-		cancel:       sessCancel,
+	env = &activeEnv{
+		envID:      params.EnvID,
+		ref:        ref,
+		bridgeConn: bridgeConn,
+		vmMux:      vmMux,
+		vmRPC:      vmRPC,
+		cancel:     envCancel,
 	}
-	d.registerVMForwarders(sess, vmRPC)
-	go d.watchSessionRPC(sess)
-	go d.acceptVMStreams(sess)
+	d.registerVMForwarders(env, vmRPC)
+	go d.watchEnvRPC(env)
+	go d.acceptVMStreams(env)
 
-	d.sessionsMu.Lock()
-	d.sessions[params.SessionID] = sess
-	d.sessionsMu.Unlock()
+	d.envsMu.Lock()
+	d.envs[params.EnvID] = env
+	d.envsMu.Unlock()
 
 	healthCtx, healthCancel := context.WithTimeout(opCtx, 15*time.Second)
 	var health protocol.VMHealthResult
-	err = vmRPC.Call(healthCtx, "vm.health", nil, &health)
+	err = vmRPC.Call(healthCtx, protocol.RPCVMHealth, nil, &health)
 	healthCancel()
 	if err != nil {
 		cleanupOnError()
-		return nil, fmt.Errorf("vm.health %s: %w", instanceName, err)
+		return nil, fmt.Errorf("vm.health %s: %w", ref.Name, err)
 	}
 
 	gitToken := d.resolveGitToken(opCtx, params.GitToken)
 
 	setupCtx, setupCancel := context.WithTimeout(opCtx, defaultSetupTimeout)
-	err = vmRPC.Call(setupCtx, "vm.setup", protocol.VMSetupParams{
-		SessionID:       params.SessionID,
-		RepoURL:         params.RepoURL,
-		DefaultBranch:   params.DefaultBranch,
-		BranchName:      branchName,
-		BlueprintYAML:   params.BlueprintYAML,
-		Env:             params.Env,
-		ClaudeAuth:      authBundle,
-		LLMProxy:        params.LLMProxy,
-		GitToken:        gitToken,
-		ProtectBranches: params.ProtectBranches,
-		Persistent:      params.Persistent,
-	}, nil)
+	var setupRes protocol.VMSetupResult
+	err = vmRPC.Call(setupCtx, protocol.RPCVMSetup, protocol.VMSetupParams{
+		EnvID:                 params.EnvID,
+		Repos:                 params.Repos,
+		RepoURL:               params.RepoURL,
+		DefaultBranch:         params.DefaultBranch,
+		BranchName:            branchName,
+		BlueprintYAML:         params.BlueprintYAML,
+		Env:                   params.Env,
+		RuntimeFiles:          params.RuntimeFiles,
+		EphemeralRuntimeFiles: params.EphemeralRuntimeFiles,
+		SSHAuthorizedKeys:     params.SSHAuthorizedKeys,
+		SSHEnabled:            params.SSHEnabled,
+		GitToken:              gitToken,
+		ProtectBranches:       params.ProtectBranches,
+		Persistent:            params.Persistent,
+	}, &setupRes)
 	setupCancel()
 	if err != nil {
 		cleanupOnError()
-		return nil, fmt.Errorf("vm.setup %s: %w", instanceName, redactTokenErr(err, gitToken))
+		return nil, fmt.Errorf("vm.setup %s: %w", ref.Name, sanitize.RedactError(err, gitToken))
 	}
 
-	// Arm the active-turn watchdog before starting the agent so a fast turn
-	// that transitions to ready_for_review cannot be raced by a late setWatchdog.
-	// If vm.agent.start fails, cleanupOnError closes sess and stops the watchdog.
-	sess.setWatchdog(timeoutDur, func() {
-		d.handleSessionTimeout(params.SessionID, instanceName, timeoutDur)
+	// NOTE: Layer 1 node.env.create NEVER invokes vm.agent.start.
+	// Autonomous runs are started independently by L2 nodeplugin via node.run.start.
+	d.notifyEnvState(protocol.EnvStateNotification{
+		EnvID:            params.EnvID,
+		State:            protocol.EnvStateRunning,
+		Reason:           "ready",
+		InstanceName:     ref.Name,
+		SSHHostPublicKey: setupRes.SSHHostPublicKey,
 	})
 
-	startCtx, startCancel := context.WithTimeout(opCtx, 30*time.Second)
-	err = vmRPC.Call(startCtx, "vm.agent.start", protocol.VMAgentStartParams{
-		SessionID:  params.SessionID,
-		CLIAdapter: params.CLIAdapter,
-		Prompt:     params.Prompt,
-	}, nil)
-	startCancel()
-	if err != nil {
-		cleanupOnError()
-		return nil, fmt.Errorf("vm.agent.start %s: %w", instanceName, err)
-	}
+	d.logger.Printf("created environment %s on instance %s (runtime=%s ssh=%t)",
+		params.EnvID, ref.Name, runtimeType, params.SSHEnabled)
 
-	d.logger.Printf("started session %s on instance %s (runtime=%s auth_mode=%s timeout=%s)",
-		params.SessionID, instanceName, runtimeType, authBundle.Mode, timeoutDur)
-
-	return &protocol.SessionStartResult{InstanceName: instanceName}, nil
+	return &protocol.EnvCreateResult{
+		InstanceName:     ref.Name,
+		InstanceID:       ref.ID,
+		Region:           ref.Region,
+		ProviderMeta:     ref.ProviderMeta,
+		SSHHostPublicKey: setupRes.SSHHostPublicKey,
+		Services:         setupRes.Services,
+	}, nil
 }
 
-func (d *Daemon) registerVMForwarders(sess *activeSession, vmRPC *protocol.RPCConn) {
-	vmRPC.Handle("server.session.state", func(ctx context.Context, raw json.RawMessage) (any, error) {
-		sess.stateForwardMu.Lock()
-		defer sess.stateForwardMu.Unlock()
+func (d *Daemon) resolveRuntimeAndImage(raw string) (sandbox.RuntimeType, string, error) {
+	rt := sandbox.RuntimeType(strings.ToLower(strings.TrimSpace(raw)))
+	if rt == "" {
+		rt = sandbox.RuntimeVM
+	}
+	if d.cfg.Driver != nil {
+		supported := d.cfg.Driver.Capabilities().SupportedTypes
+		if len(supported) > 0 {
+			ok := false
+			for _, s := range supported {
+				if s == rt {
+					ok = true
+					break
+				}
+			}
+			if !ok {
+				return "", "", fmt.Errorf("driver %s does not support runtime_type %q", d.cfg.Driver.Name(), rt)
+			}
+		}
+	}
 
-		var notif protocol.SessionStateNotification
+	switch rt {
+	case sandbox.RuntimeVM, sandbox.RuntimeMicroVM:
+		return rt, d.cfg.BaseImageVM, nil
+	case sandbox.RuntimeContainer:
+		return rt, d.cfg.BaseImageContainer, nil
+	default:
+		return "", "", fmt.Errorf("unsupported runtime_type %q", raw)
+	}
+}
+
+func (d *Daemon) registerVMForwarders(env *activeEnv, vmRPC *protocol.RPCConn) {
+	envID := env.envID
+	instName := env.ref.Name
+
+	vmRPC.Handle(protocol.RPCServerEnvState, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		var notif protocol.EnvStateNotification
 		if err := json.Unmarshal(raw, &notif); err == nil {
-			if notif.SessionID == "" && sess.sessionID != "" {
-				notif.SessionID = sess.sessionID
-			}
-			if notif.InstanceName == "" && sess.instanceName != "" {
-				notif.InstanceName = sess.instanceName
-			}
-			switch notif.State {
-			case protocol.StateReadyForReview, protocol.StateNeedsHuman,
-				protocol.StateCompleted, protocol.StateFailed,
-				protocol.StateDestroyed, protocol.StateHibernated:
-				sess.stopWatchdog()
-			case protocol.StateRunning:
-				timeoutDur := sess.getTimeoutDur()
-				sessionID := notif.SessionID
-				instanceName := notif.InstanceName
-				sess.setWatchdog(timeoutDur, func() {
-					d.handleSessionTimeout(sessionID, instanceName, timeoutDur)
-				})
+			notif.EnvID = envID
+			if notif.InstanceName == "" && instName != "" {
+				notif.InstanceName = instName
 			}
 			if b, mErr := json.Marshal(notif); mErr == nil {
 				raw = b
 			}
 		}
-		return d.forwardToServer(ctx, "server.session.state", raw)
+		return d.ForwardToServer(ctx, protocol.RPCServerEnvState, raw)
 	})
 
-	for _, method := range []string{
-		"server.session.event",
-		"server.session.artifact",
-		"server.session.preview",
-	} {
-		m := method
-		vmRPC.Handle(m, func(ctx context.Context, raw json.RawMessage) (any, error) {
-			return d.forwardToServer(ctx, m, raw)
+	vmRPC.Handle(protocol.RPCServerEnvLog, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		var notif protocol.EnvLogNotification
+		if err := json.Unmarshal(raw, &notif); err == nil {
+			notif.EnvID = envID
+			if b, mErr := json.Marshal(notif); mErr == nil {
+				raw = b
+			}
+		}
+		return d.ForwardToServer(ctx, protocol.RPCServerEnvLog, raw)
+	})
+
+	vmRPC.Handle(protocol.RPCServerEnvPreview, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		var params protocol.EnvPreviewRegisterParams
+		if err := json.Unmarshal(raw, &params); err == nil {
+			params.EnvID = envID
+			if b, mErr := json.Marshal(params); mErr == nil {
+				raw = b
+			}
+		}
+		return d.ForwardToServer(ctx, protocol.RPCServerEnvPreview, raw)
+	})
+
+	// Extension forwarders registered by Layer 2 plugins (e.g. server.run.*).
+	d.extMu.RLock()
+	for method, h := range d.extVMForwarders {
+		fn := h
+		vmRPC.Handle(method, func(ctx context.Context, raw json.RawMessage) (any, error) {
+			return fn(ctx, envID, raw)
 		})
 	}
+	d.extMu.RUnlock()
 }
 
-func (d *Daemon) forwardToServer(ctx context.Context, method string, rawParams json.RawMessage) (any, error) {
-	srvRPC := d.getServerRPC()
-	if srvRPC == nil {
-		return nil, errors.New("control plane disconnected")
-	}
-	callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
-	var rawOut json.RawMessage
-	if err := srvRPC.Call(callCtx, method, rawParams, &rawOut); err != nil {
-		return nil, err
-	}
-	if len(rawOut) == 0 {
-		return nil, nil
-	}
-	return rawOut, nil
-}
-
-func (d *Daemon) notifySessionState(notif protocol.SessionStateNotification) {
+func (d *Daemon) notifyEnvState(notif protocol.EnvStateNotification) {
 	srvRPC := d.getServerRPC()
 	if srvRPC == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(d.runContext(), 10*time.Second)
 	defer cancel()
-	_ = srvRPC.Call(ctx, "server.session.state", notif, nil)
+	_ = srvRPC.Call(ctx, protocol.RPCServerEnvState, notif, nil)
 }
 
-func (d *Daemon) notifySessionEvent(sessionID string, evType protocol.EventType, payload any) {
-	srvRPC := d.getServerRPC()
-	if srvRPC == nil {
+func (d *Daemon) watchEnvRPC(env *activeEnv) {
+	err := env.vmRPC.Serve()
+	if env.isClosed() {
 		return
 	}
-	rawPayload, _ := json.Marshal(payload)
-	_ = srvRPC.Notify("server.session.event", protocol.SessionEventNotification{
-		SessionID: sessionID,
-		Type:      evType,
-		Payload:   rawPayload,
-		Timestamp: time.Now().UTC(),
-	})
-}
+	d.logger.Printf("vm rpc bridge closed unexpectedly for environment %s (%s): %v",
+		env.envID, env.ref.Name, err)
+	env.close()
 
-func (d *Daemon) watchSessionRPC(sess *activeSession) {
-	err := sess.vmRPC.Serve()
-	if sess.isClosed() {
-		return
-	}
-	d.logger.Printf("vm rpc bridge closed unexpectedly for session %s (%s): %v",
-		sess.sessionID, sess.instanceName, err)
-	sess.close()
-
-	if sess.sessionID != "" {
-		d.sessionsMu.Lock()
-		if d.sessions[sess.sessionID] == sess {
-			delete(d.sessions, sess.sessionID)
+	if env.envID != "" {
+		d.envsMu.Lock()
+		if d.envs[env.envID] == env {
+			delete(d.envs, env.envID)
 		}
-		d.sessionsMu.Unlock()
+		d.envsMu.Unlock()
 	}
 }
 
-func (d *Daemon) handleSessionTimeout(sessionID, instanceName string, timeout time.Duration) {
-	sess := d.removeSession(sessionID)
-	if sess == nil {
-		return
-	}
-
-	d.logger.Printf("session %s (%s) exceeded timeout %s; stopping", sessionID, instanceName, timeout)
-
-	if vmRPC := sess.getRPC(); vmRPC != nil {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = vmRPC.Call(stopCtx, "vm.agent.stop", protocol.SessionActionParams{SessionID: sessionID, Force: true}, nil)
-		cancel()
-	}
-	sess.close()
-
-	stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	if err := d.cfg.Driver.Stop(stopCtx, instanceName, false); err != nil {
-		_ = d.cfg.Driver.Stop(stopCtx, instanceName, true)
-	}
-	cancel()
-
-	reason := fmt.Sprintf("session timeout exceeded (%s)", timeout)
-	d.notifySessionEvent(sessionID, protocol.EventError, map[string]any{"message": reason})
-	d.notifySessionState(protocol.SessionStateNotification{
-		SessionID:    sessionID,
-		State:        protocol.StateFailed,
-		Reason:       reason,
-		InstanceName: instanceName,
-	})
-}
-
-func (d *Daemon) proxyToVM(vmMethod string) protocol.RPCHandler {
+func (d *Daemon) proxyEnvToVM(vmMethod string) protocol.RPCHandler {
 	return func(ctx context.Context, rawParams json.RawMessage) (any, error) {
 		var carrier struct {
-			SessionID string `json:"session_id"`
+			EnvID string `json:"env_id"`
 		}
 		if err := json.Unmarshal(rawParams, &carrier); err != nil {
 			return nil, fmt.Errorf("invalid rpc params: %w", err)
 		}
-		if strings.TrimSpace(carrier.SessionID) == "" {
-			return nil, errors.New("session_id is required")
+		if strings.TrimSpace(carrier.EnvID) == "" {
+			return nil, errors.New("env_id is required")
 		}
-		sess := d.getSession(carrier.SessionID)
-		if sess == nil {
-			return nil, fmt.Errorf("session %s is not active on this node", carrier.SessionID)
-		}
-		vmRPC := sess.getRPC()
-		if vmRPC == nil {
-			return nil, fmt.Errorf("vm rpc bridge closed for session %s", carrier.SessionID)
+		vmRPC, ok := d.GetEnvRPC(carrier.EnvID)
+		if !ok {
+			return nil, fmt.Errorf("environment %s is not active on this node", carrier.EnvID)
 		}
 
 		callCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
@@ -1114,21 +1290,17 @@ func (d *Daemon) proxyToVM(vmMethod string) protocol.RPCHandler {
 	}
 }
 
-func (d *Daemon) handleSessionPush(ctx context.Context, rawParams json.RawMessage) (any, error) {
-	var params protocol.SessionPushParams
+func (d *Daemon) handleEnvGitPush(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	var params protocol.EnvGitPushParams
 	if err := json.Unmarshal(rawParams, &params); err != nil {
-		return nil, fmt.Errorf("invalid push params: %w", err)
+		return nil, fmt.Errorf("invalid git push params: %w", err)
 	}
-	if strings.TrimSpace(params.SessionID) == "" {
-		return nil, errors.New("session_id is required")
+	if strings.TrimSpace(params.EnvID) == "" {
+		return nil, errors.New("env_id is required")
 	}
-	sess := d.getSession(params.SessionID)
-	if sess == nil {
-		return nil, fmt.Errorf("session %s is not active on this node", params.SessionID)
-	}
-	vmRPC := sess.getRPC()
-	if vmRPC == nil {
-		return nil, fmt.Errorf("vm rpc bridge closed for session %s", params.SessionID)
+	vmRPC, ok := d.GetEnvRPC(params.EnvID)
+	if !ok {
+		return nil, fmt.Errorf("environment %s is not active on this node", params.EnvID)
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
@@ -1137,8 +1309,8 @@ func (d *Daemon) handleSessionPush(ctx context.Context, rawParams json.RawMessag
 	params.GitToken = d.resolveGitToken(callCtx, params.GitToken)
 
 	var rawOut json.RawMessage
-	if err := vmRPC.Call(callCtx, "vm.git.push", params, &rawOut); err != nil {
-		return nil, redactTokenErr(err, params.GitToken)
+	if err := vmRPC.Call(callCtx, protocol.RPCVMGitPush, params, &rawOut); err != nil {
+		return nil, sanitize.RedactError(err, params.GitToken)
 	}
 	if len(rawOut) == 0 {
 		return nil, nil
@@ -1164,286 +1336,358 @@ func (d *Daemon) resolveGitToken(ctx context.Context, existing string) string {
 	return tok
 }
 
-func redactTokenErr(err error, token string) error {
-	if err == nil || token == "" {
-		return err
-	}
-	msg := err.Error()
-	if !strings.Contains(msg, token) {
-		return err
-	}
-	return errors.New(strings.ReplaceAll(msg, token, "[REDACTED]"))
-}
-
-func (d *Daemon) handleSessionStop(ctx context.Context, rawParams json.RawMessage) (any, error) {
-	var params protocol.SessionActionParams
+func (d *Daemon) handleEnvStop(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	var params protocol.EnvActionParams
 	if err := json.Unmarshal(rawParams, &params); err != nil {
-		return nil, fmt.Errorf("invalid stop params: %w", err)
+		return nil, fmt.Errorf("invalid env stop params: %w", err)
 	}
-	if strings.TrimSpace(params.SessionID) == "" {
-		return nil, errors.New("session_id is required")
+	if strings.TrimSpace(params.EnvID) == "" {
+		return nil, errors.New("env_id is required")
 	}
 
-	sess := d.removeSession(params.SessionID)
-	instanceName := ""
-	if sess != nil {
-		instanceName = sess.instanceName
-		if vmRPC := sess.getRPC(); vmRPC != nil {
-			stopAgentCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			_ = vmRPC.Call(stopAgentCtx, "vm.agent.stop", params, nil)
-			cancel()
-		}
-		sess.close()
+	// Run L2 before-stop hooks while the VM RPC bridge is still active.
+	d.fireLifecycleHooks(ctx, d.snapshotBeforeStopHooks(), params.EnvID, params.Force)
+
+	env := d.removeEnv(params.EnvID)
+	var ref sandbox.InstanceRef
+	if env != nil {
+		ref = env.ref
+		env.close()
 	} else {
-		instanceName = d.findManagedInstanceForSession(ctx, params.SessionID)
+		ref = d.resolveInstanceRef(ctx, params.EnvID, params.InstanceName, params.ProviderMeta)
 	}
 
-	if instanceName != "" {
+	if ref.ID != "" || ref.Name != "" {
 		stopCtx, cancel := context.WithTimeout(d.runContext(), 30*time.Second)
-		err := d.cfg.Driver.Stop(stopCtx, instanceName, params.Force)
+		err := d.cfg.Driver.Stop(stopCtx, ref, params.Force)
 		cancel()
 		if err != nil {
-			return nil, fmt.Errorf("stop sandbox %s: %w", instanceName, err)
+			return nil, fmt.Errorf("stop sandbox %s: %w", ref.Name, err)
 		}
 	}
 
-	d.notifySessionState(protocol.SessionStateNotification{
-		SessionID:    params.SessionID,
-		State:        protocol.StateHibernated,
+	d.notifyEnvState(protocol.EnvStateNotification{
+		EnvID:        params.EnvID,
+		State:        protocol.EnvStateHibernated,
 		Reason:       "stopped",
-		InstanceName: instanceName,
+		InstanceName: ref.Name,
 	})
-	return map[string]any{"ok": true}, nil
+	return map[string]any{"ok": true, "instance_name": ref.Name}, nil
 }
 
-func (d *Daemon) handleSessionHibernate(ctx context.Context, rawParams json.RawMessage) (any, error) {
-	var params protocol.SessionHibernateParams
+func (d *Daemon) handleEnvHibernate(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	var params protocol.EnvHibernateParams
 	if err := json.Unmarshal(rawParams, &params); err != nil {
-		return nil, fmt.Errorf("invalid hibernate params: %w", err)
+		return nil, fmt.Errorf("invalid env hibernate params: %w", err)
 	}
-	if strings.TrimSpace(params.SessionID) == "" {
-		return nil, errors.New("session_id is required")
+	if strings.TrimSpace(params.EnvID) == "" {
+		return nil, errors.New("env_id is required")
 	}
 
-	sess := d.removeSession(params.SessionID)
-	instanceName := strings.TrimSpace(params.InstanceName)
-	if sess != nil {
-		if instanceName == "" {
-			instanceName = sess.instanceName
+	// Run L2 before-hibernate hooks while the VM RPC bridge is still active.
+	d.fireLifecycleHooks(ctx, d.snapshotBeforeHibernateHooks(), params.EnvID, false)
+
+	env := d.removeEnv(params.EnvID)
+	var ref sandbox.InstanceRef
+	if env != nil {
+		ref = env.ref
+		if strings.TrimSpace(params.InstanceName) != "" && ref.Name == "" {
+			ref.Name = strings.TrimSpace(params.InstanceName)
 		}
-		if vmRPC := sess.getRPC(); vmRPC != nil {
-			stopAgentCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			_ = vmRPC.Call(stopAgentCtx, "vm.agent.stop", protocol.SessionActionParams{
-				SessionID: params.SessionID,
-			}, nil)
-			cancel()
-		}
-		sess.close()
-	} else if instanceName == "" {
-		instanceName = d.findManagedInstanceForSession(ctx, params.SessionID)
-		if instanceName == "" {
-			instanceName = instanceNameForSession(params.SessionID)
-		}
+		env.close()
+	} else {
+		ref = d.resolveInstanceRef(ctx, params.EnvID, params.InstanceName, params.ProviderMeta)
 	}
 
 	hibCtx, cancel := context.WithTimeout(d.runContext(), 45*time.Second)
-	err := d.cfg.Driver.Hibernate(hibCtx, instanceName)
+	err := d.cfg.Driver.Hibernate(hibCtx, ref)
 	cancel()
 	if err != nil {
-		return nil, fmt.Errorf("hibernate sandbox %s: %w", instanceName, err)
+		return nil, fmt.Errorf("hibernate sandbox %s: %w", ref.Name, err)
 	}
 
-	d.notifySessionState(protocol.SessionStateNotification{
-		SessionID:    params.SessionID,
-		State:        protocol.StateHibernated,
+	d.notifyEnvState(protocol.EnvStateNotification{
+		EnvID:        params.EnvID,
+		State:        protocol.EnvStateHibernated,
 		Reason:       "hibernated",
-		InstanceName: instanceName,
+		InstanceName: ref.Name,
 	})
-	d.logger.Printf("hibernated session %s on instance %s", params.SessionID, instanceName)
-	return map[string]any{"ok": true, "instance_name": instanceName}, nil
+	d.logger.Printf("hibernated environment %s on instance %s", params.EnvID, ref.Name)
+	return map[string]any{"ok": true, "instance_name": ref.Name}, nil
 }
 
-func (d *Daemon) handleSessionResume(ctx context.Context, rawParams json.RawMessage) (any, error) {
-	var params protocol.SessionResumeParams
+func (d *Daemon) handleEnvResume(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	var params protocol.EnvResumeParams
 	if err := json.Unmarshal(rawParams, &params); err != nil {
-		return nil, fmt.Errorf("invalid resume params: %w", err)
+		return nil, fmt.Errorf("invalid env resume params: %w", err)
 	}
-	if strings.TrimSpace(params.SessionID) == "" {
-		return nil, errors.New("session_id is required")
-	}
-
-	if existing := d.getSession(params.SessionID); existing != nil {
-		if vmRPC := existing.getRPC(); vmRPC != nil {
-			hCtx, hCancel := context.WithTimeout(ctx, 5*time.Second)
-			var h protocol.VMHealthResult
-			hErr := vmRPC.Call(hCtx, "vm.health", nil, &h)
-			hCancel()
-			if hErr == nil && h.OK {
-				existing.stopWatchdog()
-				d.notifySessionState(protocol.SessionStateNotification{
-					SessionID:    params.SessionID,
-					State:        protocol.StateReadyForReview,
-					Reason:       "resumed",
-					InstanceName: existing.instanceName,
-				})
-				return map[string]any{"ok": true, "instance_name": existing.instanceName}, nil
-			}
-		}
-		// Stale or closed bridge: tear down cleanly before resuming the VM.
-		d.removeSession(params.SessionID)
-		existing.close()
-	}
-
-	instanceName := strings.TrimSpace(params.InstanceName)
-	if instanceName == "" {
-		instanceName = d.findManagedInstanceForSession(ctx, params.SessionID)
-	}
-	if instanceName == "" {
-		instanceName = instanceNameForSession(params.SessionID)
-	}
-
-	llmProxy := params.LLMProxy
-	if llmProxy == nil && strings.TrimSpace(params.LLMProxyToken) != "" {
-		llmProxy = &protocol.LLMProxyRuntimeConfig{
-			Enabled: true,
-			Token:   params.LLMProxyToken,
-		}
-	}
-
-	authBundle, err := ResolveSessionClaudeAuth(AuthConfig{
-		Mode:             d.cfg.ClaudeAuthMode,
-		AnthropicKeyFile: d.cfg.AnthropicKeyFile,
-		ClaudeHome:       d.cfg.ClaudeHome,
-	}, params.RuntimeEnv, llmProxy, params.ClaudeAuth)
-	if err != nil {
-		return nil, fmt.Errorf("load claude auth for resume: %w", err)
+	if strings.TrimSpace(params.EnvID) == "" {
+		return nil, errors.New("env_id is required")
 	}
 
 	opCtx, opCancel := context.WithTimeout(d.runContext(), defaultSetupTimeout+defaultWaitReadyTimeout)
 	defer opCancel()
 
-	if err := d.cfg.Driver.Resume(opCtx, instanceName); err != nil {
-		return nil, fmt.Errorf("resume sandbox %s: %w", instanceName, err)
+	// If an active bridge already exists and passes vm.health, apply vm.resume
+	// directly so refreshed SSH keys / runtime files / env take effect cleanly.
+	if existing := d.getEnv(params.EnvID); existing != nil {
+		if vmRPC := existing.getRPC(); vmRPC != nil {
+			hCtx, hCancel := context.WithTimeout(ctx, 5*time.Second)
+			var h protocol.VMHealthResult
+			hErr := vmRPC.Call(hCtx, protocol.RPCVMHealth, nil, &h)
+			hCancel()
+			if hErr == nil && h.OK {
+				gitToken := d.resolveGitToken(opCtx, params.GitToken)
+				var vmRes protocol.VMResumeResult
+				rCtx, rCancel := context.WithTimeout(opCtx, defaultResumeTimeout)
+				rErr := vmRPC.Call(rCtx, protocol.RPCVMResume, protocol.VMResumeParams{
+					EnvID:                 params.EnvID,
+					BlueprintYAML:         params.BlueprintYAML,
+					RuntimeEnv:            params.RuntimeEnv,
+					RuntimeFiles:          params.RuntimeFiles,
+					EphemeralRuntimeFiles: params.EphemeralRuntimeFiles,
+					SSHAuthorizedKeys:     params.SSHAuthorizedKeys,
+					SSHEnabled:            params.SSHEnabled,
+					GitToken:              gitToken,
+					ProtectBranches:       params.ProtectBranches,
+				}, &vmRes)
+				rCancel()
+				if rErr != nil {
+					return nil, fmt.Errorf("vm.resume %s: %w", existing.ref.Name, sanitize.RedactError(rErr, gitToken))
+				}
+				hostPubKey := vmRes.SSHHostPublicKey
+				if hostPubKey == "" {
+					hostPubKey = h.SSHHostPublicKey
+				}
+				d.notifyEnvState(protocol.EnvStateNotification{
+					EnvID:            params.EnvID,
+					State:            protocol.EnvStateRunning,
+					Reason:           "resumed",
+					InstanceName:     existing.ref.Name,
+					SSHHostPublicKey: hostPubKey,
+				})
+				return &protocol.EnvResumeResult{
+					OK:               true,
+					InstanceName:     existing.ref.Name,
+					SSHHostPublicKey: hostPubKey,
+					Services:         vmRes.Services,
+				}, nil
+			}
+		}
+		// Stale or closed bridge: tear down cleanly before resuming the instance.
+		d.removeEnv(params.EnvID)
+		existing.close()
 	}
 
-	sessCtx, sessCancel := context.WithCancel(d.runContext())
-	bridgeConn, err := d.cfg.Driver.OpenBridge(sessCtx, instanceName)
+	ref := d.resolveInstanceRef(ctx, params.EnvID, params.InstanceName, params.ProviderMeta)
+
+	if err := d.cfg.Driver.Resume(opCtx, ref); err != nil {
+		return nil, fmt.Errorf("resume sandbox %s: %w", ref.Name, err)
+	}
+
+	envCtx, envCancel := context.WithCancel(d.runContext())
+	bridgeConn, err := d.cfg.Driver.OpenBridge(envCtx, ref)
 	if err != nil {
-		sessCancel()
-		return nil, fmt.Errorf("open vm bridge on resume %s: %w", instanceName, err)
+		envCancel()
+		return nil, fmt.Errorf("open vm bridge on resume %s: %w", ref.Name, err)
 	}
 
 	vmMux, err := yamux.Client(bridgeConn, protocol.YamuxConfig())
 	if err != nil {
 		_ = bridgeConn.Close()
-		sessCancel()
-		return nil, fmt.Errorf("create vm yamux on resume %s: %w", instanceName, err)
+		envCancel()
+		return nil, fmt.Errorf("create vm yamux on resume %s: %w", ref.Name, err)
 	}
 
 	rpcStream, err := vmMux.Open()
 	if err != nil {
 		_ = vmMux.Close()
 		_ = bridgeConn.Close()
-		sessCancel()
-		return nil, fmt.Errorf("open vm rpc stream on resume %s: %w", instanceName, err)
+		envCancel()
+		return nil, fmt.Errorf("open vm rpc stream on resume %s: %w", ref.Name, err)
 	}
 	if err := protocol.WriteStreamHeader(rpcStream, protocol.StreamHeader{
-		Kind:      protocol.StreamRPC,
-		SessionID: params.SessionID,
+		Kind:  protocol.StreamRPC,
+		EnvID: params.EnvID,
 	}); err != nil {
 		_ = rpcStream.Close()
 		_ = vmMux.Close()
 		_ = bridgeConn.Close()
-		sessCancel()
-		return nil, fmt.Errorf("write vm rpc header on resume %s: %w", instanceName, err)
-	}
-
-	timeoutDur := time.Duration(defaultSessionTimeoutSec) * time.Second
-	if strings.TrimSpace(params.BlueprintYAML) != "" {
-		if bp, bpErr := blueprint.Parse([]byte(params.BlueprintYAML)); bpErr == nil {
-			if bpDur := bp.TimeoutDuration(); bpDur > 0 {
-				timeoutDur = bpDur
-			}
-		}
+		envCancel()
+		return nil, fmt.Errorf("write vm rpc header on resume %s: %w", ref.Name, err)
 	}
 
 	vmRPC := protocol.NewRPCConn(rpcStream)
-	sess := &activeSession{
-		sessionID:    params.SessionID,
-		instanceName: instanceName,
-		bridgeConn:   bridgeConn,
-		vmMux:        vmMux,
-		vmRPC:        vmRPC,
-		timeoutDur:   timeoutDur,
-		cancel:       sessCancel,
+	env := &activeEnv{
+		envID:      params.EnvID,
+		ref:        ref,
+		bridgeConn: bridgeConn,
+		vmMux:      vmMux,
+		vmRPC:      vmRPC,
+		cancel:     envCancel,
 	}
-	d.registerVMForwarders(sess, vmRPC)
-	go d.watchSessionRPC(sess)
-	go d.acceptVMStreams(sess)
+	d.registerVMForwarders(env, vmRPC)
+	go d.watchEnvRPC(env)
+	go d.acceptVMStreams(env)
 
-	d.sessionsMu.Lock()
-	d.sessions[params.SessionID] = sess
-	d.sessionsMu.Unlock()
+	d.envsMu.Lock()
+	d.envs[params.EnvID] = env
+	d.envsMu.Unlock()
 
 	cleanupBridge := func() {
-		d.removeSession(params.SessionID)
-		sess.close()
+		d.removeEnv(params.EnvID)
+		env.close()
 	}
 
 	healthCtx, healthCancel := context.WithTimeout(opCtx, 15*time.Second)
 	var health protocol.VMHealthResult
-	if err := vmRPC.Call(healthCtx, "vm.health", nil, &health); err != nil {
+	if err := vmRPC.Call(healthCtx, protocol.RPCVMHealth, nil, &health); err != nil {
 		healthCancel()
 		cleanupBridge()
-		return nil, fmt.Errorf("vm.health on resume %s: %w", instanceName, err)
+		return nil, fmt.Errorf("vm.health on resume %s: %w", ref.Name, err)
 	}
 	healthCancel()
 
-	// Re-inject fresh runtime env, auth, LLM proxy config, and git guardrails
-	// via vm.resume without touching preserved workspace state. The CLI adapter
-	// will auto-start cleanly on the next vm.agent.send_message turn.
 	gitToken := d.resolveGitToken(opCtx, params.GitToken)
-	resumeParams := protocol.SessionResumeParams{
-		SessionID:       params.SessionID,
-		InstanceName:    instanceName,
-		CLIAdapter:      params.CLIAdapter,
-		BlueprintYAML:   params.BlueprintYAML,
-		RuntimeEnv:      params.RuntimeEnv,
-		LLMProxyToken:   params.LLMProxyToken,
-		LLMProxy:        llmProxy,
-		ClaudeAuth:      authBundle,
-		GitToken:        gitToken,
-		ProtectBranches: params.ProtectBranches,
-	}
 	resumeCtx, resumeCancel := context.WithTimeout(opCtx, defaultResumeTimeout)
-	if err := vmRPC.Call(resumeCtx, "vm.resume", resumeParams, nil); err != nil {
-		resumeCancel()
-		cleanupBridge()
-		return nil, fmt.Errorf("vm.resume %s: %w", instanceName, redactTokenErr(err, gitToken))
-	}
+	var vmRes protocol.VMResumeResult
+	err = vmRPC.Call(resumeCtx, protocol.RPCVMResume, protocol.VMResumeParams{
+		EnvID:                 params.EnvID,
+		BlueprintYAML:         params.BlueprintYAML,
+		RuntimeEnv:            params.RuntimeEnv,
+		RuntimeFiles:          params.RuntimeFiles,
+		EphemeralRuntimeFiles: params.EphemeralRuntimeFiles,
+		SSHAuthorizedKeys:     params.SSHAuthorizedKeys,
+		SSHEnabled:            params.SSHEnabled,
+		GitToken:              gitToken,
+		ProtectBranches:       params.ProtectBranches,
+	}, &vmRes)
 	resumeCancel()
+	if err != nil {
+		cleanupBridge()
+		return nil, fmt.Errorf("vm.resume %s: %w", ref.Name, sanitize.RedactError(err, gitToken))
+	}
 
-	// Do NOT arm the active-turn watchdog on bare resume: no agent turn is running
-	// yet. The watchdog will arm automatically when a user message transitions the
-	// session into StateRunning.
-	d.notifySessionState(protocol.SessionStateNotification{
-		SessionID:    params.SessionID,
-		State:        protocol.StateReadyForReview,
-		Reason:       "resumed",
-		InstanceName: instanceName,
+	hostPubKey := vmRes.SSHHostPublicKey
+	if hostPubKey == "" {
+		hostPubKey = health.SSHHostPublicKey
+	}
+
+	d.notifyEnvState(protocol.EnvStateNotification{
+		EnvID:            params.EnvID,
+		State:            protocol.EnvStateRunning,
+		Reason:           "resumed",
+		InstanceName:     ref.Name,
+		SSHHostPublicKey: hostPubKey,
 	})
 
-	d.logger.Printf("resumed session %s on instance %s (auth_mode=%s)", params.SessionID, instanceName, authBundle.Mode)
-	return map[string]any{"ok": true, "instance_name": instanceName}, nil
+	d.logger.Printf("resumed environment %s on instance %s", params.EnvID, ref.Name)
+	return &protocol.EnvResumeResult{
+		OK:               true,
+		InstanceName:     ref.Name,
+		SSHHostPublicKey: hostPubKey,
+		Services:         vmRes.Services,
+	}, nil
 }
 
+func (d *Daemon) handleEnvDestroy(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	var params protocol.EnvActionParams
+	if err := json.Unmarshal(rawParams, &params); err != nil {
+		return nil, fmt.Errorf("invalid env destroy params: %w", err)
+	}
+	if strings.TrimSpace(params.EnvID) == "" {
+		return nil, errors.New("env_id is required")
+	}
+
+	// Run L2 before-destroy hooks while the VM RPC bridge is still active.
+	d.fireLifecycleHooks(ctx, d.snapshotBeforeDestroyHooks(), params.EnvID, true)
+
+	env := d.removeEnv(params.EnvID)
+	var ref sandbox.InstanceRef
+	if env != nil {
+		ref = env.ref
+		env.close()
+	} else {
+		ref = d.resolveInstanceRef(ctx, params.EnvID, params.InstanceName, params.ProviderMeta)
+	}
+
+	if ref.ID != "" || ref.Name != "" {
+		destroyCtx, cancel := context.WithTimeout(d.runContext(), 45*time.Second)
+		_ = d.cfg.Driver.Stop(destroyCtx, ref, true)
+		err := d.cfg.Driver.Delete(destroyCtx, ref)
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("delete sandbox %s: %w", ref.Name, err)
+		}
+	}
+
+	d.notifyEnvState(protocol.EnvStateNotification{
+		EnvID:        params.EnvID,
+		State:        protocol.EnvStateDestroyed,
+		Reason:       "destroyed",
+		InstanceName: ref.Name,
+	})
+	return map[string]any{"ok": true}, nil
+}
+
+func (d *Daemon) resolveInstanceRef(ctx context.Context, envID, instanceName string, providerMeta map[string]string) sandbox.InstanceRef {
+	name := strings.TrimSpace(instanceName)
+	if name != "" {
+		return sandbox.InstanceRef{
+			ID:           name,
+			Name:         name,
+			ProviderMeta: providerMeta,
+		}
+	}
+	if st, ok := d.findManagedInstanceForEnv(ctx, envID); ok {
+		if len(st.Ref.ProviderMeta) == 0 && len(providerMeta) > 0 {
+			st.Ref.ProviderMeta = providerMeta
+		}
+		return st.Ref
+	}
+	fallback := instanceNameForEnv(envID)
+	return sandbox.InstanceRef{
+		ID:           fallback,
+		Name:         fallback,
+		ProviderMeta: providerMeta,
+	}
+}
+
+func (d *Daemon) findManagedInstanceForEnv(ctx context.Context, envID string) (sandbox.InstanceStatus, bool) {
+	candidate := instanceNameForEnv(envID)
+	listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	listed, err := d.cfg.Driver.ListManaged(listCtx)
+	cancel()
+	if err != nil {
+		return sandbox.InstanceStatus{}, false
+	}
+	for _, st := range listed {
+		if st.EnvID != "" && st.EnvID == envID {
+			return st, true
+		}
+	}
+	for _, st := range listed {
+		if st.Ref.Name == candidate || st.Ref.ID == candidate {
+			return st, true
+		}
+	}
+	return sandbox.InstanceStatus{}, false
+}
+
+// --- Golden Snapshot RPC Handlers ---
+
 func (d *Daemon) handleSnapshotBuild(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	snapper, ok := d.cfg.Driver.(sandbox.Snapshotter)
+	if !ok {
+		return nil, fmt.Errorf("snapshot build: %w", sandbox.ErrUnsupported)
+	}
+
 	var params protocol.SnapshotBuildParams
 	if err := json.Unmarshal(rawParams, &params); err != nil {
 		return nil, fmt.Errorf("invalid snapshot build params: %w", err)
 	}
-	if strings.TrimSpace(params.RepoURL) == "" {
-		return nil, errors.New("repo_url is required for snapshot build")
+	if len(params.Repos) == 0 && strings.TrimSpace(params.RepoURL) == "" {
+		return nil, errors.New("repos or repo_url is required for snapshot build")
 	}
 
 	if strings.TrimSpace(params.BlueprintYAML) != "" {
@@ -1478,27 +1722,18 @@ func (d *Daemon) handleSnapshotBuild(ctx context.Context, rawParams json.RawMess
 		params.DiskGB = 25
 	}
 
-	var runtimeType sandbox.RuntimeType
-	var imageAlias string
-	switch strings.ToLower(strings.TrimSpace(params.RuntimeType)) {
-	case string(sandbox.RuntimeVM):
-		runtimeType = sandbox.RuntimeVM
-		imageAlias = d.cfg.BaseImageVM
-	case string(sandbox.RuntimeContainer):
-		runtimeType = sandbox.RuntimeContainer
-		imageAlias = d.cfg.BaseImageContainer
-	default:
-		return nil, fmt.Errorf("unsupported runtime_type %q", params.RuntimeType)
+	runtimeType, imageRef, err := d.resolveRuntimeAndImage(params.RuntimeType)
+	if err != nil {
+		return nil, err
 	}
 
 	projSlug := sanitizeIdentifier(params.ProjectID, 12)
 	if projSlug == "" {
 		projSlug = "proj"
 	}
-	snapShort := shortSessionID(params.SnapshotID)
+	snapShort := shortEnvID(params.SnapshotID)
 	tplName := fmt.Sprintf("litchi-tpl-%s-%s", projSlug, snapShort)
 	snapName := "snap-" + snapShort
-	sourceName := tplName + "/" + snapName
 
 	opCtx, opCancel := context.WithTimeout(d.runContext(), 15*time.Minute)
 	defer opCancel()
@@ -1506,34 +1741,46 @@ func (d *Daemon) handleSnapshotBuild(ctx context.Context, rawParams json.RawMess
 	spec := sandbox.CreateSpec{
 		Name:        tplName,
 		RuntimeType: runtimeType,
-		ImageAlias:  imageAlias,
+		Image:       imageRef,
 		Profile:     d.cfg.Profile,
+		Region:      strings.TrimSpace(params.Region),
 		VCPU:        params.VCPU,
 		MemoryMB:    params.MemoryMB,
 		DiskGB:      params.DiskGB,
+		Labels: map[string]string{
+			"litchi.managed":  "true",
+			"litchi.template": "true",
+		},
 	}
-	if err := d.cfg.Driver.Create(opCtx, spec); err != nil {
+	tplRef, err := d.cfg.Driver.Create(opCtx, spec)
+	if err != nil {
 		return nil, fmt.Errorf("create template sandbox %s: %w", tplName, err)
+	}
+	if tplRef.Name == "" {
+		tplRef.Name = tplName
+	}
+	if tplRef.ID == "" {
+		tplRef.ID = tplName
 	}
 
 	cleanupTemplate := func() {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		_ = d.cfg.Driver.Stop(cleanCtx, tplName, true)
-		_ = d.cfg.Driver.Delete(cleanCtx, tplName)
+		_ = d.cfg.Driver.Stop(cleanCtx, tplRef, true)
+		_ = d.cfg.Driver.Delete(cleanCtx, tplRef)
 	}
 
-	if err := d.cfg.Driver.Start(opCtx, tplName); err != nil {
+	if err := d.cfg.Driver.Start(opCtx, tplRef); err != nil {
 		cleanupTemplate()
 		return nil, fmt.Errorf("start template sandbox %s: %w", tplName, err)
 	}
-	if err := d.cfg.Driver.WaitReady(opCtx, tplName, defaultWaitReadyTimeout); err != nil {
+	if err := d.cfg.Driver.WaitReady(opCtx, tplRef, defaultWaitReadyTimeout); err != nil {
 		cleanupTemplate()
 		return nil, fmt.Errorf("wait template sandbox ready %s: %w", tplName, err)
 	}
 
 	bridgeCtx, bridgeCancel := context.WithCancel(opCtx)
-	bridgeConn, err := d.cfg.Driver.OpenBridge(bridgeCtx, tplName)
+	bridgeConn, err := d.cfg.Driver.OpenBridge(bridgeCtx, tplRef)
 	if err != nil {
 		bridgeCancel()
 		cleanupTemplate()
@@ -1575,7 +1822,7 @@ func (d *Daemon) handleSnapshotBuild(ctx context.Context, rawParams json.RawMess
 
 	healthCtx, healthCancel := context.WithTimeout(opCtx, 15*time.Second)
 	var health protocol.VMHealthResult
-	if err := vmRPC.Call(healthCtx, "vm.health", nil, &health); err != nil {
+	if err := vmRPC.Call(healthCtx, protocol.RPCVMHealth, nil, &health); err != nil {
 		healthCancel()
 		closeBridge()
 		cleanupTemplate()
@@ -1584,12 +1831,12 @@ func (d *Daemon) handleSnapshotBuild(ctx context.Context, rawParams json.RawMess
 	healthCancel()
 
 	// SECURITY: Golden Snapshot builds NEVER receive general runtime secrets,
-	// Vault Env, ClaudeAuth, or LLMProxy credentials. GitToken is transient,
-	// memory-only, used strictly via ephemeral GIT_ASKPASS for git clone/fetch,
-	// and never exposed to build.commands or written to disk.
+	// Vault Env, SSH keys, or CLI OAuth credentials. GitToken is transient,
+	// memory-only, used strictly via ephemeral GIT_ASKPASS for git clone/fetch.
 	gitToken := d.resolveGitToken(opCtx, params.GitToken)
 	var buildRes protocol.VMSnapshotBuildStepsResult
-	if err := vmRPC.Call(opCtx, "vm.snapshot.build_steps", protocol.VMSnapshotBuildStepsParams{
+	if err := vmRPC.Call(opCtx, protocol.RPCVMSnapshotBuildSteps, protocol.VMSnapshotBuildStepsParams{
+		Repos:         params.Repos,
 		RepoURL:       params.RepoURL,
 		DefaultBranch: params.DefaultBranch,
 		BlueprintYAML: params.BlueprintYAML,
@@ -1597,15 +1844,15 @@ func (d *Daemon) handleSnapshotBuild(ctx context.Context, rawParams json.RawMess
 	}, &buildRes); err != nil {
 		closeBridge()
 		cleanupTemplate()
-		return nil, fmt.Errorf("template vm.snapshot.build_steps %s: %w", tplName, redactTokenErr(err, gitToken))
+		return nil, fmt.Errorf("template vm.snapshot.build_steps %s: %w", tplName, sanitize.RedactError(err, gitToken))
 	}
 
 	closeBridge()
 
 	// Cleanly stop template so filesystem state is flushed before taking the immutable snapshot.
 	stopCtx, stopCancel := context.WithTimeout(opCtx, 45*time.Second)
-	if err := d.cfg.Driver.Stop(stopCtx, tplName, false); err != nil {
-		if fErr := d.cfg.Driver.Stop(stopCtx, tplName, true); fErr != nil {
+	if err := d.cfg.Driver.Stop(stopCtx, tplRef, false); err != nil {
+		if fErr := d.cfg.Driver.Stop(stopCtx, tplRef, true); fErr != nil {
 			stopCancel()
 			cleanupTemplate()
 			return nil, fmt.Errorf("stop template sandbox %s: %w", tplName, fErr)
@@ -1613,154 +1860,90 @@ func (d *Daemon) handleSnapshotBuild(ctx context.Context, rawParams json.RawMess
 	}
 	stopCancel()
 
-	if err := d.cfg.Driver.CreateSnapshot(opCtx, tplName, snapName); err != nil {
+	snapRef, err := snapper.CreateSnapshot(opCtx, tplRef, snapName)
+	if err != nil {
 		cleanupTemplate()
-		return nil, fmt.Errorf("create snapshot %s: %w", sourceName, err)
+		return nil, fmt.Errorf("create snapshot %s/%s: %w", tplName, snapName, err)
 	}
 
-	d.logger.Printf("built golden snapshot %s (commit=%s)", sourceName, buildRes.BaseCommitSHA)
+	d.logger.Printf("built golden snapshot %s (commit=%s repos=%d)", snapRef.Ref, buildRes.BaseCommitSHA, len(buildRes.RepoCommits))
 	return &protocol.SnapshotBuildResult{
-		IncusSourceName: sourceName,
-		BaseCommitSHA:   buildRes.BaseCommitSHA,
+		DriverSnapshotRef: snapRef.Ref,
+		IncusSourceName:   snapRef.Ref,
+		BaseCommitSHA:     buildRes.BaseCommitSHA,
+		RepoCommits:       buildRes.RepoCommits,
+		SizeBytes:         snapRef.SizeBytes,
 	}, nil
 }
 
 func (d *Daemon) handleSnapshotDelete(ctx context.Context, rawParams json.RawMessage) (any, error) {
+	snapper, ok := d.cfg.Driver.(sandbox.Snapshotter)
+	if !ok {
+		return nil, fmt.Errorf("snapshot delete: %w", sandbox.ErrUnsupported)
+	}
+
 	var params protocol.SnapshotDeleteParams
 	if err := json.Unmarshal(rawParams, &params); err != nil {
 		return nil, fmt.Errorf("invalid snapshot delete params: %w", err)
 	}
-	src := strings.TrimSpace(params.IncusSourceName)
+	src := strings.TrimSpace(params.DriverSnapshotRef)
 	if src == "" {
-		return nil, errors.New("incus_source_name is required")
+		src = strings.TrimSpace(params.IncusSourceName)
+	}
+	if src == "" {
+		return nil, errors.New("driver_snapshot_ref is required")
 	}
 
-	instName, snapName, hasSlash := strings.Cut(src, "/")
 	delCtx, cancel := context.WithTimeout(d.runContext(), 45*time.Second)
 	defer cancel()
 
-	if err := d.cfg.Driver.DeleteSnapshot(delCtx, instName, snapName); err != nil {
+	if err := snapper.DeleteSnapshot(delCtx, src); err != nil {
 		return nil, fmt.Errorf("delete snapshot %s: %w", src, err)
 	}
 	// Each snapshot build uses a dedicated template instance (litchi-tpl-*), so
 	// remove the stopped template once its snapshot is deleted to reclaim disk.
-	if hasSlash && strings.HasPrefix(instName, "litchi-tpl-") {
-		_ = d.cfg.Driver.Delete(delCtx, instName)
+	if instName, _, hasSlash := strings.Cut(src, "/"); hasSlash && strings.HasPrefix(instName, "litchi-tpl-") {
+		_ = d.cfg.Driver.Delete(delCtx, sandbox.InstanceRef{ID: instName, Name: instName})
 	}
 	return map[string]any{"ok": true}, nil
 }
 
-func (d *Daemon) acceptVMStreams(sess *activeSession) {
-	vmMux := sess.getMux()
+// --- Multiplexed Stream Dispatch (Server <-> Node <-> VM) ---
+
+func (d *Daemon) acceptVMStreams(env *activeEnv) {
+	vmMux := env.getMux()
 	if vmMux == nil {
 		return
 	}
 	for {
 		vmStream, err := vmMux.Accept()
 		if err != nil {
-			if !sess.isClosed() && !errors.Is(err, io.EOF) && !errors.Is(err, yamux.ErrSessionShutdown) {
-				d.logger.Printf("accept vm yamux stream for session %s error: %v", sess.sessionID, err)
+			if !env.isClosed() && !errors.Is(err, io.EOF) && !errors.Is(err, yamux.ErrSessionShutdown) {
+				d.logger.Printf("accept vm yamux stream for env %s error: %v", env.envID, err)
 			}
 			return
 		}
-		go d.handleVMStream(sess, vmStream)
+		go d.handleVMStream(env, vmStream)
 	}
 }
 
-func (d *Daemon) handleVMStream(sess *activeSession, vmStream io.ReadWriteCloser) {
+func (d *Daemon) handleVMStream(env *activeEnv, vmStream io.ReadWriteCloser) {
 	hdr, err := protocol.ReadStreamHeader(vmStream)
 	if err != nil {
 		_ = vmStream.Close()
 		return
 	}
 
-	switch hdr.Kind {
-	case protocol.StreamLLMProxy:
-		// Confine stream strictly to the originating session so a VM cannot
-		// spoof another session's ID.
-		if hdr.SessionID != "" && sess.sessionID != "" && hdr.SessionID != sess.sessionID {
-			d.logger.Printf("vm llm_proxy stream rejected: session mismatch (%q != %q)", hdr.SessionID, sess.sessionID)
-			_ = vmStream.Close()
-			return
-		}
-		hdr.SessionID = sess.sessionID
-
-		srvMux := d.getServerMux()
-		if srvMux == nil {
-			_ = vmStream.Close()
-			return
-		}
-		srvStream, err := srvMux.Open()
-		if err != nil {
-			d.logger.Printf("open server llm_proxy stream for session %s failed: %v", sess.sessionID, err)
-			_ = vmStream.Close()
-			return
-		}
-		if err := protocol.WriteStreamHeader(srvStream, hdr); err != nil {
-			_ = srvStream.Close()
-			_ = vmStream.Close()
-			return
-		}
-		splice(vmStream, srvStream)
-	default:
-		d.logger.Printf("unexpected vm-initiated stream kind %q from session %s", hdr.Kind, sess.sessionID)
-		_ = vmStream.Close()
-	}
-}
-
-func (d *Daemon) handleSessionDestroy(ctx context.Context, rawParams json.RawMessage) (any, error) {
-	var params protocol.SessionActionParams
-	if err := json.Unmarshal(rawParams, &params); err != nil {
-		return nil, fmt.Errorf("invalid destroy params: %w", err)
-	}
-	if strings.TrimSpace(params.SessionID) == "" {
-		return nil, errors.New("session_id is required")
+	d.extMu.RLock()
+	handler := d.extVMStreamHandlers[hdr.Kind]
+	d.extMu.RUnlock()
+	if handler != nil {
+		handler(env.envID, hdr, vmStream)
+		return
 	}
 
-	sess := d.removeSession(params.SessionID)
-	instanceName := ""
-	if sess != nil {
-		instanceName = sess.instanceName
-		if vmRPC := sess.getRPC(); vmRPC != nil {
-			stopAgentCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			_ = vmRPC.Call(stopAgentCtx, "vm.agent.stop", protocol.SessionActionParams{
-				SessionID: params.SessionID,
-				Force:     true,
-			}, nil)
-			cancel()
-		}
-		sess.close()
-	} else {
-		instanceName = d.findManagedInstanceForSession(ctx, params.SessionID)
-	}
-
-	if instanceName != "" {
-		destroyCtx, cancel := context.WithTimeout(d.runContext(), 45*time.Second)
-		_ = d.cfg.Driver.Stop(destroyCtx, instanceName, true)
-		err := d.cfg.Driver.Delete(destroyCtx, instanceName)
-		cancel()
-		if err != nil {
-			return nil, fmt.Errorf("delete sandbox %s: %w", instanceName, err)
-		}
-	}
-
-	return map[string]any{"ok": true}, nil
-}
-
-func (d *Daemon) findManagedInstanceForSession(ctx context.Context, sessionID string) string {
-	candidate := instanceNameForSession(sessionID)
-	listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	listed, err := d.cfg.Driver.ListManaged(listCtx)
-	cancel()
-	if err != nil {
-		return ""
-	}
-	for _, name := range listed {
-		if name == candidate {
-			return name
-		}
-	}
-	return ""
+	d.logger.Printf("unexpected vm-initiated stream kind %q from environment %s", hdr.Kind, env.envID)
+	_ = vmStream.Close()
 }
 
 func (d *Daemon) acceptServerStreams(ctx context.Context, srvMux *yamux.Session) {
@@ -1785,25 +1968,25 @@ func (d *Daemon) handleServerStream(srvStream io.ReadWriteCloser) {
 
 	switch hdr.Kind {
 	case protocol.StreamPTY, protocol.StreamTCPDial:
-		if hdr.Kind == protocol.StreamTCPDial && !isLoopbackTarget(hdr.Target) {
-			d.logger.Printf("stream tcp_dial rejected: non-loopback target %q", hdr.Target)
+		if hdr.Kind == protocol.StreamTCPDial && !isAllowedTCPDialTarget(hdr.Target) {
+			d.logger.Printf("stream tcp_dial rejected: forbidden or non-loopback target %q", hdr.Target)
 			_ = srvStream.Close()
 			return
 		}
-		sess := d.getSession(hdr.SessionID)
-		if sess == nil {
-			d.logger.Printf("stream %s rejected: session %s not active", hdr.Kind, hdr.SessionID)
+		env := d.getEnv(hdr.EnvID)
+		if env == nil {
+			d.logger.Printf("stream %s rejected: environment %s not active", hdr.Kind, hdr.EnvID)
 			_ = srvStream.Close()
 			return
 		}
-		vmMux := sess.getMux()
+		vmMux := env.getMux()
 		if vmMux == nil {
 			_ = srvStream.Close()
 			return
 		}
 		vmStream, err := vmMux.Open()
 		if err != nil {
-			d.logger.Printf("open vm stream (%s) for session %s failed: %v", hdr.Kind, hdr.SessionID, err)
+			d.logger.Printf("open vm stream (%s) for environment %s failed: %v", hdr.Kind, hdr.EnvID, err)
 			_ = srvStream.Close()
 			return
 		}
@@ -1812,14 +1995,15 @@ func (d *Daemon) handleServerStream(srvStream io.ReadWriteCloser) {
 			_ = srvStream.Close()
 			return
 		}
-		splice(srvStream, vmStream)
+		Splice(srvStream, vmStream)
 	default:
 		d.logger.Printf("unexpected server stream kind %q", hdr.Kind)
 		_ = srvStream.Close()
 	}
 }
 
-func splice(a, b io.ReadWriteCloser) {
+// Splice copies bidirectionally between a and b with clean half-close propagation.
+func Splice(a, b io.ReadWriteCloser) {
 	defer a.Close()
 	defer b.Close()
 
@@ -1845,27 +2029,36 @@ func splice(a, b io.ReadWriteCloser) {
 	wg.Wait()
 }
 
-func isLoopbackTarget(target string) bool {
+// isAllowedTCPDialTarget enforces strict IPv4 loopback confinement (127.0.0.1:<port>)
+// AND rejects reserved internal VM ports (9101 MCP, 9102 LLMProxy, 9222 CDP).
+func isAllowedTCPDialTarget(target string) bool {
 	host, portStr, err := net.SplitHostPort(strings.TrimSpace(target))
 	if err != nil || host != "127.0.0.1" {
 		return false
 	}
 	port, err := strconv.Atoi(portStr)
-	return err == nil && port >= 1 && port <= 65535
+	if err != nil || port < 1 || port > 65535 {
+		return false
+	}
+	return !protocol.IsBlockedTCPDialPort(port)
 }
 
-func filterManagedNames(names []string) []string {
-	out := make([]string, 0, len(names))
-	for _, n := range names {
-		if strings.HasPrefix(n, "litchi-") {
-			out = append(out, n)
+func extractManagedNames(statuses []sandbox.InstanceStatus) []string {
+	out := make([]string, 0, len(statuses))
+	for _, st := range statuses {
+		name := st.Ref.Name
+		if name == "" {
+			name = st.Ref.ID
+		}
+		if strings.HasPrefix(name, "litchi-") {
+			out = append(out, name)
 		}
 	}
 	return out
 }
 
-func shortSessionID(sessionID string) string {
-	s := strings.ToLower(strings.TrimSpace(sessionID))
+func shortEnvID(envID string) string {
+	s := strings.ToLower(strings.TrimSpace(envID))
 	if _, err := uuid.Parse(s); err == nil {
 		return strings.ReplaceAll(s, "-", "")[:12]
 	}
@@ -1876,8 +2069,8 @@ func shortSessionID(sessionID string) string {
 	return clean
 }
 
-func instanceNameForSession(sessionID string) string {
-	return "litchi-" + shortSessionID(sessionID)
+func instanceNameForEnv(envID string) string {
+	return "litchi-" + shortEnvID(envID)
 }
 
 func sanitizeIdentifier(raw string, maxLen int) string {

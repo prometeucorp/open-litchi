@@ -10,6 +10,7 @@ REPO="prometeucorp/open-litchi"
 VERSION="latest"
 INSTALL_DIR=""
 WITH_NODE=0
+CLI_ONLY=0
 LAUNCH_AGENT=0
 NO_OPEN=0
 LOCAL_ONLY=0
@@ -19,14 +20,17 @@ usage() {
   cat <<'EOF'
 Usage: install.sh [OPTIONS]
 
-Installs the Open Litchi Control Tower (`litchi-server`) from GitHub Releases,
-verifies SHA-256 checksums, and initializes ~/.open-litchi/server.env.
+Installs the Open Litchi Control Tower (`litchi-server`) and thin CLI (`litchi`)
+from GitHub Releases, verifies SHA-256 checksums, and initializes
+~/.open-litchi/server.env.
 
 Options:
   --version <v|latest|edge>  Release tag to install (default: latest; falls back
                              to latest pre-release if no stable release exists)
   --install-dir <dir>        Binary install directory (default: /usr/local/bin
                              if writable, else ~/.local/bin)
+  --cli-only                 Install ONLY the thin `litchi` CLI (ideal for
+                             laptops connecting to a remote Control Tower / Orca)
   --with-node                Also install the `litchi-node` binary
   --launch-agent             (macOS) Install & load ~/Library/LaunchAgents/io.openlitchi.server.plist
   --local-only               Configure LITCHI_LISTEN=127.0.0.1:8090 without an auth token
@@ -70,6 +74,10 @@ parse_args() {
         ;;
       --with-node)
         WITH_NODE=1
+        shift
+        ;;
+      --cli-only)
+        CLI_ONLY=1
         shift
         ;;
       --launch-agent)
@@ -601,6 +609,28 @@ path_contains_dir() {
 }
 
 print_summary() {
+  if [ "$CLI_ONLY" -eq 1 ]; then
+    _cli_cmd="litchi"
+    if ! path_contains_dir "$INSTALL_DIR"; then
+      _cli_cmd="${INSTALL_DIR}/litchi"
+    fi
+    printf '\n'
+    printf '==============================================================================\n'
+    printf '  Open Litchi CLI installed (%s, %s/%s)\n' "$RELEASE_TAG" "$OS" "$ARCH"
+    printf '==============================================================================\n'
+    printf '  CLI bin:  %s/litchi\n' "$INSTALL_DIR"
+    printf '\n'
+    if ! path_contains_dir "$INSTALL_DIR"; then
+      printf '  Add %s to your PATH:\n' "$INSTALL_DIR"
+      printf '    export PATH="%s:$PATH"\n\n' "$INSTALL_DIR"
+    fi
+    printf '  Next steps:\n'
+    printf '    %s login --server https://<your-control-tower> --token-stdin\n' "$_cli_cmd"
+    printf '    %s orca init --project <project-slug>\n' "$_cli_cmd"
+    printf '==============================================================================\n'
+    return 0
+  fi
+
   _listen="$(read_env_value "LITCHI_LISTEN" "$ENV_FILE")"
   _port="$(extract_listen_port "$_listen")"
   _token="$(read_env_value "LITCHI_AUTH_TOKEN" "$ENV_FILE")"
@@ -615,15 +645,18 @@ print_summary() {
   fi
 
   _server_cmd="litchi-server"
+  _cli_cmd="litchi"
   if ! path_contains_dir "$INSTALL_DIR"; then
     _server_cmd="${INSTALL_DIR}/litchi-server"
+    _cli_cmd="${INSTALL_DIR}/litchi"
   fi
 
   printf '\n'
   printf '==============================================================================\n'
   printf '  Open Litchi Control Tower installed (%s, %s/%s)\n' "$RELEASE_TAG" "$OS" "$ARCH"
   printf '==============================================================================\n'
-  printf '  Binary:   %s/litchi-server\n' "$INSTALL_DIR"
+  printf '  Server:   %s/litchi-server\n' "$INSTALL_DIR"
+  printf '  CLI bin:  %s/litchi\n' "$INSTALL_DIR"
   if [ "$WITH_NODE" -eq 1 ]; then
     printf '  Node bin: %s/litchi-node\n' "$INSTALL_DIR"
   fi
@@ -659,7 +692,10 @@ print_summary() {
   fi
 
   printf '\n'
-  printf '  Proximo passo: Abra o Control Tower -> Frota -> + Adicionar Node para cadastrar seu homelab.\n'
+  printf '  Orca Desktop CLI quickstart:\n'
+  printf '    %s login --server %s\n' "$_cli_cmd" "$_local_base"
+  printf '    %s orca init --project <project-slug>\n' "$_cli_cmd"
+  printf '  Add a Linux KVM node from the Control Tower -> Nodes -> + Add Node.\n'
   printf '==============================================================================\n'
 }
 
@@ -679,7 +715,14 @@ main() {
   log "Downloading checksums.txt (${RELEASE_TAG})..."
   curl -fsSL "$CHECKSUMS_URL" -o "$CHECKSUMS_FILE" || die "Failed to download ${CHECKSUMS_URL}"
 
+  if [ "$CLI_ONLY" -eq 1 ]; then
+    download_and_install_binary "litchi"
+    print_summary
+    return 0
+  fi
+
   download_and_install_binary "litchi-server"
+  download_and_install_binary "litchi"
   if [ "$WITH_NODE" -eq 1 ]; then
     download_and_install_binary "litchi-node"
   fi

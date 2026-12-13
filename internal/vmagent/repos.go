@@ -1,0 +1,830 @@
+package vmagent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/prometeucorp/open-litchi/internal/blueprint"
+	"github.com/prometeucorp/open-litchi/internal/protocol"
+)
+
+type trackedRepo struct {
+	Name            string
+	URL             string
+	RelPath         string
+	AbsDir          string
+	DefaultBranch   string
+	Branch          string
+	Ref             string
+	Primary         bool
+	Depth           int
+	ProtectBranches []string
+}
+
+// resolveRepoDir normalizes both workspace-relative ("." or "api") and absolute
+// ("/workspace", "/workspace/api", or "<workspace>/api") RepoSpec.Path values
+// via blueprint.ValidateWorkspaceRelPath and verifies no symlink traversal escapes
+// the workspace root.
+func resolveRepoDir(workspace, rawPath, repoName string) (absDir, relPath string, err error) {
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		p = strings.TrimSpace(repoName)
+	}
+	if p == "" {
+		p = "."
+	}
+	if strings.ContainsRune(p, 0) || strings.ContainsRune(p, '\\') {
+		return "", "", fmt.Errorf("repo path %q contains forbidden characters", rawPath)
+	}
+
+	cleanWS := filepath.Clean(workspace)
+	if strings.HasPrefix(p, "/") {
+		cleanP := filepath.Clean(p)
+		switch {
+		case cleanP == cleanWS || cleanP == blueprint.DefaultWorkspaceRoot:
+			p = "."
+		case strings.HasPrefix(cleanP, cleanWS+string(os.PathSeparator)):
+			p = filepath.ToSlash(strings.TrimPrefix(cleanP, cleanWS+string(os.PathSeparator)))
+		case strings.HasPrefix(cleanP, blueprint.DefaultWorkspaceRoot+"/"):
+			p = strings.TrimPrefix(cleanP, blueprint.DefaultWorkspaceRoot+"/")
+		default:
+			return "", "", fmt.Errorf("repo path %q escapes workspace %q", rawPath, workspace)
+		}
+	}
+
+	relPath, err = blueprint.ValidateWorkspaceRelPath(p, true)
+	if err != nil {
+		return "", "", err
+	}
+	if relPath == "." {
+		absDir = cleanWS
+	} else {
+		absDir = filepath.Join(cleanWS, filepath.FromSlash(relPath))
+	}
+	if err := ensureNoSymlinkEscape(cleanWS, absDir); err != nil {
+		return "", "", err
+	}
+	return absDir, relPath, nil
+}
+
+// normalizeRepoSpecs resolves, validates, checks for path collisions / illegal
+// nesting, and orders RepoSpecs with any umbrella "." repo first.
+func normalizeRepoSpecs(workspace string, specs []protocol.RepoSpec) ([]trackedRepo, error) {
+	if len(specs) == 0 {
+		return nil, nil
+	}
+	out := make([]trackedRepo, 0, len(specs))
+	seenPaths := make(map[string]string, len(specs))
+	var nonDotPaths []string
+
+	for i, spec := range specs {
+		name := strings.TrimSpace(spec.Name)
+		if name == "" {
+			name = fmt.Sprintf("repo-%d", i+1)
+		}
+		absDir, relPath, err := resolveRepoDir(workspace, spec.Path, spec.Name)
+		if err != nil {
+			return nil, fmt.Errorf("repo %q path: %w", name, err)
+		}
+		pathKey := strings.ToLower(relPath)
+		if prev, dup := seenPaths[pathKey]; dup {
+			return nil, fmt.Errorf("repo %q path %q collides with repo %q", name, relPath, prev)
+		}
+		seenPaths[pathKey] = name
+		if relPath != "." {
+			nonDotPaths = append(nonDotPaths, pathKey)
+		}
+		out = append(out, trackedRepo{
+			Name:            name,
+			URL:             strings.TrimSpace(spec.URL),
+			RelPath:         relPath,
+			AbsDir:          absDir,
+			DefaultBranch:   strings.TrimSpace(spec.DefaultBranch),
+			Branch:          strings.TrimSpace(spec.Branch),
+			Ref:             strings.TrimSpace(spec.Ref),
+			Primary:         spec.Primary,
+			Depth:           spec.Depth,
+			ProtectBranches: append([]string(nil), spec.ProtectBranches...),
+		})
+	}
+
+	sort.Strings(nonDotPaths)
+	for i := 0; i < len(nonDotPaths); i++ {
+		for j := i + 1; j < len(nonDotPaths); j++ {
+			if strings.HasPrefix(nonDotPaths[j], nonDotPaths[i]+"/") {
+				return nil, fmt.Errorf("nested repo paths %q and %q are not allowed", nonDotPaths[i], nonDotPaths[j])
+			}
+		}
+	}
+
+	// Ensure umbrella "." repo is processed first so fresh clone never collides with child dirs.
+	ordered := make([]trackedRepo, 0, len(out))
+	for _, r := range out {
+		if r.RelPath == "." {
+			ordered = append(ordered, r)
+		}
+	}
+	for _, r := range out {
+		if r.RelPath != "." {
+			ordered = append(ordered, r)
+		}
+	}
+	return ordered, nil
+}
+
+func blueprintReposToProtocol(bpRepos []blueprint.RepoSpec) []protocol.RepoSpec {
+	if len(bpRepos) == 0 {
+		return nil
+	}
+	out := make([]protocol.RepoSpec, 0, len(bpRepos))
+	for _, r := range bpRepos {
+		out = append(out, protocol.RepoSpec{
+			Name:            r.Name,
+			URL:             r.URL,
+			DefaultBranch:   r.EffectiveBranch(),
+			Ref:             r.Ref,
+			Path:            r.EffectivePath(),
+			Primary:         r.Primary,
+			Depth:           r.Depth,
+			ProtectBranches: append([]string(nil), r.ProtectBranches...),
+		})
+	}
+	return out
+}
+
+func trackedToProtocolRepos(repos []trackedRepo) []protocol.RepoSpec {
+	if len(repos) == 0 {
+		return nil
+	}
+	out := make([]protocol.RepoSpec, 0, len(repos))
+	for _, r := range repos {
+		out = append(out, protocol.RepoSpec{
+			Name:            r.Name,
+			URL:             r.URL,
+			Branch:          r.Branch,
+			DefaultBranch:   r.DefaultBranch,
+			Ref:             r.Ref,
+			Path:            r.RelPath,
+			Primary:         r.Primary,
+			Depth:           r.Depth,
+			ProtectBranches: append([]string(nil), r.ProtectBranches...),
+		})
+	}
+	return out
+}
+
+// setupGitRepo clones or fetches a single repository directly into d.cfg.Workspace
+// and checks out branchName when specified. Kept as a helper for v1 single-repo flows
+// and direct unit tests.
+func (d *Daemon) setupGitRepo(ctx context.Context, repoURL, defaultBranch, branchName, gitToken string) error {
+	spec := trackedRepo{
+		Name:          "workspace",
+		URL:           strings.TrimSpace(repoURL),
+		RelPath:       ".",
+		AbsDir:        filepath.Clean(d.cfg.Workspace),
+		DefaultBranch: strings.TrimSpace(defaultBranch),
+		Branch:        strings.TrimSpace(branchName),
+	}
+	return d.setupRepoAtDir(ctx, spec, "", gitToken, true)
+}
+
+func (d *Daemon) setupRepos(ctx context.Context, repos []trackedRepo, fallbackBranch, gitToken string, isSnapshotBuild bool) error {
+	for _, repo := range repos {
+		// normalizeRepoSpecs guarantees any umbrella "." repo is ordered first, so
+		// clearing repo.AbsDir before a fresh clone never clobbers sibling repos.
+		allowClean := true
+		fb := fallbackBranch
+		if isSnapshotBuild {
+			fb = ""
+		}
+		if err := d.setupRepoAtDir(ctx, repo, fb, gitToken, allowClean); err != nil {
+			return fmt.Errorf("setup repo %q (%s): %w", repo.Name, repo.RelPath, err)
+		}
+	}
+	return nil
+}
+
+func (d *Daemon) setupRepoAtDir(ctx context.Context, repo trackedRepo, fallbackBranch, gitToken string, allowClean bool) error {
+	if err := os.MkdirAll(repo.AbsDir, 0o755); err != nil {
+		return fmt.Errorf("ensure repo dir %q: %w", repo.AbsDir, err)
+	}
+
+	baseEnv := os.Environ()
+	hasValidRepo := false
+	gitDir := filepath.Join(repo.AbsDir, ".git")
+	if _, err := os.Stat(gitDir); err == nil {
+		insideOut, insideErr := runGitInDir(ctx, repo.AbsDir, baseEnv, "rev-parse", "--is-inside-work-tree")
+		_, headErr := runGitInDir(ctx, repo.AbsDir, baseEnv, "rev-parse", "--verify", "HEAD")
+		originOut, originErr := runGitInDir(ctx, repo.AbsDir, baseEnv, "remote", "get-url", "origin")
+		if insideErr == nil && strings.TrimSpace(insideOut) == "true" && headErr == nil {
+			if repo.URL == "" || (originErr == nil && sameGitRepoURL(originOut, repo.URL)) {
+				hasValidRepo = true
+			}
+		}
+	}
+
+	if hasValidRepo {
+		if repo.URL != "" {
+			if out, err := runGitWithAuth(ctx, repo.AbsDir, baseEnv, gitToken, "fetch", "--all"); err != nil {
+				return fmt.Errorf("git fetch failed: %w (%s)", err, strings.TrimSpace(out))
+			}
+		}
+	} else if repo.URL != "" {
+		if allowClean {
+			if err := clearDirContents(repo.AbsDir); err != nil {
+				return fmt.Errorf("prepare dir %q for clone: %w", repo.AbsDir, err)
+			}
+		}
+		defaultBranch := strings.TrimSpace(repo.DefaultBranch)
+		cloneArgs := []string{"clone"}
+		if repo.Depth > 0 {
+			cloneArgs = append(cloneArgs, "--depth", fmt.Sprintf("%d", repo.Depth))
+		}
+		if defaultBranch != "" {
+			withBranch := append(append([]string(nil), cloneArgs...), "--branch", defaultBranch, repo.URL, repo.AbsDir)
+			out, err := runGitWithAuth(ctx, "", baseEnv, gitToken, withBranch...)
+			if err != nil {
+				if allowClean {
+					_ = clearDirContents(repo.AbsDir)
+				}
+				fallbackArgs := append(append([]string(nil), cloneArgs...), repo.URL, repo.AbsDir)
+				out2, err2 := runGitWithAuth(ctx, "", baseEnv, gitToken, fallbackArgs...)
+				if err2 != nil {
+					msg1 := strings.TrimSpace(out)
+					msg2 := strings.TrimSpace(out2)
+					if msg1 == "" || msg1 == msg2 {
+						return fmt.Errorf("git clone failed: %w (%s)", err2, msg2)
+					}
+					return fmt.Errorf("git clone failed: %w (%s / %s)", err2, msg1, msg2)
+				}
+			}
+		} else {
+			args := append(cloneArgs, repo.URL, repo.AbsDir)
+			out, err := runGitWithAuth(ctx, "", baseEnv, gitToken, args...)
+			if err != nil {
+				return fmt.Errorf("git clone failed: %w (%s)", err, strings.TrimSpace(out))
+			}
+		}
+	}
+
+	// Checkout requested ref or working branch if a git repo exists in repo.AbsDir.
+	if _, err := os.Stat(filepath.Join(repo.AbsDir, ".git")); err != nil {
+		return nil
+	}
+
+	targetBranch := strings.TrimSpace(repo.Branch)
+	if targetBranch == "" {
+		targetBranch = strings.TrimSpace(fallbackBranch)
+	}
+	targetRef := strings.TrimSpace(repo.Ref)
+
+	if targetRef != "" {
+		if err := checkoutGitRef(ctx, repo.AbsDir, baseEnv, gitToken, targetRef, targetBranch); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	if targetBranch != "" {
+		if err := checkoutGitBranch(ctx, repo.AbsDir, baseEnv, targetBranch); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkoutGitRef(ctx context.Context, repoDir string, baseEnv []string, gitToken, ref, branch string) error {
+	// Ensure ref is reachable locally; fetch from origin if needed.
+	if _, err := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err != nil {
+		_, _ = runGitWithAuth(ctx, repoDir, baseEnv, gitToken, "fetch", "origin", ref)
+	}
+	if branch != "" {
+		if out, err := runGitInDir(ctx, repoDir, baseEnv, "checkout", "-B", branch, ref); err == nil {
+			return nil
+		} else if out2, err2 := runGitInDir(ctx, repoDir, baseEnv, "checkout", "-B", branch, "FETCH_HEAD"); err2 == nil {
+			return nil
+		} else {
+			return fmt.Errorf("git checkout -B %q %q failed: %w (%s / %s)", branch, ref, err, strings.TrimSpace(out), strings.TrimSpace(out2))
+		}
+	}
+	if out, err := runGitInDir(ctx, repoDir, baseEnv, "checkout", "--detach", ref); err != nil {
+		if out2, err2 := runGitInDir(ctx, repoDir, baseEnv, "checkout", "--detach", "FETCH_HEAD"); err2 != nil {
+			return fmt.Errorf("git checkout --detach %q failed: %w (%s / %s)", ref, err, strings.TrimSpace(out), strings.TrimSpace(out2))
+		}
+	}
+	return nil
+}
+
+func checkoutGitBranch(ctx context.Context, repoDir string, baseEnv []string, branch string) error {
+	// 1. If local branch already exists, switch to it without resetting local commits.
+	if _, err := runGitInDir(ctx, repoDir, baseEnv, "show-ref", "--verify", "--quiet", "refs/heads/"+branch); err == nil {
+		if out, err := runGitInDir(ctx, repoDir, baseEnv, "checkout", branch); err != nil {
+			return fmt.Errorf("git checkout %q failed: %w (%s)", branch, err, strings.TrimSpace(out))
+		}
+		return nil
+	}
+	// 2. If remote branch origin/<branch> exists, create tracking branch from it.
+	if _, err := runGitInDir(ctx, repoDir, baseEnv, "show-ref", "--verify", "--quiet", "refs/remotes/origin/"+branch); err == nil {
+		if out, err := runGitInDir(ctx, repoDir, baseEnv, "checkout", "-B", branch, "origin/"+branch); err != nil {
+			return fmt.Errorf("git checkout -B %q origin/%s failed: %w (%s)", branch, branch, err, strings.TrimSpace(out))
+		}
+		return nil
+	}
+	// 3. Otherwise create a fresh working branch from current HEAD.
+	if out, err := runGitInDir(ctx, repoDir, baseEnv, "checkout", "-B", branch); err != nil {
+		return fmt.Errorf("git checkout -B %q failed: %w (%s)", branch, err, strings.TrimSpace(out))
+	}
+	return nil
+}
+
+// ensureUmbrellaGitRoot initializes a clean local non-bare git repository at
+// /workspace when workspace.orca_root == "workspace" and no repo occupies ".",
+// so Orca Desktop recognizes /workspace as a valid git project root.
+func (d *Daemon) ensureUmbrellaGitRoot(ctx context.Context, repos []trackedRepo) error {
+	for _, r := range repos {
+		if r.RelPath == "." {
+			return nil
+		}
+	}
+	ws := filepath.Clean(d.cfg.Workspace)
+	if _, err := os.Stat(filepath.Join(ws, ".git")); err == nil {
+		return nil
+	}
+
+	env := ensureGitIdentityEnv(ctx, ws, os.Environ())
+	if out, err := runGitInDir(ctx, ws, env, "init", "-b", "main"); err != nil {
+		// Fallback for older git versions without init -b.
+		if out2, err2 := runGitInDir(ctx, ws, env, "init"); err2 != nil {
+			return fmt.Errorf("init umbrella git root: %w (%s / %s)", err2, strings.TrimSpace(out), strings.TrimSpace(out2))
+		}
+	}
+
+	var ignore strings.Builder
+	ignore.WriteString("# Managed by open-litchi umbrella workspace root\n")
+	ignore.WriteString(".env\n.env.*\n")
+	for _, r := range repos {
+		if r.RelPath != "" && r.RelPath != "." {
+			ignore.WriteString(strings.TrimSuffix(r.RelPath, "/") + "/\n")
+		}
+	}
+	gitignorePath := filepath.Join(ws, ".gitignore")
+	if _, err := os.Stat(gitignorePath); errors.Is(err, os.ErrNotExist) {
+		if err := os.WriteFile(gitignorePath, []byte(ignore.String()), 0o644); err != nil {
+			return fmt.Errorf("write umbrella .gitignore: %w", err)
+		}
+	}
+
+	_, _ = runGitInDir(ctx, ws, env, "add", ".gitignore")
+	if _, err := os.Stat(filepath.Join(ws, "litchi.yaml")); err == nil {
+		_, _ = runGitInDir(ctx, ws, env, "add", "litchi.yaml")
+	}
+	if _, err := runGitInDir(ctx, ws, env, "rev-parse", "--verify", "HEAD"); err != nil {
+		if out, err := runGitInDir(ctx, ws, env, "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "chore: initialize litchi workspace root"); err != nil {
+			return fmt.Errorf("commit umbrella git root: %w (%s)", err, strings.TrimSpace(out))
+		}
+	}
+	return nil
+}
+
+// installAllPrePushHooks installs git pre-push guardrails on every tracked repo
+// (and any discovered git repositories inside the workspace).
+func (d *Daemon) installAllPrePushHooks(repos []trackedRepo, baseProtected []string) error {
+	seen := make(map[string]struct{})
+	for _, r := range repos {
+		cleanDir := filepath.Clean(r.AbsDir)
+		seen[cleanDir] = struct{}{}
+		extra := append([]string(nil), baseProtected...)
+		if r.DefaultBranch != "" {
+			extra = append(extra, r.DefaultBranch)
+		}
+		extra = append(extra, r.ProtectBranches...)
+		if err := InstallPrePushHook(cleanDir, extra); err != nil {
+			return fmt.Errorf("install pre-push hook for repo %q: %w", r.Name, err)
+		}
+	}
+	wsClean := filepath.Clean(d.cfg.Workspace)
+	if _, done := seen[wsClean]; !done {
+		if err := InstallPrePushHook(wsClean, baseProtected); err != nil {
+			return fmt.Errorf("install pre-push hook for workspace: %w", err)
+		}
+	}
+	return nil
+}
+
+// resolveTrackedRepos returns the active tracked repositories, falling back to
+// blueprint repos or filesystem discovery when the daemon restarted after reboot.
+func (d *Daemon) resolveTrackedRepos() []trackedRepo {
+	d.mu.Lock()
+	if len(d.trackedRepos) > 0 {
+		cp := append([]trackedRepo(nil), d.trackedRepos...)
+		d.mu.Unlock()
+		return cp
+	}
+	var bp *blueprint.Blueprint
+	if d.blueprint != nil {
+		cp := *d.blueprint
+		bp = &cp
+	}
+	d.mu.Unlock()
+
+	ws := filepath.Clean(d.cfg.Workspace)
+	if bp != nil && bp.IsMultiRepo() {
+		if norm, err := normalizeRepoSpecs(ws, blueprintReposToProtocol(bp.OrderedRepos())); err == nil && len(norm) > 0 {
+			return norm
+		}
+	}
+
+	// Discover child git repos if any exist (multi-repo without in-memory state),
+	// otherwise fall back to single repo at workspace root.
+	var children []trackedRepo
+	if entries, err := os.ReadDir(ws); err == nil {
+		for _, ent := range entries {
+			if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
+				continue
+			}
+			subDir := filepath.Join(ws, ent.Name())
+			if _, sErr := os.Stat(filepath.Join(subDir, ".git")); sErr == nil {
+				children = append(children, trackedRepo{
+					Name:    ent.Name(),
+					RelPath: ent.Name(),
+					AbsDir:  subDir,
+				})
+			}
+		}
+	}
+	if len(children) > 0 {
+		sort.Slice(children, func(i, j int) bool { return children[i].Name < children[j].Name })
+		children[0].Primary = true
+		return children
+	}
+
+	if _, err := os.Stat(filepath.Join(ws, ".git")); err == nil {
+		return []trackedRepo{{
+			Name:    "workspace",
+			RelPath: ".",
+			AbsDir:  ws,
+			Primary: true,
+		}}
+	}
+	return nil
+}
+
+func findTargetRepo(repos []trackedRepo, selector string) (trackedRepo, bool) {
+	sel := strings.TrimSpace(selector)
+	if sel == "" {
+		for _, r := range repos {
+			if r.Primary {
+				return r, true
+			}
+		}
+		if len(repos) > 0 {
+			return repos[0], true
+		}
+		return trackedRepo{}, false
+	}
+	for _, r := range repos {
+		if strings.EqualFold(r.Name, sel) || r.RelPath == sel {
+			return r, true
+		}
+	}
+	return trackedRepo{}, false
+}
+
+func (d *Daemon) collectRepoGitDiff(ctx context.Context, repo trackedRepo, env []string) protocol.RepoGitDiff {
+	out := protocol.RepoGitDiff{
+		Name:         repo.Name,
+		Path:         repo.RelPath,
+		ChangedFiles: []string{},
+	}
+	if _, err := os.Stat(filepath.Join(repo.AbsDir, ".git")); err != nil {
+		return out
+	}
+
+	if branchOut, err := runGitInDir(ctx, repo.AbsDir, env, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+		out.Branch = strings.TrimSpace(branchOut)
+	}
+	diffOut, err := runGitInDir(ctx, repo.AbsDir, env, "diff", "HEAD")
+	if err != nil {
+		diffOut, _ = runGitInDir(ctx, repo.AbsDir, env, "diff")
+	}
+	if len(diffOut) > maxDiffOutputSize {
+		diffOut = diffOut[:maxDiffOutputSize] + "\n... [diff truncated]\n"
+	}
+	out.Diff = diffOut
+
+	fileSet := make(map[string]struct{})
+	namesOut, err := runGitInDir(ctx, repo.AbsDir, env, "diff", "--name-only", "HEAD")
+	if err != nil {
+		namesOut, _ = runGitInDir(ctx, repo.AbsDir, env, "diff", "--name-only")
+	}
+	for _, line := range strings.Split(namesOut, "\n") {
+		if f := strings.TrimSpace(line); f != "" {
+			fileSet[f] = struct{}{}
+		}
+	}
+	if untrackedOut, err := runGitInDir(ctx, repo.AbsDir, env, "ls-files", "--others", "--exclude-standard"); err == nil {
+		for _, line := range strings.Split(untrackedOut, "\n") {
+			if f := strings.TrimSpace(line); f != "" {
+				fileSet[f] = struct{}{}
+			}
+		}
+	}
+
+	files := make([]string, 0, len(fileSet))
+	for f := range fileSet {
+		files = append(files, f)
+	}
+	sort.Strings(files)
+	out.ChangedFiles = files
+	return out
+}
+
+func (d *Daemon) rpcGitDiff(ctx context.Context, raw json.RawMessage) (any, error) {
+	var params protocol.EnvGitDiffParams
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &params); err != nil {
+			return nil, fmt.Errorf("invalid vm.git.diff params: %w", err)
+		}
+	}
+
+	res := protocol.EnvGitDiffResult{
+		ChangedFiles: []string{},
+	}
+
+	repos := d.resolveTrackedRepos()
+	if len(repos) == 0 {
+		if strings.TrimSpace(params.Repo) != "" {
+			return nil, fmt.Errorf("repo %q not found in workspace", params.Repo)
+		}
+		return res, nil
+	}
+
+	env := d.MergedProcessEnv()
+	if strings.TrimSpace(params.Repo) != "" {
+		target, ok := findTargetRepo(repos, params.Repo)
+		if !ok {
+			return nil, fmt.Errorf("repo %q not found in workspace", params.Repo)
+		}
+		rd := d.collectRepoGitDiff(ctx, target, env)
+		res.Repo = rd.Name
+		res.Branch = rd.Branch
+		res.Diff = rd.Diff
+		res.ChangedFiles = rd.ChangedFiles
+		res.Repos = []protocol.RepoGitDiff{rd}
+		return res, nil
+	}
+
+	// Single-repo at "." keeps clean backward-compatible shape.
+	if len(repos) == 1 && repos[0].RelPath == "." {
+		rd := d.collectRepoGitDiff(ctx, repos[0], env)
+		res.Branch = rd.Branch
+		res.Diff = rd.Diff
+		res.ChangedFiles = rd.ChangedFiles
+		res.Repo = rd.Name
+		res.Repos = []protocol.RepoGitDiff{rd}
+		return res, nil
+	}
+
+	// Multi-repo aggregation.
+	var diffBuilder strings.Builder
+	var allFiles []string
+	var repoDiffs []protocol.RepoGitDiff
+
+	primary, _ := findTargetRepo(repos, "")
+	for _, r := range repos {
+		rd := d.collectRepoGitDiff(ctx, r, env)
+		repoDiffs = append(repoDiffs, rd)
+		if r.Name == primary.Name && r.RelPath == primary.RelPath {
+			res.Branch = rd.Branch
+			res.Repo = rd.Name
+		}
+		if rd.Diff != "" {
+			if diffBuilder.Len() > 0 {
+				diffBuilder.WriteByte('\n')
+			}
+			fmt.Fprintf(&diffBuilder, "# repo: %s (%s)\n%s", rd.Name, rd.Path, rd.Diff)
+		}
+		for _, f := range rd.ChangedFiles {
+			if rd.Path != "" && rd.Path != "." {
+				allFiles = append(allFiles, rd.Path+"/"+f)
+			} else {
+				allFiles = append(allFiles, f)
+			}
+		}
+	}
+	sort.Strings(allFiles)
+	aggDiff := diffBuilder.String()
+	if len(aggDiff) > maxDiffOutputSize {
+		aggDiff = aggDiff[:maxDiffOutputSize] + "\n... [diff truncated]\n"
+	}
+	res.Diff = aggDiff
+	res.ChangedFiles = allFiles
+	res.Repos = repoDiffs
+	return res, nil
+}
+
+func (d *Daemon) rpcGitPush(ctx context.Context, raw json.RawMessage) (any, error) {
+	var params protocol.EnvGitPushParams
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &params); err != nil {
+			return nil, fmt.Errorf("invalid vm.git.push params: %w", err)
+		}
+	}
+
+	repos := d.resolveTrackedRepos()
+	targetDir := filepath.Clean(d.cfg.Workspace)
+	targetRepoName := ""
+	var repoProtected []string
+	var repoBranch string
+
+	if len(repos) > 0 {
+		target, ok := findTargetRepo(repos, params.Repo)
+		if !ok {
+			return nil, fmt.Errorf("repo %q not found in workspace", params.Repo)
+		}
+		targetDir = target.AbsDir
+		targetRepoName = target.Name
+		repoBranch = target.Branch
+		if target.DefaultBranch != "" {
+			repoProtected = append(repoProtected, target.DefaultBranch)
+		}
+		repoProtected = append(repoProtected, target.ProtectBranches...)
+	} else if strings.TrimSpace(params.Repo) != "" {
+		return nil, fmt.Errorf("repo %q not found in workspace", params.Repo)
+	}
+
+	d.mu.Lock()
+	token := params.GitToken
+	if token == "" {
+		token = d.gitToken
+	}
+	remoteBranch := strings.TrimSpace(params.RemoteBranch)
+	if remoteBranch == "" {
+		remoteBranch = repoBranch
+	}
+	if remoteBranch == "" {
+		remoteBranch = d.branchName
+	}
+	extraProtected := append(repoProtected, params.ProtectBranches...)
+	protected := d.protectedBranchesLocked(extraProtected)
+	d.mu.Unlock()
+
+	out, err := SafeGitPush(ctx, targetDir, GitPushOptions{
+		RemoteBranch:      remoteBranch,
+		CommitMessage:     params.CommitMessage,
+		GitToken:          token,
+		ProtectedBranches: protected,
+		BaseEnv:           d.MergedProcessEnv(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return protocol.EnvGitPushResult{
+		Repo:      targetRepoName,
+		Branch:    out.Branch,
+		CommitSHA: out.CommitSHA,
+		Pushed:    out.Pushed,
+	}, nil
+}
+
+// verifyCleanSnapshotWorkspace asserts strict Golden Snapshot hygiene across
+// all cloned repositories, workspace files, home directory, and runDir:
+// - zero persisted git tokens in .git/config or ~/.git-credentials
+// - zero secret .env* files in workspace (templates .env.example/.sample/.template allowed)
+// - zero symlinks pointing into runDir or /run/litchi
+// - zero ~/.orca-remote, ~/.ssh/authorized_keys, or runtime CLI credentials
+// - zero runtime secret files in runDir (env.sh, git.token, authorized_keys, runtime/, envfiles/)
+func verifyCleanSnapshotWorkspace(workspace, homeDir, runDir string, repoDirs []string, gitToken string) error {
+	checked := make(map[string]struct{})
+	for _, dir := range repoDirs {
+		cleanDir := filepath.Clean(dir)
+		if _, dup := checked[cleanDir]; dup {
+			continue
+		}
+		checked[cleanDir] = struct{}{}
+		if err := verifyCleanGitCredentials(cleanDir, homeDir, gitToken); err != nil {
+			return err
+		}
+	}
+	wsClean := filepath.Clean(workspace)
+	if _, dup := checked[wsClean]; !dup {
+		if err := verifyCleanGitCredentials(wsClean, homeDir, gitToken); err != nil {
+			return err
+		}
+	}
+
+	cleanRunDir := filepath.Clean(runDir)
+	err := filepath.WalkDir(wsClean, func(p string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		name := entry.Name()
+		if entry.IsDir() && name == ".git" {
+			return filepath.SkipDir
+		}
+
+		// Check symlinks pointing into runDir or /run/litchi.
+		if entry.Type()&os.ModeSymlink != 0 {
+			target, rErr := os.Readlink(p)
+			if rErr == nil {
+				cleanTarget := filepath.Clean(target)
+				if cleanTarget == "/run/litchi" || strings.HasPrefix(cleanTarget, "/run/litchi/") ||
+					(cleanRunDir != "" && cleanRunDir != "." &&
+						(cleanTarget == cleanRunDir || strings.HasPrefix(cleanTarget, cleanRunDir+string(os.PathSeparator)))) {
+					return fmt.Errorf("security check failed: workspace symlink %q points into runtime dir %q", p, target)
+				}
+			}
+		}
+
+		if !entry.IsDir() && isForbiddenSnapshotDotenv(name) {
+			return fmt.Errorf("security check failed: secret env file %q exists in workspace before snapshotting", p)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	if homeDir != "" {
+		forbiddenHome := []struct {
+			rel  string
+			desc string
+		}{
+			{".orca-remote", "~/.orca-remote"},
+			{filepath.Join(".ssh", "authorized_keys"), "~/.ssh/authorized_keys"},
+			{filepath.Join(".claude", ".credentials.json"), "~/.claude/.credentials.json"},
+			{".claude.json", "~/.claude.json"},
+			{filepath.Join(".codex", "auth.json"), "~/.codex/auth.json"},
+			{filepath.Join(".config", "opencode", "auth.json"), "~/.config/opencode/auth.json"},
+		}
+		for _, item := range forbiddenHome {
+			if _, sErr := os.Lstat(filepath.Join(homeDir, item.rel)); sErr == nil {
+				return fmt.Errorf("security check failed: %s exists before snapshotting", item.desc)
+			} else if !errors.Is(sErr, os.ErrNotExist) {
+				return fmt.Errorf("verify snapshot home path %s: %w", item.desc, sErr)
+			}
+		}
+	}
+
+	if cleanRunDir != "" && cleanRunDir != "." {
+		for _, name := range []string{"env.sh", "git.token", "git-askpass.sh", "authorized_keys", "runtime", "envfiles"} {
+			if _, sErr := os.Lstat(filepath.Join(cleanRunDir, name)); sErr == nil {
+				return fmt.Errorf("security check failed: runtime secret path %q exists in %s before snapshotting", name, cleanRunDir)
+			} else if !errors.Is(sErr, os.ErrNotExist) {
+				return fmt.Errorf("verify snapshot runDir %q: %w", name, sErr)
+			}
+		}
+	}
+
+	return nil
+}
+
+func isForbiddenSnapshotDotenv(baseName string) bool {
+	lower := strings.ToLower(baseName)
+	if lower == ".env" {
+		return true
+	}
+	if !strings.HasPrefix(lower, ".env.") {
+		return false
+	}
+	switch lower {
+	case ".env.example", ".env.sample", ".env.template":
+		return false
+	default:
+		return true
+	}
+}
+
+func clearDirContents(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return os.MkdirAll(dir, 0o755)
+		}
+		return err
+	}
+	for _, entry := range entries {
+		if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func sameGitRepoURL(a, b string) bool {
+	return normalizeGitRepoURL(a) == normalizeGitRepoURL(b)
+}
+
+func normalizeGitRepoURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimRight(s, "/")
+	s = strings.TrimSuffix(s, ".git")
+	return s
+}

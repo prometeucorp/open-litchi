@@ -20,7 +20,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/prometeucorp/open-litchi/internal/controlplane"
+	"github.com/prometeucorp/open-litchi/internal/hub"
 	"github.com/prometeucorp/open-litchi/internal/store"
 	"github.com/prometeucorp/open-litchi/internal/version"
 )
@@ -34,6 +34,9 @@ type serverConfig struct {
 	AuthToken           string
 	MasterKey           string
 	PublicURL           string
+	PreviewDomain       string
+	PreviewScheme       string
+	Autonomous          bool
 	GitHubWebhookSecret string
 	AnthropicUpstream   string
 	OpenAIUpstream      string
@@ -63,9 +66,8 @@ func main() {
 	}
 
 	dbPath := filepath.Join(cfg.DataDir, "litchi.db")
-	artifactDir := filepath.Join(cfg.DataDir, "artifacts")
 
-	st, err := store.Open(dbPath, artifactDir)
+	st, err := store.Open(dbPath)
 	if err != nil {
 		log.Fatalf("open store: %v", err)
 	}
@@ -78,21 +80,11 @@ func main() {
 	}
 	initCancel()
 
-	cp := controlplane.New(controlplane.Config{
-		Store:               st,
-		DataDir:             cfg.DataDir,
-		ListenAddr:          cfg.ListenAddr,
-		NodeToken:           cfg.NodeToken,
-		AuthToken:           cfg.AuthToken,
-		MasterKey:           cfg.MasterKey,
-		PublicURL:           cfg.PublicURL,
-		GitHubWebhookSecret: cfg.GitHubWebhookSecret,
-		AnthropicUpstream:   cfg.AnthropicUpstream,
-		OpenAIUpstream:      cfg.OpenAIUpstream,
-		GeminiUpstream:      cfg.GeminiUpstream,
-		EnableLLMProxy:      cfg.EnableLLMProxy,
-	})
-	defer cp.Close()
+	h, err := buildHub(st, cfg)
+	if err != nil {
+		log.Fatalf("initialize server: %v", err)
+	}
+	defer h.Close()
 
 	ln, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
@@ -101,16 +93,18 @@ func main() {
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           cp.Handler(),
+		Handler:           h.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
 	localURL := browserOpenURL(cfg.ListenAddr)
 	log.Printf(
-		"litchi-server %s listening on http://%s (data-dir=%s node-token=%v operator-auth=%v public-url=%v llm-proxy=%v)",
+		"litchi-server %s listening on http://%s (data-dir=%s autonomous=%v preview-domain=%q node-token=%v operator-auth=%v public-url=%v llm-proxy=%v)",
 		version.Version,
 		cfg.ListenAddr,
 		cfg.DataDir,
+		cfg.Autonomous,
+		cfg.PreviewDomain,
 		cfg.NodeToken != "",
 		cfg.AuthToken != "",
 		cfg.PublicURL != "",
@@ -154,13 +148,36 @@ func main() {
 		}
 	case <-sigCtx.Done():
 		log.Printf("litchi-server shutting down...")
-		_ = cp.Close()
+		_ = h.Close()
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer shutCancel()
 		if err := httpSrv.Shutdown(shutCtx); err != nil {
 			log.Printf("http shutdown error: %v", err)
 		}
 	}
+}
+
+func buildHub(st *store.Store, cfg serverConfig) (*hub.Hub, error) {
+	if cfg.Autonomous && !autonomousCompiledIn {
+		return nil, errors.New("autonomous mode is disabled in coreonly builds (rebuild without -tags coreonly or pass --autonomous=false)")
+	}
+	h := hub.New(hub.Config{
+		Store:             st,
+		DataDir:           cfg.DataDir,
+		ListenAddr:        cfg.ListenAddr,
+		NodeToken:         cfg.NodeToken,
+		AuthToken:         cfg.AuthToken,
+		MasterKey:         cfg.MasterKey,
+		PublicURL:         cfg.PublicURL,
+		PreviewDomain:     cfg.PreviewDomain,
+		PreviewScheme:     cfg.PreviewScheme,
+		AutonomousEnabled: cfg.Autonomous,
+	})
+	if err := attachAutonomousServer(h, cfg); err != nil {
+		_ = h.Close()
+		return nil, err
+	}
+	return h, nil
 }
 
 func parseServerConfig(
@@ -175,19 +192,22 @@ func parseServerConfig(
 	}
 
 	showVersion := fs.Bool("version", false, "Print version information and exit")
-	showLoginURL := fs.Bool("login-url", false, "Print a one-click auto-login Control Tower URL and exit")
+	showLoginURL := fs.Bool("login-url", false, "Print a one-click auto-login Web UI URL and exit")
 	listenAddr := fs.String("listen", "127.0.0.1:8090", "HTTP listen address")
 	dataDir := fs.String("data-dir", "", "Directory for SQLite database, master key, server.env, and artifacts (default ~/.open-litchi)")
 	nodeToken := fs.String("node-token", "", "Shared bearer token required by litchi-node tunnels")
 	authToken := fs.String("auth-token", "", "Optional bearer/cookie token protecting operator API and proxies")
 	masterKey := fs.String("master-key", "", "Optional 32-byte AES-256-GCM master key (hex or base64; auto-generated in <data-dir>/master.key if omitted)")
-	publicURL := fs.String("public-url", "", "Optional public base URL for notification deep links (e.g. https://vps.tailnet.ts.net:8448)")
+	publicURL := fs.String("public-url", "", "Optional public base URL for notification deep links and preview auth redirects (e.g. https://vps.tailnet.ts.net:8448)")
+	previewDomain := fs.String("preview-domain", "", "Optional wildcard Review App preview domain (e.g. preview.litchi.dev)")
+	previewScheme := fs.String("preview-scheme", "", "Optional preview URL scheme: http or https (inferred from --public-url if omitted)")
+	autonomous := fs.Bool("autonomous", autonomousCompiledIn, "Enable Layer 2 Autonomous Runner (AgentRuns, Automations, Notifications, LLM Proxy)")
 	githubWebhookSecret := fs.String("github-webhook-secret", "", "Optional HMAC-SHA256 secret for POST /api/v1/webhooks/github")
 	anthropicUpstream := fs.String("anthropic-upstream", "", "Optional Anthropic API upstream base URL for the LLM proxy")
 	openaiUpstream := fs.String("openai-upstream", "", "Optional OpenAI API upstream base URL for the LLM proxy")
 	geminiUpstream := fs.String("gemini-upstream", "", "Optional Gemini API upstream base URL for the LLM proxy")
-	enableLLMProxy := fs.Bool("enable-llm-proxy", false, "Enable the built-in LLM API proxy for all sessions")
-	openBrowser := fs.Bool("open", false, "Open Control Tower URL in the default browser on startup")
+	enableLLMProxy := fs.Bool("enable-llm-proxy", false, "Enable the built-in LLM API proxy for environments and runs")
+	openBrowser := fs.Bool("open", false, "Open Web UI URL in the default browser on startup")
 
 	if err := fs.Parse(args); err != nil {
 		return serverConfig{}, err
@@ -228,6 +248,9 @@ func parseServerConfig(
 		AuthToken:           getEnvWith(lookupEnv, "LITCHI_AUTH_TOKEN"),
 		MasterKey:           getEnvWith(lookupEnv, "LITCHI_MASTER_KEY"),
 		PublicURL:           getEnvWith(lookupEnv, "LITCHI_PUBLIC_URL"),
+		PreviewDomain:       getEnvWith(lookupEnv, "LITCHI_PREVIEW_DOMAIN"),
+		PreviewScheme:       getEnvWith(lookupEnv, "LITCHI_PREVIEW_SCHEME"),
+		Autonomous:          envBoolOrDefaultWith(lookupEnv, "LITCHI_AUTONOMOUS", autonomousCompiledIn),
 		GitHubWebhookSecret: getEnvWith(lookupEnv, "LITCHI_GITHUB_WEBHOOK_SECRET"),
 		AnthropicUpstream:   getEnvWith(lookupEnv, "LITCHI_ANTHROPIC_UPSTREAM"),
 		OpenAIUpstream:      getEnvWith(lookupEnv, "LITCHI_OPENAI_UPSTREAM"),
@@ -251,6 +274,15 @@ func parseServerConfig(
 	if visited["public-url"] {
 		cfg.PublicURL = *publicURL
 	}
+	if visited["preview-domain"] {
+		cfg.PreviewDomain = *previewDomain
+	}
+	if visited["preview-scheme"] {
+		cfg.PreviewScheme = *previewScheme
+	}
+	if visited["autonomous"] {
+		cfg.Autonomous = *autonomous
+	}
 	if visited["github-webhook-secret"] {
 		cfg.GitHubWebhookSecret = *githubWebhookSecret
 	}
@@ -268,6 +300,10 @@ func parseServerConfig(
 	}
 	if visited["open"] {
 		cfg.OpenBrowser = *openBrowser
+	}
+
+	if cfg.Autonomous && !autonomousCompiledIn {
+		return serverConfig{}, errors.New("autonomous mode is disabled in coreonly builds (rebuild without -tags coreonly or pass --autonomous=false)")
 	}
 
 	return cfg, nil
@@ -510,7 +546,20 @@ func envBool(key string) bool {
 }
 
 func envBoolWith(lookup func(string) (string, bool), key string) bool {
-	v, _ := lookup(key)
-	v = strings.ToLower(strings.TrimSpace(v))
-	return v == "1" || v == "true" || v == "yes"
+	return envBoolOrDefaultWith(lookup, key, false)
+}
+
+func envBoolOrDefaultWith(lookup func(string) (string, bool), key string, fallback bool) bool {
+	v, ok := lookup(key)
+	if !ok || strings.TrimSpace(v) == "" {
+		return fallback
+	}
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
 }

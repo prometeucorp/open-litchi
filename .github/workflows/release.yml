@@ -151,17 +151,25 @@ jobs:
           cd packages/web
           npm ci
           npm run typecheck
+          npx tsc -p tsconfig.hub.json --noEmit
+          npm run check:boundaries
           npm run build
+          npm run check:boundaries -- --check-dist
           cd ../..
-          mkdir -p internal/controlplane/webui/dist
-          rm -rf internal/controlplane/webui/dist/*
-          cp -R packages/web/dist/* internal/controlplane/webui/dist/
-          touch internal/controlplane/webui/dist/.gitkeep
+          mkdir -p internal/hub/webui/dist
+          rm -rf internal/hub/webui/dist/*
+          cp -R packages/web/dist/* internal/hub/webui/dist/
+          touch internal/hub/webui/dist/.gitkeep
 
       - name: Run Go vet and race tests
         run: |
           go vet ./...
+          go vet -tags coreonly ./cmd/litchi-server ./cmd/litchi-node ./cmd/litchi-vm-agent
           go test -race -count=1 ./...
+          go build -tags coreonly -o /dev/null ./cmd/litchi-server
+          go build -tags coreonly -o /dev/null ./cmd/litchi-node
+          go build -tags coreonly -o /dev/null ./cmd/litchi-vm-agent
+          go build -o /dev/null ./cmd/litchi
 
       - name: Validate shell scripts and embedded installer sync
         run: |

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/prometeucorp/open-litchi/internal/protocol"
+	"github.com/prometeucorp/open-litchi/internal/sandbox"
 	"github.com/prometeucorp/open-litchi/internal/version"
 )
 
@@ -40,7 +41,7 @@ const (
 
 var (
 	validReleaseTagRe        = regexp.MustCompile(`^[A-Za-z0-9._\-]+$`)
-	errBaseImageImportFailed = errors.New("incus image import failed")
+	errBaseImageImportFailed = errors.New("base image import failed")
 )
 
 // SelfUpdateHooks configures endpoints and filesystem/process hooks for node
@@ -56,8 +57,8 @@ type SelfUpdateHooks struct {
 	RestartFunc               func()
 	HTTPClient                *http.Client
 	BuildBaseScript           string
-	IncusBin                  string
 	BaseImageCheckFn          func(ctx context.Context, alias string) bool
+	BaseImageImportFn         func(ctx context.Context, tarPath, alias string) error
 	BaseImageVersionFile      string
 	ProgressHeartbeatInterval time.Duration
 	OnHeartbeat               func(protocol.NodeCapabilities)
@@ -95,9 +96,6 @@ func (d *Daemon) effectiveUpdateHooks() SelfUpdateHooks {
 	}
 	if h.BuildBaseScript == "" {
 		h.BuildBaseScript = defaultBuildBaseScript
-	}
-	if h.IncusBin == "" {
-		h.IncusBin = "incus"
 	}
 	if h.ProgressHeartbeatInterval <= 0 {
 		h.ProgressHeartbeatInterval = defaultProgressHeartbeatEvery
@@ -360,11 +358,17 @@ func (d *Daemon) handleUpdateBaseImage(ctx context.Context, rawParams json.RawMe
 		}
 	}
 
-	if d.cfg.Driver != nil && d.cfg.Driver.Name() == "mock" {
+	hooks := d.effectiveUpdateHooks()
+	_, hasImgMgr := d.cfg.Driver.(sandbox.ImageManager)
+	if !hasImgMgr && hooks.BaseImageImportFn == nil {
 		d.invalidateBaseImageCache()
+		driverName := "driver"
+		if d.cfg.Driver != nil {
+			driverName = d.cfg.Driver.Name()
+		}
 		return &protocol.NodeActionResponse{
 			OK:      true,
-			Message: "Mock driver base image is already ready",
+			Message: fmt.Sprintf("Driver %s manages base images externally; no local import required", driverName),
 		}, nil
 	}
 
@@ -552,12 +556,18 @@ func (d *Daemon) tryImportPrebuiltBaseImage(ctx context.Context, hooks SelfUpdat
 	}
 
 	d.setBaseImagePhase("importing", 100, downloaded, total)
-	// Best-effort remove existing alias before importing updated base image.
-	_ = exec.CommandContext(ctx, hooks.IncusBin, "image", "alias", "delete", alias).Run()
-
-	importOut, err := exec.CommandContext(ctx, hooks.IncusBin, "image", "import", imgPath, "--alias", alias).CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("%w: %v (%s)", errBaseImageImportFailed, err, tailString(string(importOut), 300))
+	if hooks.BaseImageImportFn != nil {
+		if err := hooks.BaseImageImportFn(ctx, imgPath, alias); err != nil {
+			return "", fmt.Errorf("%w: %v", errBaseImageImportFailed, err)
+		}
+		return tag, nil
+	}
+	im, ok := d.cfg.Driver.(sandbox.ImageManager)
+	if !ok {
+		return "", fmt.Errorf("%w: %v", errBaseImageImportFailed, sandbox.ErrUnsupported)
+	}
+	if err := im.ImportBaseImage(ctx, imgPath, alias); err != nil {
+		return "", fmt.Errorf("%w: %v", errBaseImageImportFailed, err)
 	}
 	return tag, nil
 }
@@ -577,7 +587,7 @@ func (d *Daemon) sendImmediateHeartbeat() {
 	if srvRPC == nil {
 		return
 	}
-	_ = srvRPC.Notify("server.node.heartbeat", protocol.NodeHeartbeatParams{
+	_ = srvRPC.Notify(protocol.RPCServerNodeHeartbeat, protocol.NodeHeartbeatParams{
 		NodeID:       d.cfg.NodeID,
 		Capabilities: caps,
 		Timestamp:    time.Now().UTC(),

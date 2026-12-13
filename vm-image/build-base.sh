@@ -22,9 +22,9 @@ usage() {
 Usage: build-base.sh [OPTIONS]
 
 Build and publish an Open Litchi base image in Incus (Ubuntu 24.04 + Docker CE +
-Node.js 24 + Xvfb/Openbox/x11vnc + Playwright/Chromium + Claude Code CLI +
-Google Antigravity CLI (agy) + litchi-vm-agent + litchi-mcp). Never bakes
-secrets, API keys, or OAuth tokens.
+Node.js 24 + loopback-only OpenSSH + lazy-start Xvfb/Openbox/x11vnc/Playwright +
+Claude Code CLI + Google Antigravity CLI (agy) + litchi-vm-agent + litchi-mcp).
+Never bakes secrets, API keys, SSH keys, or OAuth tokens.
 
 Options:
   --mode vm|container        Instance runtime mode (default: vm)
@@ -127,7 +127,7 @@ command -v incus >/dev/null 2>&1 || die "'incus' CLI not found in PATH"
 [[ -f "${MCP_DIR}/package.json" ]] || die "${MCP_DIR}/package.json not found"
 [[ -f "${MCP_DIR}/dist/index.js" ]] || die "${MCP_DIR}/dist/index.js not found (run 'make mcp' first)"
 
-for unit in litchi-xvfb.service litchi-vnc.service litchi-browser.service litchi-vm-agent.service; do
+for unit in litchi-xvfb.service litchi-vnc.service litchi-browser.service litchi-vm-agent.service ssh-10-litchi.conf; do
   [[ -f "${SYSTEMD_DIR}/${unit}" ]] || die "Missing systemd unit: ${SYSTEMD_DIR}/${unit}"
 done
 
@@ -219,6 +219,8 @@ apt-get install -y --no-install-recommends \
   ripgrep \
   unzip \
   openssh-client \
+  openssh-server \
+  iproute2 \
   build-essential \
   python3 \
   python3-pip \
@@ -282,8 +284,145 @@ export PLAYWRIGHT_BROWSERS_PATH=/opt/litchi/ms-playwright
 export LITCHI_BROWSER_CDP_URL=http://127.0.0.1:9222
 export AGY_CLI_DISABLE_AUTO_UPDATE=true
 export PATH="/home/litchi/.local/bin:$PATH"
+if [ -r /run/litchi/env.sh ]; then
+  . /run/litchi/env.sh
+fi
 PROFILE
 chmod 0644 /etc/profile.d/litchi.sh
+
+# Advisory MOTD banner when an interactive SSH/PTY login connects while an
+# autonomous run holds an exclusive lease on /workspace.
+cat >/etc/profile.d/litchi-motd.sh <<'MOTD'
+if [ -t 1 ] && [ -r /run/litchi/lease.json ] && command -v jq >/dev/null 2>&1; then
+  _litchi_mode="$(jq -r '.mode // empty' /run/litchi/lease.json 2>/dev/null || true)"
+  _litchi_owner="$(jq -r '.owner_type // empty' /run/litchi/lease.json 2>/dev/null || true)"
+  _litchi_id="$(jq -r '.owner_id // empty' /run/litchi/lease.json 2>/dev/null || true)"
+  if [ "$_litchi_mode" = "exclusive" ] && [ -n "$_litchi_owner" ]; then
+    printf '\n[open-litchi] NOTE: An active %s lease (%s) currently owns /workspace.\n\n' "$_litchi_owner" "${_litchi_id:-active}"
+  fi
+  unset _litchi_mode _litchi_owner _litchi_id
+fi
+MOTD
+chmod 0644 /etc/profile.d/litchi-motd.sh
+
+# Ensure /home/litchi/.bashrc sources runtime tmpfs env BEFORE Ubuntu's
+# non-interactive early-return guard so both interactive and non-interactive
+# SSH bash shells receive Vault/runtime ENVs.
+touch /home/litchi/.bashrc
+if ! grep -q "OPEN_LITCHI_RUNTIME_ENV" /home/litchi/.bashrc; then
+  tmp_bashrc="$(mktemp)"
+  cat >"$tmp_bashrc" <<'BASHRC_HEAD'
+# BEGIN OPEN_LITCHI_RUNTIME_ENV
+if [ -r /run/litchi/env.sh ]; then
+  . /run/litchi/env.sh
+fi
+# END OPEN_LITCHI_RUNTIME_ENV
+
+BASHRC_HEAD
+  cat /home/litchi/.bashrc >>"$tmp_bashrc"
+  mv "$tmp_bashrc" /home/litchi/.bashrc
+  chown litchi:litchi /home/litchi/.bashrc
+  chmod 0644 /home/litchi/.bashrc
+fi
+
+# Prevent cloud-init from generating persistent /etc/ssh/ssh_host_* keys or
+# enabling PasswordAuthentication on fresh VM clones after `cloud-init clean`.
+mkdir -p /etc/cloud/cloud.cfg.d
+cat >/etc/cloud/cloud.cfg.d/99-litchi-ssh.cfg <<'CLOUD_SSH'
+ssh_pwauth: false
+ssh_deletekeys: false
+ssh_genkeytypes: []
+disable_root: true
+CLOUD_SSH
+chmod 0644 /etc/cloud/cloud.cfg.d/99-litchi-ssh.cfg
+
+# Harden OpenSSH: bind strictly to 127.0.0.1:22, unprivileged litchi user only,
+# pubkey-only with RAM-only tmpfs host key & authorized_keys, internal-sftp, and
+# BASH_ENV=/run/litchi/env.sh for non-interactive SSH execs (Orca / ~/.orca-remote).
+# Remove Ubuntu cloud-init drop-ins (first-match-wins could otherwise override
+# PasswordAuthentication) and comment out conflicting directives in main sshd_config
+# (OpenSSH rejects duplicate `Subsystem sftp` and treats `ListenAddress`/`HostKey` additively).
+rm -f /etc/ssh/sshd_config.d/50-cloud-init.conf /etc/ssh/sshd_config.d/60-cloudimg-settings.conf
+if [[ -f /etc/ssh/sshd_config ]]; then
+  sed -i -E \
+    -e 's/^[[:space:]]*Subsystem[[:space:]]+sftp/# Subsystem sftp (managed by 99-litchi.conf)/I' \
+    -e 's/^[[:space:]]*ListenAddress[[:space:]]+/# ListenAddress (managed by 99-litchi.conf) /I' \
+    -e 's/^[[:space:]]*Port[[:space:]]+/# Port (managed by 99-litchi.conf) /I' \
+    -e 's/^[[:space:]]*HostKey[[:space:]]+/# HostKey (managed by 99-litchi.conf) /I' \
+    /etc/ssh/sshd_config
+fi
+mkdir -p /etc/ssh/sshd_config.d
+cat >/etc/ssh/sshd_config.d/99-litchi.conf <<'SSHD'
+ListenAddress 127.0.0.1
+Port 22
+AddressFamily inet
+HostKey /run/litchi-ssh/ssh_host_ed25519_key
+PermitRootLogin no
+AllowUsers litchi
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+ChallengeResponseAuthentication no
+PubkeyAuthentication yes
+AuthenticationMethods publickey
+AuthorizedKeysFile /run/litchi/authorized_keys
+StrictModes yes
+AllowTcpForwarding local
+GatewayPorts no
+X11Forwarding no
+PermitTunnel no
+AllowAgentForwarding yes
+Subsystem sftp internal-sftp
+SetEnv BASH_ENV=/run/litchi/env.sh
+AcceptEnv LANG LC_*
+ClientAliveInterval 30
+ClientAliveCountMax 6
+UsePAM yes
+SSHD
+chmod 0644 /etc/ssh/sshd_config.d/99-litchi.conf
+
+# Pre-create /tmp/.X11-unix (1777) via tmpfiles.d (0 bytes RAM, no sudo needed)
+# so unprivileged L2 vmrunner (User=litchi) can lazy-start Xvfb/Openbox/x11vnc/Chromium
+# on demand without keeping display daemons running at boot in pure-Hub VMs.
+cat >/etc/tmpfiles.d/litchi-x11.conf <<'TMPFILES'
+d /tmp/.X11-unix 1777 root root -
+TMPFILES
+chmod 0644 /etc/tmpfiles.d/litchi-x11.conf
+
+# Unprivileged idempotent display launcher invoked by L2 vmrunner on demand.
+cat >/usr/local/bin/litchi-display-start <<'DISPLAY_START'
+#!/usr/bin/env bash
+set -euo pipefail
+
+export DISPLAY="${DISPLAY:-:99}"
+export HOME="${HOME:-/home/litchi}"
+
+mkdir -p /tmp/.X11-unix 2>/dev/null || true
+
+if [[ ! -S /tmp/.X11-unix/X99 ]]; then
+  rm -f /tmp/.X99-lock /tmp/.X11-unix/X99 2>/dev/null || true
+  nohup /usr/bin/Xvfb :99 -screen 0 1280x800x24 -nolisten tcp -ac >/tmp/litchi-xvfb.log 2>&1 </dev/null &
+  for _ in $(seq 1 50); do
+    [[ -S /tmp/.X11-unix/X99 ]] && break
+    sleep 0.1
+  done
+  [[ -S /tmp/.X11-unix/X99 ]] || { echo "Xvfb :99 failed to start" >&2; exit 1; }
+fi
+
+if ! pgrep -u "$(id -u)" -x openbox >/dev/null 2>&1; then
+  nohup /usr/bin/openbox >/tmp/litchi-openbox.log 2>&1 </dev/null &
+fi
+
+if ! pgrep -u "$(id -u)" -x x11vnc >/dev/null 2>&1; then
+  nohup /usr/bin/x11vnc -display :99 -localhost -rfbport 5900 -nopw -forever -shared >/tmp/litchi-vnc.log 2>&1 </dev/null &
+  for _ in $(seq 1 50); do
+    if ss -tlnH '( sport = :5900 )' 2>/dev/null | grep -q '127\.0\.0\.1:5900'; then
+      break
+    fi
+    sleep 0.1
+  done
+fi
+DISPLAY_START
+chmod 0755 /usr/local/bin/litchi-display-start
 
 # Configure Openbox for borderless-maximized Chromium at 1280x800 while preserving default bindings
 mkdir -p /home/litchi/.config/openbox
@@ -374,14 +513,57 @@ npx --prefix /opt/litchi/litchi-mcp playwright install --with-deps chromium
 chown -R litchi:litchi /opt/litchi /workspace
 EOF
 
-log "Installing and enabling systemd services..."
+log "Installing and enabling systemd services (loopback SSH enabled; Xvfb/VNC/Browser lazy-started by L2)..."
 for unit in litchi-xvfb.service litchi-vnc.service litchi-browser.service litchi-vm-agent.service; do
   incus file push --mode 0644 --uid 0 --gid 0 "${SYSTEMD_DIR}/${unit}" "${BUILDER}/etc/systemd/system/${unit}"
 done
+incus exec "$BUILDER" -- mkdir -p /etc/systemd/system/ssh.service.d </dev/null
+incus file push --mode 0644 --uid 0 --gid 0 "${SYSTEMD_DIR}/ssh-10-litchi.conf" "${BUILDER}/etc/systemd/system/ssh.service.d/10-litchi.conf"
 
 incus exec "$BUILDER" -- bash -euo pipefail <<'EOF'
 systemctl daemon-reload
-systemctl enable docker.service litchi-xvfb.service litchi-vnc.service litchi-browser.service litchi-vm-agent.service
+# Disable & mask Ubuntu 24.04 ssh.socket (which overrides ListenAddress with [::]:22)
+# and disable display/browser units at boot so pure-Hub/Orca VMs save ~350-500 MB RAM.
+systemctl disable --now ssh.socket litchi-xvfb.service litchi-vnc.service litchi-browser.service 2>/dev/null || true
+systemctl mask ssh.socket
+systemctl enable docker.service ssh.service litchi-vm-agent.service
+
+# Live self-test: verify ssh.service generates tmpfs host key cleanly with zero
+# disk host keys and binds STRICTLY to 127.0.0.1:22 (never 0.0.0.0:22 or [::]:22).
+rm -f /etc/ssh/ssh_host_*
+systemctl restart ssh.service
+[[ -f /run/litchi-ssh/ssh_host_ed25519_key && -f /run/litchi-ssh/ssh_host_ed25519_key.pub ]] || {
+  echo "ssh.service failed to generate tmpfs host key in /run/litchi-ssh" >&2
+  exit 1
+}
+ssh_listeners="$(ss -tlnH '( sport = :22 )' | awk '{print $4}')"
+echo "Verified sshd listeners: ${ssh_listeners}"
+if ! printf '%s\n' "$ssh_listeners" | grep -qx '127\.0\.0\.1:22'; then
+  echo "Expected sshd listening on 127.0.0.1:22, got: ${ssh_listeners}" >&2
+  exit 1
+fi
+if printf '%s\n' "$ssh_listeners" | grep -qv '^127\.0\.0\.1:22$'; then
+  echo "Refusing to publish: sshd bound non-loopback address: ${ssh_listeners}" >&2
+  exit 1
+fi
+sshd_effective="$(sshd -T)"
+for expected_opt in \
+  "passwordauthentication no" \
+  "permitrootlogin no" \
+  "allowusers litchi" \
+  "authorizedkeysfile /run/litchi/authorized_keys"; do
+  if ! printf '%s\n' "$sshd_effective" | grep -iqx "$expected_opt"; then
+    echo "Refusing to publish: effective sshd config missing '${expected_opt}'" >&2
+    exit 1
+  fi
+done
+
+for lazy_unit in litchi-xvfb.service litchi-vnc.service litchi-browser.service; do
+  if systemctl is-enabled "$lazy_unit" >/dev/null 2>&1; then
+    echo "Refusing to publish: ${lazy_unit} must remain disabled for lazy-start" >&2
+    exit 1
+  fi
+done
 EOF
 
 log "Cleaning caches, resetting machine-id, and verifying zero secrets are baked..."
@@ -389,7 +571,7 @@ incus exec "$BUILDER" -- bash -euo pipefail <<'EOF'
 export DEBIAN_FRONTEND=noninteractive
 
 # Stop runtime services cleanly before sealing
-systemctl stop litchi-vm-agent.service litchi-browser.service litchi-vnc.service litchi-xvfb.service docker.service docker.socket 2>/dev/null || true
+systemctl stop ssh.service litchi-vm-agent.service litchi-browser.service litchi-vnc.service litchi-xvfb.service docker.service docker.socket 2>/dev/null || true
 
 # Clean apt, npm, and temp caches
 apt-get autoremove -y
@@ -398,8 +580,9 @@ rm -rf /var/lib/apt/lists/*
 rm -rf /root/.npm /home/litchi/.npm /root/.cache /home/litchi/.cache
 find /tmp /var/tmp -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
 
-# Scrub any auth, credentials, SSH keys, browser profile, or shell history (NEVER bake secrets!)
+# Scrub any auth, credentials, SSH keys, Orca remote artifacts, browser profile, or shell history (NEVER bake secrets!)
 rm -rf \
+  /run/litchi /run/litchi-ssh \
   /root/.claude /root/.claude.json \
   /home/litchi/.claude /home/litchi/.claude.json \
   /root/.codex /home/litchi/.codex \
@@ -410,14 +593,15 @@ rm -rf \
   /root/.config/gcloud /home/litchi/.config/gcloud \
   /root/.cache/antigravity /home/litchi/.cache/antigravity \
   /root/.litchi-chrome-profile /home/litchi/.litchi-chrome-profile \
+  /root/.orca-remote /home/litchi/.orca-remote \
   /root/.ssh /home/litchi/.ssh /etc/ssh/ssh_host_* \
   /root/.aws /home/litchi/.aws \
   /root/.config/gh /home/litchi/.config/gh \
   /root/.netrc /home/litchi/.netrc \
   /root/.bash_history /home/litchi/.bash_history \
-  /workspace/.env /workspace/.env.*
+  /workspace/.env /workspace/.env.* /workspace/*/.env /workspace/*/.env.*
 
-# Guard: verify zero CLI/SSH/cloud/browser secret artifacts remain
+# Guard: verify zero CLI/SSH/Orca/cloud/browser secret artifacts remain
 for forbidden in \
   /root/.claude /root/.claude.json \
   /home/litchi/.claude /home/litchi/.claude.json \
@@ -426,12 +610,23 @@ for forbidden in \
   /root/.config/antigravity /home/litchi/.config/antigravity \
   /root/.config/gcloud /home/litchi/.config/gcloud \
   /home/litchi/.litchi-chrome-profile \
-  /root/.netrc /home/litchi/.netrc; do
-  if [[ -e "$forbidden" ]]; then
-    echo "Refusing to publish: forbidden secret path still exists: ${forbidden}" >&2
+  /root/.orca-remote /home/litchi/.orca-remote \
+  /root/.ssh/authorized_keys /home/litchi/.ssh/authorized_keys \
+  /root/.netrc /home/litchi/.netrc \
+  /workspace/.env; do
+  if [[ -e "$forbidden" || -L "$forbidden" ]]; then
+    echo "Refusing to publish: forbidden secret/runtime path still exists: ${forbidden}" >&2
     exit 1
   fi
 done
+if compgen -G "/etc/ssh/ssh_host_*" >/dev/null; then
+  echo "Refusing to publish: persisted SSH host keys exist in /etc/ssh/" >&2
+  exit 1
+fi
+if compgen -G "/workspace/.env.*" >/dev/null || compgen -G "/workspace/*/.env" >/dev/null || compgen -G "/workspace/*/.env.*" >/dev/null; then
+  echo "Refusing to publish: workspace .env files exist" >&2
+  exit 1
+fi
 
 # Reset machine-id and cloud-init so every cloned VM gets a unique identity
 truncate -s 0 /etc/machine-id
@@ -456,7 +651,7 @@ log "Publishing image as alias '${ALIAS}'..."
 incus publish "$BUILDER" \
   --alias "$ALIAS" \
   --reuse \
-  description="Open Litchi base image (${MODE}, Ubuntu 24.04 + Docker + Node 24 + Playwright/Xvfb + Claude Code + Antigravity CLI (agy) + litchi-vm-agent)"
+  description="Open Litchi base image (${MODE}, Ubuntu 24.04 + Docker + Node 24 + Loopback SSH + Lazy Playwright/Xvfb + Claude Code + Antigravity CLI (agy) + litchi-vm-agent)"
 
 BUILD_SUCCEEDED=1
 log "Deleting temporary builder instance '${BUILDER}'..."

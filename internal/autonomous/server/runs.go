@@ -1,0 +1,1817 @@
+package server
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/coder/websocket"
+	"github.com/google/uuid"
+	autoblueprint "github.com/prometeucorp/open-litchi/internal/autonomous/blueprint"
+	autoproto "github.com/prometeucorp/open-litchi/internal/autonomous/protocol"
+	autostore "github.com/prometeucorp/open-litchi/internal/autonomous/store"
+	corebp "github.com/prometeucorp/open-litchi/internal/blueprint"
+	"github.com/prometeucorp/open-litchi/internal/hub"
+	l1proto "github.com/prometeucorp/open-litchi/internal/protocol"
+	"github.com/prometeucorp/open-litchi/internal/sanitize"
+	l1store "github.com/prometeucorp/open-litchi/internal/store"
+)
+
+const (
+	runStartTimeout    = 5 * time.Minute
+	runNodeCallTimeout = 30 * time.Second
+	runEnvWaitTimeout  = 10 * time.Minute
+	defaultRunLeaseTTL = 2 * time.Hour
+	agyAuthReqPrefix   = "agy-auth-"
+)
+
+type CreateRunRequest struct {
+	// Mode A: Attach to an existing Layer 1 Hub Environment.
+	EnvironmentID     string `json:"environment_id"`
+	ForceAcquireLease bool   `json:"force_acquire_lease"`
+
+	// Mode B: Inline Layer 1 Environment creation parameters.
+	ProjectID       string                    `json:"project_id"`
+	ProjectSlug     string                    `json:"project_slug"`
+	NodeID          string                    `json:"node_id"`
+	Provider        string                    `json:"provider"`
+	Region          string                    `json:"region"`
+	Repos           []l1store.EnvironmentRepo `json:"repos"`
+	RepoURL         string                    `json:"repo_url"`
+	DefaultBranch   string                    `json:"default_branch"`
+	BranchOverrides map[string]string         `json:"branch_overrides"`
+	RuntimeType     string                    `json:"runtime_type"`
+	VCPU            int                       `json:"vcpu"`
+	MemoryMB        int                       `json:"memory_mb"`
+	DiskGB          int                       `json:"disk_gb"`
+	BlueprintYAML   string                    `json:"blueprint_yaml"`
+	Env             map[string]string         `json:"env"`
+	Persistent      bool                      `json:"persistent"`
+	PublicPreviews  bool                      `json:"public_previews"`
+	IdleTimeoutSec  *int                      `json:"idle_timeout_sec"`
+
+	// Layer 2 Autonomous Run fields.
+	Title        string  `json:"title"`
+	Prompt       string  `json:"prompt"`
+	CLIAdapter   string  `json:"cli_adapter"`
+	BudgetUSD    float64 `json:"budget_usd"`
+	UseLLMProxy  bool    `json:"use_llm_proxy"`
+	AutomationID string  `json:"automation_id"`
+	TriggerType  string  `json:"trigger_type"`
+	TriggerRef   string  `json:"trigger_ref"`
+}
+
+type runMessageRequest struct {
+	Message           string `json:"message"`
+	Reply             string `json:"reply"`
+	RequestID         string `json:"request_id"`
+	ForceAcquireLease bool   `json:"force_acquire_lease"`
+}
+
+type runTakeoverRequest struct {
+	Active bool `json:"active"`
+}
+
+type runStopRequest struct {
+	Force bool `json:"force"`
+}
+
+type RunDetailResponse struct {
+	Run         *autostore.AgentRun      `json:"run"`
+	Environment *hub.EnvironmentResponse `json:"environment,omitempty"`
+	Artifacts   []autostore.Artifact     `json:"artifacts"`
+	Previews    []hub.PreviewResponse    `json:"previews"`
+}
+
+// --- Node -> Server Layer 2 RPC Handlers ---
+
+func (m *Module) handleRunStateRPC(ctx context.Context, params json.RawMessage) (any, error) {
+	var p autoproto.RunStateNotification
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, &l1proto.RPCError{Code: -32602, Message: fmt.Sprintf("invalid run state params: %v", err)}
+	}
+	if strings.TrimSpace(p.RunID) == "" {
+		return nil, &l1proto.RPCError{Code: -32602, Message: "run_id is required"}
+	}
+
+	cur, err := m.store.GetRun(ctx, p.RunID)
+	if err != nil {
+		return nil, fmt.Errorf("get run %s: %w", p.RunID, err)
+	}
+
+	nextState := p.State
+	if nextState == "" {
+		nextState = cur.State
+	}
+	if !nextState.IsValid() {
+		return nil, &l1proto.RPCError{Code: -32602, Message: fmt.Sprintf("invalid run state %q", nextState)}
+	}
+
+	pendingID := p.PendingHumanRequestID
+	if nextState == autoproto.RunStateNeedsHuman && pendingID == "" {
+		pendingID = cur.PendingHumanRequestID
+	}
+
+	if p.TakeoverActive != nil {
+		if err := m.store.UpdateRunTakeover(ctx, cur.ID, *p.TakeoverActive); err != nil {
+			return nil, fmt.Errorf("update run takeover: %w", err)
+		}
+	}
+
+	if err := m.store.UpdateRunState(ctx, cur.ID, nextState, pendingID); err != nil {
+		return nil, fmt.Errorf("update run state: %w", err)
+	}
+	m.hub.TouchEnvironmentActivity(cur.EnvironmentID)
+
+	// Release exclusive lease once the run is no longer actively executing
+	// (ready_for_review or terminal), and revoke run LLM proxy token on terminal states.
+	// Retain priorLeases across non-terminal ready_for_review so follow-up messages
+	// can cleanly re-acquire over the restored shared Orca/SSH lease.
+	if nextState.IsTerminal() {
+		m.llmProxy.RevokeRun(cur.ID)
+		m.releaseRunLease(ctx, cur.ID, cur.EnvironmentID, true)
+	} else if nextState == autoproto.RunStateReadyForReview {
+		m.releaseRunLease(ctx, cur.ID, cur.EnvironmentID, false)
+	}
+
+	if p.State != "" {
+		payload, _ := json.Marshal(struct {
+			State                 autoproto.RunState `json:"state"`
+			Reason                string             `json:"reason,omitempty"`
+			PendingHumanRequestID string             `json:"pending_human_request_id,omitempty"`
+		}{
+			State:                 nextState,
+			Reason:                p.Reason,
+			PendingHumanRequestID: pendingID,
+		})
+		ev, err := m.store.AppendRunEvent(ctx, cur.ID, autoproto.EventStateChange, payload)
+		if err != nil {
+			return nil, fmt.Errorf("append run state_change event: %w", err)
+		}
+		m.broker.PublishEvent(cur.ID, ev)
+	}
+
+	if updated, err := m.store.GetRun(ctx, cur.ID); err == nil {
+		m.broker.PublishRun(updated)
+		if p.State != "" && p.State != cur.State {
+			switch nextState {
+			case autoproto.RunStateNeedsHuman, autoproto.RunStateReadyForReview, autoproto.RunStateFailed:
+				m.notifier.NotifyAsync(string(nextState), updated, p.Reason)
+			}
+		}
+	}
+
+	return map[string]bool{"ok": true}, nil
+}
+
+func (m *Module) handleRunEventRPC(ctx context.Context, params json.RawMessage) (any, error) {
+	var p autoproto.RunEventNotification
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, &l1proto.RPCError{Code: -32602, Message: fmt.Sprintf("invalid run event params: %v", err)}
+	}
+	if p.RunID == "" || p.Type == "" {
+		return nil, &l1proto.RPCError{Code: -32602, Message: "run_id and type are required"}
+	}
+	payload := p.Payload
+	if len(payload) == 0 || !json.Valid(payload) {
+		payload = json.RawMessage("{}")
+	}
+
+	ev, err := m.store.AppendRunEvent(ctx, p.RunID, p.Type, payload)
+	if err != nil {
+		return nil, fmt.Errorf("append run event: %w", err)
+	}
+	if p.EnvID != "" {
+		m.hub.TouchEnvironmentActivity(p.EnvID)
+	}
+	m.broker.PublishEvent(p.RunID, ev)
+
+	return map[string]any{"ok": true, "seq": ev.Seq}, nil
+}
+
+func (m *Module) handleRunArtifactRPC(ctx context.Context, params json.RawMessage) (any, error) {
+	var p autoproto.ArtifactUploadParams
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, &l1proto.RPCError{Code: -32602, Message: fmt.Sprintf("invalid artifact params: %v", err)}
+	}
+	if strings.TrimSpace(p.RunID) == "" {
+		return nil, &l1proto.RPCError{Code: -32602, Message: "run_id is required"}
+	}
+
+	data, err := decodeBase64Flexible(p.DataB64)
+	if err != nil {
+		return nil, &l1proto.RPCError{Code: -32602, Message: fmt.Sprintf("invalid data_b64: %v", err)}
+	}
+
+	envID := strings.TrimSpace(p.EnvID)
+	if envID == "" {
+		if run, gErr := m.store.GetRun(ctx, p.RunID); gErr == nil {
+			envID = run.EnvironmentID
+		}
+	}
+
+	name := strings.TrimSpace(p.Name)
+	if name == "" {
+		name = "artifact"
+	}
+	kind := strings.TrimSpace(p.Kind)
+	if kind == "" {
+		kind = "report"
+	}
+	mimeType := strings.TrimSpace(p.MimeType)
+	if mimeType == "" {
+		if len(data) > 0 {
+			mimeType = http.DetectContentType(data)
+		} else {
+			mimeType = "application/octet-stream"
+		}
+	}
+
+	saved, err := m.store.SaveArtifact(ctx, autostore.Artifact{
+		ID:            uuid.NewString(),
+		RunID:         p.RunID,
+		EnvironmentID: envID,
+		Name:          name,
+		Kind:          kind,
+		MimeType:      mimeType,
+	}, data)
+	if err != nil {
+		return nil, fmt.Errorf("save artifact: %w", err)
+	}
+
+	evPayload, _ := json.Marshal(struct {
+		ID         string `json:"id"`
+		ArtifactID string `json:"artifact_id"`
+		Name       string `json:"name"`
+		Kind       string `json:"kind"`
+		MimeType   string `json:"mime_type"`
+		URL        string `json:"url"`
+		SizeBytes  int64  `json:"size_bytes"`
+	}{
+		ID:         saved.ID,
+		ArtifactID: saved.ID,
+		Name:       saved.Name,
+		Kind:       saved.Kind,
+		MimeType:   saved.MimeType,
+		URL:        saved.URL,
+		SizeBytes:  saved.SizeBytes,
+	})
+	ev, err := m.store.AppendRunEvent(ctx, p.RunID, autoproto.EventArtifact, evPayload)
+	if err != nil {
+		return nil, fmt.Errorf("append artifact event: %w", err)
+	}
+
+	m.broker.PublishArtifact(p.RunID, saved)
+	m.broker.PublishEvent(p.RunID, ev)
+
+	return autoproto.ArtifactUploadResult{
+		ArtifactID: saved.ID,
+		URL:        saved.URL,
+	}, nil
+}
+
+// --- REST Handlers ---
+
+func (m *Module) handleListRuns(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	filter := autostore.RunFilter{
+		EnvironmentID: strings.TrimSpace(q.Get("environment_id")),
+		ProjectID:     strings.TrimSpace(q.Get("project_id")),
+		State:         autoproto.RunState(strings.TrimSpace(q.Get("state"))),
+	}
+	if filter.EnvironmentID != "" {
+		if env, err := m.hub.GetEnvironment(r.Context(), filter.EnvironmentID); err == nil && env != nil {
+			filter.EnvironmentID = env.ID
+		}
+	}
+	if filter.ProjectID != "" {
+		if proj, err := m.hub.Store().GetProjectByIDOrSlug(r.Context(), filter.ProjectID); err == nil && proj != nil {
+			filter.ProjectID = proj.ID
+		}
+	}
+
+	runs, err := m.store.ListRuns(r.Context(), filter)
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	hub.WriteJSON(w, http.StatusOK, runs)
+}
+
+func (m *Module) handleCreateRun(w http.ResponseWriter, r *http.Request) {
+	var req CreateRunRequest
+	if err := hub.DecodeJSON(r, &req); err != nil {
+		hub.WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	run, status, lease, code, err := m.createAndStartRun(r.Context(), req)
+	if err != nil {
+		if code != "" || lease != nil {
+			hub.WriteAPIError(w, status, hub.APIErrorBody{
+				Error: err.Error(),
+				Code:  code,
+				Lease: lease,
+			})
+			return
+		}
+		hub.WriteJSONError(w, status, err.Error())
+		return
+	}
+	hub.WriteJSON(w, status, run)
+}
+
+func (m *Module) createAndStartRun(
+	ctx context.Context,
+	req CreateRunRequest,
+) (*autostore.AgentRun, int, *l1store.LeaseInfo, string, error) {
+	prompt := strings.TrimSpace(req.Prompt)
+	if prompt == "" {
+		return nil, http.StatusBadRequest, nil, "", errors.New("prompt is required")
+	}
+
+	runID := "run_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:12]
+	shortID := runID[4:12]
+
+	var (
+		envID           string
+		projectID       string
+		blueprintYAML   string
+		ownsEnvironment bool
+		prior           *priorLeaseOwner
+	)
+
+	if targetEnv := strings.TrimSpace(req.EnvironmentID); targetEnv != "" {
+		// Mode A: Attach to an existing Hub environment.
+		env, err := m.hub.GetEnvironment(ctx, targetEnv)
+		if errors.Is(err, l1store.ErrNotFound) {
+			return nil, http.StatusNotFound, nil, "", errors.New("environment not found")
+		}
+		if err != nil {
+			return nil, http.StatusInternalServerError, nil, "", err
+		}
+		if env.State == l1proto.EnvStateDestroyed {
+			return nil, http.StatusConflict, nil, "environment_destroyed", errors.New("cannot attach run to a destroyed environment")
+		}
+
+		// SECURITY / CONCURRENCY: NEVER allow force_acquire_lease to preempt
+		// another active autonomous run on the same environment.
+		if activeRun, aErr := m.store.GetActiveRunByEnvironment(ctx, env.ID); aErr == nil && activeRun != nil {
+			curLease := env.Lease
+			curLease.ActiveSSHConnections = m.hub.ActiveStreamCount(env.ID)
+			return nil, http.StatusConflict, &curLease, "environment_leased",
+				fmt.Errorf("environment %s already has an active autonomous run (%s)", env.ID, activeRun.ID)
+		}
+		if env.Lease.Mode == l1store.LeaseModeExclusive && env.Lease.OwnerType == l1store.LeaseOwnerAutonomous &&
+			(env.Lease.ExpiresAt == nil || time.Now().UTC().Before(env.Lease.ExpiresAt.UTC())) {
+			curLease := env.Lease
+			curLease.ActiveSSHConnections = m.hub.ActiveStreamCount(env.ID)
+			return nil, http.StatusConflict, &curLease, "environment_leased",
+				fmt.Errorf("environment %s is exclusively leased by autonomous run %s", env.ID, env.Lease.OwnerID)
+		}
+
+		// Remember prior non-autonomous owner (e.g. "orca" or "ssh") so we restore
+		// shared ownership when the attached run finishes.
+		if env.Lease.Mode != l1store.LeaseModeNone && env.Lease.OwnerType != "" && env.Lease.OwnerType != l1store.LeaseOwnerAutonomous {
+			prior = &priorLeaseOwner{
+				ownerType: env.Lease.OwnerType,
+				ownerID:   env.Lease.OwnerID,
+			}
+		}
+
+		envID = env.ID
+		projectID = env.ProjectID
+		blueprintYAML = env.BlueprintYAML
+		if strings.TrimSpace(blueprintYAML) == "" && projectID != "" {
+			if proj, pErr := m.hub.Store().GetProject(ctx, projectID); pErr == nil {
+				blueprintYAML = proj.BlueprintYAML
+			}
+		}
+		ownsEnvironment = false
+	} else {
+		// Mode B: Provision a dedicated Layer 1 environment inline.
+		projLookup := strings.TrimSpace(req.ProjectID)
+		if projLookup == "" {
+			projLookup = strings.TrimSpace(req.ProjectSlug)
+		}
+		if projLookup != "" {
+			proj, err := m.hub.Store().GetProjectByIDOrSlug(ctx, projLookup)
+			if errors.Is(err, l1store.ErrNotFound) {
+				return nil, http.StatusNotFound, nil, "", errors.New("project not found")
+			}
+			if err != nil {
+				return nil, http.StatusInternalServerError, nil, "", err
+			}
+			projectID = proj.ID
+			if strings.TrimSpace(req.BlueprintYAML) == "" {
+				blueprintYAML = proj.BlueprintYAML
+			}
+		}
+		if strings.TrimSpace(req.BlueprintYAML) != "" {
+			blueprintYAML = req.BlueprintYAML
+		}
+
+		// Validate blueprint & agent config before provisioning an L1 environment.
+		bpCheck, err := corebp.Parse([]byte(blueprintYAML))
+		if err != nil {
+			return nil, http.StatusBadRequest, nil, "", fmt.Errorf("invalid blueprint_yaml: %w", err)
+		}
+		if _, err := autoblueprint.DecodeAgent(bpCheck); err != nil {
+			return nil, http.StatusBadRequest, nil, "", err
+		}
+
+		repos := req.Repos
+		if len(repos) == 0 && strings.TrimSpace(req.RepoURL) != "" {
+			defBranch := strings.TrimSpace(req.DefaultBranch)
+			if defBranch == "" {
+				defBranch = "main"
+			}
+			repos = []l1store.EnvironmentRepo{{
+				Name:          "workspace",
+				URL:           strings.TrimSpace(req.RepoURL),
+				Branch:        "litchi/" + shortID,
+				DefaultBranch: defBranch,
+				Path:          "/workspace",
+				Primary:       true,
+			}}
+		}
+		branchOverrides := make(map[string]string, len(req.BranchOverrides)+1)
+		for k, v := range req.BranchOverrides {
+			branchOverrides[k] = v
+		}
+		if len(branchOverrides) == 0 {
+			branchOverrides["*"] = "litchi/" + shortID
+		}
+
+		envName := strings.TrimSpace(req.Title)
+		if envName == "" {
+			envName = "run-" + shortID
+		}
+		envResp, _, err := m.hub.CreateEnvironment(ctx, hub.CreateEnvironmentRequest{
+			Name:              envName,
+			ProjectID:         projectID,
+			NodeID:            strings.TrimSpace(req.NodeID),
+			Provider:          strings.TrimSpace(req.Provider),
+			Region:            strings.TrimSpace(req.Region),
+			Repos:             repos,
+			BranchOverrides:   branchOverrides,
+			RuntimeType:       strings.TrimSpace(req.RuntimeType),
+			VCPU:              req.VCPU,
+			MemoryMB:          req.MemoryMB,
+			DiskGB:            req.DiskGB,
+			BlueprintYAML:     blueprintYAML,
+			Env:               req.Env,
+			Persistent:        req.Persistent,
+			PublicPreviews:    req.PublicPreviews,
+			IdleTimeoutSec:    req.IdleTimeoutSec,
+			WaitReady:         false,
+			RequireAutonomous: true,
+		})
+		if err != nil {
+			status := http.StatusServiceUnavailable
+			if strings.Contains(strings.ToLower(err.Error()), "invalid") {
+				status = http.StatusBadRequest
+			}
+			return nil, status, nil, "", err
+		}
+		envID = envResp.ID
+		projectID = envResp.ProjectID
+		blueprintYAML = envResp.BlueprintYAML
+		ownsEnvironment = true
+	}
+
+	bp, err := corebp.Parse([]byte(blueprintYAML))
+	if err != nil {
+		if ownsEnvironment {
+			_ = m.hub.DestroyEnvironment(ctx, envID, true)
+		}
+		return nil, http.StatusBadRequest, nil, "", fmt.Errorf("invalid blueprint_yaml: %w", err)
+	}
+	agentSpec, err := autoblueprint.DecodeAgent(bp)
+	if err != nil {
+		if ownsEnvironment {
+			_ = m.hub.DestroyEnvironment(ctx, envID, true)
+		}
+		return nil, http.StatusBadRequest, nil, "", err
+	}
+
+	cliAdapter := strings.TrimSpace(req.CLIAdapter)
+	if cliAdapter == "" {
+		cliAdapter = agentSpec.DefaultCLI
+	}
+	cliAdapter = autoblueprint.NormalizeDefaultCLI(cliAdapter)
+
+	budgetUSD := req.BudgetUSD
+	if budgetUSD <= 0 && agentSpec.MaxBudgetUSD > 0 {
+		budgetUSD = agentSpec.MaxBudgetUSD
+	}
+
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		title = deriveRunTitle(prompt)
+	}
+
+	triggerType := strings.TrimSpace(req.TriggerType)
+	if triggerType == "" {
+		triggerType = "ui"
+	}
+
+	initialState := autoproto.RunStateProvisioning
+	run := autostore.AgentRun{
+		ID:              runID,
+		EnvironmentID:   envID,
+		ProjectID:       projectID,
+		AutomationID:    strings.TrimSpace(req.AutomationID),
+		TriggerType:     triggerType,
+		TriggerRef:      strings.TrimSpace(req.TriggerRef),
+		Title:           title,
+		Prompt:          prompt,
+		CLIAdapter:      cliAdapter,
+		State:           initialState,
+		BudgetUSD:       budgetUSD,
+		OwnsEnvironment: ownsEnvironment,
+	}
+
+	forceLease := req.ForceAcquireLease || ownsEnvironment
+	if _, err := m.store.CreateRunWithLease(ctx, run, defaultRunLeaseTTL, forceLease); err != nil {
+		if ownsEnvironment {
+			_ = m.hub.DestroyEnvironment(ctx, envID, true)
+		}
+		var conflict *l1store.LeaseConflictError
+		if errors.As(err, &conflict) {
+			cur := conflict.Current
+			cur.ActiveSSHConnections = m.hub.ActiveStreamCount(envID)
+			return nil, http.StatusConflict, &cur, "environment_leased", err
+		}
+		if errors.Is(err, l1store.ErrEnvironmentLeased) {
+			var curLease *l1store.LeaseInfo
+			if e, gErr := m.hub.GetEnvironment(ctx, envID); gErr == nil && e != nil {
+				l := e.Lease
+				l.ActiveSSHConnections = m.hub.ActiveStreamCount(envID)
+				curLease = &l
+			}
+			return nil, http.StatusConflict, curLease, "environment_leased", err
+		}
+		return nil, http.StatusInternalServerError, nil, "", err
+	}
+
+	if prior != nil {
+		m.priorMu.Lock()
+		m.priorLeases[runID] = *prior
+		m.priorMu.Unlock()
+	}
+
+	statePayload, _ := json.Marshal(map[string]any{"state": initialState})
+	if ev, aErr := m.store.AppendRunEvent(ctx, runID, autoproto.EventStateChange, statePayload); aErr == nil {
+		m.broker.PublishEvent(runID, ev)
+	}
+
+	stored, err := m.store.GetRun(ctx, runID)
+	if err != nil {
+		return nil, http.StatusInternalServerError, nil, "", err
+	}
+	m.broker.PublishRun(stored)
+
+	timeoutSec := int(bp.TimeoutDuration().Seconds())
+	if timeoutSec <= 0 {
+		timeoutSec = 3600
+	}
+
+	extraEnvCopy := make(map[string]string, len(req.Env))
+	for k, v := range req.Env {
+		extraEnvCopy[k] = hub.SanitizeSecretValue(k, v)
+	}
+	m.setRunRuntimeOpts(runID, runRuntimeOpts{
+		timeoutSec:    timeoutSec,
+		extraEnv:      extraEnvCopy,
+		forceLLMProxy: req.UseLLMProxy,
+	})
+
+	m.hub.SpawnBackground(func() {
+		m.startRunAsync(*stored, timeoutSec, extraEnvCopy, req.UseLLMProxy)
+	})
+
+	return stored, http.StatusCreated, nil, "", nil
+}
+
+func (m *Module) startRunAsync(run autostore.AgentRun, timeoutSec int, extraEnv map[string]string, forceLLMProxy bool) {
+	ctx, cancel := context.WithTimeout(m.hub.Context(), runEnvWaitTimeout)
+	defer cancel()
+
+	// 1. Ensure the underlying Layer 1 Environment is running (auto-resuming if
+	//    hibernated, or waiting on EnvBroker if still creating/resuming).
+	env, err := m.waitForEnvironmentRunning(ctx, run.EnvironmentID)
+	if m.hub.Context().Err() != nil {
+		return
+	}
+	if err != nil {
+		m.failRunStart(run.ID, run.EnvironmentID, err.Error(), nil)
+		return
+	}
+	if env.NodeID == "" {
+		m.failRunStart(run.ID, run.EnvironmentID, "environment has no assigned node", nil)
+		return
+	}
+
+	// 2. Build runtime env and selective per-provider LLM proxy configuration.
+	runEnv, _ := m.hub.Vault().EnvSecrets(ctx, env.ProjectID)
+	if runEnv == nil {
+		runEnv = map[string]string{}
+	}
+	for k, v := range extraEnv {
+		if strings.TrimSpace(k) != "" {
+			runEnv[k] = v
+		}
+	}
+	llmCfg := m.buildLLMProxyConfig(ctx, run.ID, env.ID, env.ProjectID, run.CLIAdapter, run.BudgetUSD, runEnv, forceLLMProxy)
+
+	// 3. Dispatch node.run.start to the node's Layer 2 plugin.
+	startCtx, startCancel := context.WithTimeout(m.hub.Context(), runStartTimeout)
+	defer startCancel()
+
+	err = m.hub.NodeHub().CallNode(startCtx, env.NodeID, autoproto.RPCNodeRunStart, autoproto.RunStartParams{
+		RunID:      run.ID,
+		EnvID:      env.ID,
+		CLIAdapter: run.CLIAdapter,
+		Prompt:     run.Prompt,
+		TimeoutSec: timeoutSec,
+		Env:        runEnv,
+		LLMProxy:   llmCfg,
+	}, nil)
+	if m.hub.Context().Err() != nil {
+		return
+	}
+	if err != nil {
+		tokens := make([]string, 0, len(runEnv)+1)
+		if llmCfg != nil && llmCfg.Token != "" {
+			tokens = append(tokens, llmCfg.Token)
+		}
+		for _, v := range runEnv {
+			if len(v) >= 8 {
+				tokens = append(tokens, v)
+			}
+		}
+		m.failRunStart(run.ID, env.ID, err.Error(), tokens)
+		return
+	}
+
+	// Mark run as running if the node hasn't already pushed a newer state transition.
+	bgCtx, bgCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer bgCancel()
+	if cur, gErr := m.store.GetRun(bgCtx, run.ID); gErr == nil && cur.State == autoproto.RunStateProvisioning {
+		if uErr := m.store.UpdateRunState(bgCtx, run.ID, autoproto.RunStateRunning, ""); uErr == nil {
+			statePayload, _ := json.Marshal(map[string]any{"state": autoproto.RunStateRunning})
+			if ev, aErr := m.store.AppendRunEvent(bgCtx, run.ID, autoproto.EventStateChange, statePayload); aErr == nil {
+				m.broker.PublishEvent(run.ID, ev)
+			}
+			if updated, gErr2 := m.store.GetRun(bgCtx, run.ID); gErr2 == nil {
+				m.broker.PublishRun(updated)
+			}
+		}
+	}
+}
+
+func (m *Module) waitForEnvironmentRunning(ctx context.Context, envID string) (*l1store.Environment, error) {
+	// Subscribe BEFORE reading state so we never miss a fast provisioning transition.
+	ch, unsub := m.hub.Broker().Subscribe(envID)
+	defer unsub()
+
+	env, err := m.hub.GetEnvironment(ctx, envID)
+	if err != nil {
+		return nil, err
+	}
+	switch env.State {
+	case l1proto.EnvStateRunning:
+		return env, nil
+	case l1proto.EnvStateHibernated:
+		if _, rErr := m.hub.ResumeEnvironment(ctx, env.ID, hub.ResumeEnvironmentRequest{WaitReady: true}); rErr != nil {
+			return nil, fmt.Errorf("resume environment %s: %w", env.ID, rErr)
+		}
+		return m.hub.GetEnvironment(ctx, env.ID)
+	case l1proto.EnvStateError:
+		msg := env.ErrorMessage
+		if msg == "" {
+			msg = "environment entered error state"
+		}
+		return nil, fmt.Errorf("environment %s failed: %s", env.ID, msg)
+	case l1proto.EnvStateDestroyed:
+		return nil, fmt.Errorf("environment %s was destroyed", env.ID)
+	}
+
+	// Wait for creating/resuming/hibernating environment to finish transitioning.
+	poll := time.NewTicker(500 * time.Millisecond)
+	defer poll.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case msg, open := <-ch:
+			if !open {
+				return m.hub.GetEnvironment(ctx, envID)
+			}
+			if msg.Environment == nil {
+				continue
+			}
+			switch msg.Environment.State {
+			case l1proto.EnvStateRunning:
+				return m.hub.GetEnvironment(ctx, envID)
+			case l1proto.EnvStateError:
+				errMsg := msg.Environment.ErrorMessage
+				if errMsg == "" {
+					errMsg = "environment entered error state"
+				}
+				return nil, fmt.Errorf("environment %s failed: %s", envID, errMsg)
+			case l1proto.EnvStateDestroyed:
+				return nil, fmt.Errorf("environment %s was destroyed", envID)
+			}
+		case <-poll.C:
+			cur, gErr := m.hub.GetEnvironment(ctx, envID)
+			if gErr != nil {
+				return nil, gErr
+			}
+			switch cur.State {
+			case l1proto.EnvStateRunning:
+				return cur, nil
+			case l1proto.EnvStateError:
+				errMsg := cur.ErrorMessage
+				if errMsg == "" {
+					errMsg = "environment entered error state"
+				}
+				return nil, fmt.Errorf("environment %s failed: %s", envID, errMsg)
+			case l1proto.EnvStateDestroyed:
+				return nil, fmt.Errorf("environment %s was destroyed", envID)
+			}
+		}
+	}
+}
+
+func (m *Module) failRunStart(runID, envID, rawErr string, redactTokens []string) {
+	errMsg := sanitize.RedactTokens(rawErr, redactTokens...)
+	log.Printf("[autonomous] run %s failed to start on env %s: %s", runID, envID, errMsg)
+
+	bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	m.llmProxy.RevokeRun(runID)
+	m.releaseRunLease(bgCtx, runID, envID, true)
+
+	if _, err := m.store.GetRun(bgCtx, runID); errors.Is(err, l1store.ErrNotFound) {
+		return
+	}
+	if err := m.store.UpdateRunState(bgCtx, runID, autoproto.RunStateFailed, ""); err != nil {
+		return
+	}
+
+	errPayload, _ := json.Marshal(map[string]any{
+		"message": errMsg,
+		"phase":   "start",
+	})
+	if ev, aErr := m.store.AppendRunEvent(bgCtx, runID, autoproto.EventError, errPayload); aErr == nil {
+		m.broker.PublishEvent(runID, ev)
+	}
+	statePayload, _ := json.Marshal(map[string]any{
+		"state":  autoproto.RunStateFailed,
+		"reason": errMsg,
+	})
+	if ev, aErr := m.store.AppendRunEvent(bgCtx, runID, autoproto.EventStateChange, statePayload); aErr == nil {
+		m.broker.PublishEvent(runID, ev)
+	}
+	if updated, gErr := m.store.GetRun(bgCtx, runID); gErr == nil {
+		m.broker.PublishRun(updated)
+		m.notifier.NotifyAsync("failed", updated, errMsg)
+	}
+}
+
+func (m *Module) releaseRunLease(ctx context.Context, runID, envID string, clearPrior bool) {
+	m.priorMu.Lock()
+	prior, hasPrior := m.priorLeases[runID]
+	if clearPrior {
+		delete(m.priorLeases, runID)
+		delete(m.runOpts, runID)
+	}
+	m.priorMu.Unlock()
+
+	if hasPrior {
+		_ = m.hub.Store().ReleaseEnvironmentLease(ctx, envID, runID, prior.ownerType, prior.ownerID)
+	} else {
+		_ = m.hub.Store().ReleaseEnvironmentLease(ctx, envID, runID, "", "")
+	}
+}
+
+func (m *Module) getPriorLease(runID string) (priorLeaseOwner, bool) {
+	m.priorMu.Lock()
+	defer m.priorMu.Unlock()
+	p, ok := m.priorLeases[runID]
+	return p, ok
+}
+
+func (m *Module) setPriorLease(runID string, prior priorLeaseOwner) {
+	m.priorMu.Lock()
+	m.priorLeases[runID] = prior
+	m.priorMu.Unlock()
+}
+
+func (m *Module) setRunRuntimeOpts(runID string, opts runRuntimeOpts) {
+	envCopy := make(map[string]string, len(opts.extraEnv))
+	for k, v := range opts.extraEnv {
+		envCopy[k] = v
+	}
+	opts.extraEnv = envCopy
+	m.priorMu.Lock()
+	m.runOpts[runID] = opts
+	m.priorMu.Unlock()
+}
+
+func (m *Module) getRunRuntimeOpts(runID string) runRuntimeOpts {
+	m.priorMu.Lock()
+	opts := m.runOpts[runID]
+	m.priorMu.Unlock()
+	if len(opts.extraEnv) > 0 {
+		cp := make(map[string]string, len(opts.extraEnv))
+		for k, v := range opts.extraEnv {
+			cp[k] = v
+		}
+		opts.extraEnv = cp
+	}
+	return opts
+}
+
+func (m *Module) resolveRunTimeoutSec(ctx context.Context, env *l1store.Environment) int {
+	blueprintYAML := ""
+	if env != nil {
+		blueprintYAML = strings.TrimSpace(env.BlueprintYAML)
+		if blueprintYAML == "" && env.ProjectID != "" {
+			if proj, err := m.hub.Store().GetProject(ctx, env.ProjectID); err == nil && proj != nil {
+				blueprintYAML = strings.TrimSpace(proj.BlueprintYAML)
+			}
+		}
+	}
+	if blueprintYAML != "" {
+		if bp, err := corebp.Parse([]byte(blueprintYAML)); err == nil {
+			if sec := int(bp.TimeoutDuration().Seconds()); sec > 0 {
+				return sec
+			}
+		}
+	}
+	return 3600
+}
+
+func (m *Module) handleGetRun(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	run, err := m.store.GetRun(r.Context(), id)
+	if errors.Is(err, l1store.ErrNotFound) {
+		hub.WriteJSONError(w, http.StatusNotFound, "run not found")
+		return
+	}
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	artifacts, err := m.store.ListArtifacts(r.Context(), run.ID)
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	envResp, previews := m.loadRunEnvAndPreviews(r.Context(), run.EnvironmentID, r)
+	hub.WriteJSON(w, http.StatusOK, RunDetailResponse{
+		Run:         run,
+		Environment: envResp,
+		Artifacts:   artifacts,
+		Previews:    previews,
+	})
+}
+
+func (m *Module) handleDeleteRun(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	run, err := m.store.GetRun(r.Context(), id)
+	if errors.Is(err, l1store.ErrNotFound) {
+		hub.WriteJSONError(w, http.StatusNotFound, "run not found")
+		return
+	}
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	destroyEnv := run.OwnsEnvironment
+	if raw := strings.TrimSpace(r.URL.Query().Get("destroy_environment")); raw != "" {
+		if parsed, pErr := strconv.ParseBool(raw); pErr == nil {
+			destroyEnv = parsed
+		}
+	}
+
+	if env, gErr := m.hub.GetEnvironment(r.Context(), run.EnvironmentID); gErr == nil && env != nil {
+		if env.NodeID != "" && m.hub.NodeHub().IsNodeOnline(env.NodeID) {
+			stopCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+			_ = m.hub.NodeHub().CallNode(stopCtx, env.NodeID, autoproto.RPCNodeRunStop, autoproto.RunActionParams{
+				RunID: run.ID,
+				EnvID: env.ID,
+				Force: true,
+			}, nil)
+			cancel()
+		}
+	}
+
+	m.llmProxy.RevokeRun(run.ID)
+	m.releaseRunLease(r.Context(), run.ID, run.EnvironmentID, true)
+
+	if err := m.store.DeleteRun(r.Context(), run.ID); err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if destroyEnv && run.EnvironmentID != "" {
+		if dErr := m.hub.DestroyEnvironment(r.Context(), run.EnvironmentID, true); dErr != nil {
+			log.Printf("[autonomous] best-effort destroy environment %s for deleted run %s failed: %v", run.EnvironmentID, run.ID, dErr)
+		}
+	}
+
+	hub.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (m *Module) handleRunMessage(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	var req runMessageRequest
+	if err := hub.DecodeJSON(r, &req); err != nil {
+		hub.WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	msg := strings.TrimSpace(req.Message)
+	if msg == "" {
+		msg = strings.TrimSpace(req.Reply)
+	}
+	if msg == "" {
+		hub.WriteJSONError(w, http.StatusBadRequest, "message is required")
+		return
+	}
+
+	ev, err := m.deliverMessageToRun(r.Context(), id, msg, strings.TrimSpace(req.RequestID), req.ForceAcquireLease)
+	if errors.Is(err, l1store.ErrNotFound) {
+		hub.WriteJSONError(w, http.StatusNotFound, "run not found")
+		return
+	}
+	var conflict *l1store.LeaseConflictError
+	if errors.As(err, &conflict) {
+		cur := conflict.Current
+		hub.WriteAPIError(w, http.StatusConflict, hub.APIErrorBody{
+			Error: err.Error(),
+			Code:  "environment_leased",
+			Lease: &cur,
+		})
+		return
+	}
+	if err != nil {
+		hub.WriteNodeRPCError(w, err)
+		return
+	}
+	hub.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "event": ev})
+}
+
+func (m *Module) deliverMessageToRun(ctx context.Context, runID, msg, reqID string, forceAcquireLease bool) (*autostore.RunEvent, error) {
+	run, err := m.store.GetRun(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+
+	env, err := m.hub.GetEnvironment(ctx, run.EnvironmentID)
+	if err != nil {
+		return nil, err
+	}
+	if env.NodeID == "" {
+		return nil, fmt.Errorf("%w: environment has no assigned node", hub.ErrNodeOffline)
+	}
+
+	// SECURITY / CONCURRENCY: NEVER preempt another active autonomous run or
+	// another unexpired exclusive lease (even when force_acquire_lease is set).
+	if activeRun, aErr := m.store.GetActiveRunByEnvironment(ctx, env.ID); aErr == nil && activeRun != nil && activeRun.ID != run.ID {
+		cur := env.Lease
+		cur.ActiveSSHConnections = m.hub.ActiveStreamCount(env.ID)
+		return nil, &l1store.LeaseConflictError{Current: cur}
+	}
+	leaseActive := env.Lease.ExpiresAt == nil || time.Now().UTC().Before(env.Lease.ExpiresAt.UTC())
+	if leaseActive && env.Lease.Mode == l1store.LeaseModeExclusive && env.Lease.OwnerID != run.ID {
+		cur := env.Lease
+		cur.ActiveSSHConnections = m.hub.ActiveStreamCount(env.ID)
+		return nil, &l1store.LeaseConflictError{Current: cur}
+	}
+
+	// Re-acquire exclusive autonomous lease if released while idle/ready_for_review.
+	// Allow re-acquiring over the run's remembered shared prior lease (e.g. Orca/SSH)
+	// or when force_acquire_lease is explicitly passed for a non-autonomous shared lease.
+	forceLease := false
+	prior, hasPrior := m.getPriorLease(run.ID)
+	var capturedPrior *priorLeaseOwner
+	if leaseActive && env.Lease.Mode == l1store.LeaseModeShared {
+		if hasPrior && env.Lease.OwnerType == prior.ownerType && env.Lease.OwnerID == prior.ownerID {
+			forceLease = true
+		} else if forceAcquireLease && env.Lease.OwnerType != l1store.LeaseOwnerAutonomous {
+			forceLease = true
+			if !hasPrior && env.Lease.OwnerType != "" {
+				capturedPrior = &priorLeaseOwner{
+					ownerType: env.Lease.OwnerType,
+					ownerID:   env.Lease.OwnerID,
+				}
+			}
+		}
+	}
+	if _, lErr := m.hub.Store().AcquireEnvironmentLease(ctx, env.ID, l1store.LeaseModeExclusive, l1store.LeaseOwnerAutonomous, run.ID, defaultRunLeaseTTL, forceLease); lErr != nil {
+		var conflict *l1store.LeaseConflictError
+		if errors.As(lErr, &conflict) {
+			conflict.Current.ActiveSSHConnections = m.hub.ActiveStreamCount(env.ID)
+		}
+		return nil, lErr
+	}
+	if capturedPrior != nil {
+		m.setPriorLease(run.ID, *capturedPrior)
+	}
+
+	// Auto-resume hibernated environment transparently when a follow-up message arrives.
+	// Because ResumeEnvironment boots a fresh VM/vmagent with empty vmrunner in-memory
+	// state, dispatch RPCNodeRunStart so cli_adapter, LLMProxy/budget cap, host Claude
+	// auth, and timeout watchdog are all re-initialized cleanly.
+	wasHibernated := env.State == l1proto.EnvStateHibernated
+	if wasHibernated {
+		if _, rErr := m.hub.ResumeEnvironment(ctx, env.ID, hub.ResumeEnvironmentRequest{WaitReady: true}); rErr != nil {
+			m.releaseRunLease(ctx, run.ID, env.ID, false)
+			return nil, rErr
+		}
+		env, err = m.hub.GetEnvironment(ctx, env.ID)
+		if err != nil {
+			m.releaseRunLease(ctx, run.ID, env.ID, false)
+			return nil, err
+		}
+
+		runEnv, _ := m.hub.Vault().EnvSecrets(ctx, env.ProjectID)
+		if runEnv == nil {
+			runEnv = map[string]string{}
+		}
+		opts := m.getRunRuntimeOpts(run.ID)
+		for k, v := range opts.extraEnv {
+			if strings.TrimSpace(k) != "" {
+				runEnv[k] = v
+			}
+		}
+		llmCfg := m.buildLLMProxyConfig(ctx, run.ID, env.ID, env.ProjectID, run.CLIAdapter, run.BudgetUSD, runEnv, opts.forceLLMProxy)
+		timeoutSec := opts.timeoutSec
+		if timeoutSec <= 0 {
+			timeoutSec = m.resolveRunTimeoutSec(ctx, env)
+		}
+
+		startCtx, startCancel := context.WithTimeout(ctx, runStartTimeout)
+		defer startCancel()
+		if err := m.hub.NodeHub().CallNode(startCtx, env.NodeID, autoproto.RPCNodeRunStart, autoproto.RunStartParams{
+			RunID:      run.ID,
+			EnvID:      env.ID,
+			CLIAdapter: run.CLIAdapter,
+			Prompt:     msg,
+			TimeoutSec: timeoutSec,
+			Env:        runEnv,
+			LLMProxy:   llmCfg,
+		}, nil); err != nil {
+			tokens := make([]string, 0, len(runEnv)+1)
+			if llmCfg != nil && llmCfg.Token != "" {
+				tokens = append(tokens, llmCfg.Token)
+			}
+			for _, v := range runEnv {
+				if len(v) >= 8 {
+					tokens = append(tokens, v)
+				}
+			}
+			m.releaseRunLease(ctx, run.ID, env.ID, false)
+			return nil, errors.New(sanitize.RedactTokens(err.Error(), tokens...))
+		}
+
+		if uErr := m.store.UpdateRunState(ctx, run.ID, autoproto.RunStateRunning, ""); uErr == nil {
+			statePayload, _ := json.Marshal(map[string]any{
+				"state":  autoproto.RunStateRunning,
+				"reason": "resumed_from_hibernation",
+			})
+			if stEv, aErr := m.store.AppendRunEvent(ctx, run.ID, autoproto.EventStateChange, statePayload); aErr == nil {
+				m.broker.PublishEvent(run.ID, stEv)
+			}
+			if updated, gErr := m.store.GetRun(ctx, run.ID); gErr == nil {
+				m.broker.PublishRun(updated)
+			}
+		}
+
+		m.hub.TouchEnvironmentActivity(env.ID)
+		evPayload, _ := json.Marshal(map[string]any{"message": msg})
+		ev, err := m.store.AppendRunEvent(ctx, run.ID, autoproto.EventUserMessage, evPayload)
+		if err != nil {
+			return nil, err
+		}
+		m.broker.PublishEvent(run.ID, ev)
+		return ev, nil
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, runNodeCallTimeout)
+	defer cancel()
+
+	if reqID != "" || run.PendingHumanRequestID != "" {
+		if reqID == "" {
+			reqID = run.PendingHumanRequestID
+		}
+		if err := m.hub.NodeHub().CallNode(callCtx, env.NodeID, autoproto.RPCNodeRunHumanReply, autoproto.RunHumanReplyParams{
+			RunID:     run.ID,
+			EnvID:     env.ID,
+			RequestID: reqID,
+			Reply:     msg,
+		}, nil); err != nil {
+			return nil, err
+		}
+
+		evPayload := m.buildHumanReplyEventPayload(ctx, run.ID, reqID, msg)
+		ev, err := m.store.AppendRunEvent(ctx, run.ID, autoproto.EventHumanReply, evPayload)
+		if err != nil {
+			return nil, err
+		}
+		m.broker.PublishEvent(run.ID, ev)
+		m.hub.TouchEnvironmentActivity(env.ID)
+
+		if cur, gErr := m.store.GetRun(ctx, run.ID); gErr == nil {
+			if cur.PendingHumanRequestID == reqID || (cur.PendingHumanRequestID == "" && cur.State == autoproto.RunStateNeedsHuman) {
+				nextState := cur.State
+				if nextState == autoproto.RunStateNeedsHuman {
+					nextState = autoproto.RunStateRunning
+				}
+				if uErr := m.store.UpdateRunState(ctx, run.ID, nextState, ""); uErr == nil {
+					if updated, gErr2 := m.store.GetRun(ctx, run.ID); gErr2 == nil {
+						m.broker.PublishRun(updated)
+					}
+				}
+			}
+		}
+		return ev, nil
+	}
+
+	if err := m.hub.NodeHub().CallNode(callCtx, env.NodeID, autoproto.RPCNodeRunSendMessage, autoproto.RunMessageParams{
+		RunID:   run.ID,
+		EnvID:   env.ID,
+		Message: msg,
+	}, nil); err != nil {
+		return nil, err
+	}
+
+	if run.State == autoproto.RunStateReadyForReview {
+		if uErr := m.store.UpdateRunState(ctx, run.ID, autoproto.RunStateRunning, ""); uErr == nil {
+			if updated, gErr := m.store.GetRun(ctx, run.ID); gErr == nil {
+				m.broker.PublishRun(updated)
+			}
+		}
+	}
+
+	m.hub.TouchEnvironmentActivity(env.ID)
+	evPayload, _ := json.Marshal(map[string]any{"message": msg})
+	ev, err := m.store.AppendRunEvent(ctx, run.ID, autoproto.EventUserMessage, evPayload)
+	if err != nil {
+		return nil, err
+	}
+	m.broker.PublishEvent(run.ID, ev)
+	return ev, nil
+}
+
+func (m *Module) isAuthLoginHumanRequest(ctx context.Context, runID, reqID string) bool {
+	if strings.HasPrefix(reqID, agyAuthReqPrefix) {
+		return true
+	}
+	if reqID == "" {
+		return false
+	}
+	events, err := m.store.ListRunEvents(ctx, runID, 0)
+	if err != nil {
+		return false
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		ev := events[i]
+		if ev.Type != autoproto.EventHumanRequest {
+			continue
+		}
+		var payload struct {
+			RequestID string `json:"request_id"`
+			Kind      string `json:"kind"`
+		}
+		if json.Unmarshal(ev.Payload, &payload) == nil && payload.RequestID == reqID {
+			return payload.Kind == "auth_login"
+		}
+	}
+	return false
+}
+
+func (m *Module) buildHumanReplyEventPayload(ctx context.Context, runID, reqID, msg string) json.RawMessage {
+	if m.isAuthLoginHumanRequest(ctx, runID, reqID) {
+		switch strings.ToLower(strings.TrimSpace(msg)) {
+		case "retry", "new link", "generate new link", "novo link", "gerar novo link":
+			b, _ := json.Marshal(map[string]any{
+				"request_id": reqID,
+				"reply":      "Requested a new sign-in link",
+				"message":    "Requested a new sign-in link",
+				"kind":       "auth_login",
+			})
+			return b
+		case "cancel", "cancelar":
+			b, _ := json.Marshal(map[string]any{
+				"request_id": reqID,
+				"reply":      "Cancelled Antigravity sign-in",
+				"message":    "Cancelled Antigravity sign-in",
+				"kind":       "auth_login",
+			})
+			return b
+		default:
+			b, _ := json.Marshal(map[string]any{
+				"request_id": reqID,
+				"reply":      "Authorization code submitted (redacted)",
+				"message":    "Authorization code submitted (redacted)",
+				"redacted":   true,
+				"kind":       "auth_login",
+			})
+			return b
+		}
+	}
+	b, _ := json.Marshal(map[string]any{
+		"request_id": reqID,
+		"reply":      msg,
+		"message":    msg,
+	})
+	return b
+}
+
+func (m *Module) handleRunTakeover(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	var req runTakeoverRequest
+	if err := hub.DecodeJSON(r, &req); err != nil {
+		hub.WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	run, err := m.store.GetRun(r.Context(), id)
+	if errors.Is(err, l1store.ErrNotFound) {
+		hub.WriteJSONError(w, http.StatusNotFound, "run not found")
+		return
+	}
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	env, err := m.hub.GetEnvironment(r.Context(), run.EnvironmentID)
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if env.NodeID == "" {
+		hub.WriteJSONError(w, http.StatusServiceUnavailable, "environment has no assigned node")
+		return
+	}
+
+	callCtx, cancel := context.WithTimeout(r.Context(), runNodeCallTimeout)
+	defer cancel()
+
+	if err := m.hub.NodeHub().CallNode(callCtx, env.NodeID, autoproto.RPCNodeRunTakeover, autoproto.RunTakeoverParams{
+		RunID:  run.ID,
+		EnvID:  env.ID,
+		Active: req.Active,
+	}, nil); err != nil {
+		hub.WriteNodeRPCError(w, err)
+		return
+	}
+
+	if err := m.store.UpdateRunTakeover(r.Context(), run.ID, req.Active); err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	m.hub.TouchEnvironmentActivity(env.ID)
+
+	evPayload, _ := json.Marshal(map[string]any{"active": req.Active})
+	ev, err := m.store.AppendRunEvent(r.Context(), run.ID, autoproto.EventTakeoverChange, evPayload)
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	m.broker.PublishEvent(run.ID, ev)
+
+	updated, err := m.store.GetRun(r.Context(), run.ID)
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	m.broker.PublishRun(updated)
+	hub.WriteJSON(w, http.StatusOK, updated)
+}
+
+func (m *Module) handleRunStop(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	var req runStopRequest
+	if err := hub.DecodeJSONOptional(r, &req); err != nil {
+		hub.WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	run, err := m.store.GetRun(r.Context(), id)
+	if errors.Is(err, l1store.ErrNotFound) {
+		hub.WriteJSONError(w, http.StatusNotFound, "run not found")
+		return
+	}
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	env, err := m.hub.GetEnvironment(r.Context(), run.EnvironmentID)
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if env.NodeID == "" {
+		hub.WriteJSONError(w, http.StatusServiceUnavailable, "environment has no assigned node")
+		return
+	}
+
+	callCtx, cancel := context.WithTimeout(r.Context(), runNodeCallTimeout)
+	defer cancel()
+
+	// Stops ONLY the autonomous agent process inside the VM — never L1 blueprint services.
+	if err := m.hub.NodeHub().CallNode(callCtx, env.NodeID, autoproto.RPCNodeRunStop, autoproto.RunActionParams{
+		RunID: run.ID,
+		EnvID: env.ID,
+		Force: req.Force,
+	}, nil); err != nil {
+		hub.WriteNodeRPCError(w, err)
+		return
+	}
+
+	m.llmProxy.RevokeRun(run.ID)
+	_ = m.store.UpdateRunTakeover(r.Context(), run.ID, false)
+	_ = m.store.UpdateRunState(r.Context(), run.ID, autoproto.RunStateCancelled, "")
+	m.releaseRunLease(r.Context(), run.ID, env.ID, true)
+
+	statePayload, _ := json.Marshal(map[string]any{
+		"state":  autoproto.RunStateCancelled,
+		"reason": "stopped_by_user",
+	})
+	if ev, aErr := m.store.AppendRunEvent(r.Context(), run.ID, autoproto.EventStateChange, statePayload); aErr == nil {
+		m.broker.PublishEvent(run.ID, ev)
+	}
+	if updated, gErr := m.store.GetRun(r.Context(), run.ID); gErr == nil {
+		m.broker.PublishRun(updated)
+		hub.WriteJSON(w, http.StatusOK, updated)
+		return
+	}
+	hub.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (m *Module) handleListRunEvents(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if _, err := m.store.GetRun(r.Context(), id); errors.Is(err, l1store.ErrNotFound) {
+		hub.WriteJSONError(w, http.StatusNotFound, "run not found")
+		return
+	} else if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	afterSeq, err := parseAfterSeq(r)
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	events, err := m.store.ListRunEvents(r.Context(), id, afterSeq)
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	hub.WriteJSON(w, http.StatusOK, events)
+}
+
+func (m *Module) handleRunDiff(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	run, err := m.store.GetRun(r.Context(), id)
+	if errors.Is(err, l1store.ErrNotFound) {
+		hub.WriteJSONError(w, http.StatusNotFound, "run not found")
+		return
+	}
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	res, err := m.hub.EnvGitDiff(r.Context(), run.EnvironmentID, strings.TrimSpace(r.URL.Query().Get("repo")))
+	if err != nil {
+		hub.WriteNodeRPCError(w, err)
+		return
+	}
+	hub.WriteJSON(w, http.StatusOK, res)
+}
+
+func (m *Module) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	art, err := m.store.GetArtifact(r.Context(), id)
+	if errors.Is(err, l1store.ErrNotFound) {
+		hub.WriteJSONError(w, http.StatusNotFound, "artifact not found")
+		return
+	}
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	data, err := os.ReadFile(art.StoragePath)
+	if errors.Is(err, os.ErrNotExist) {
+		hub.WriteJSONError(w, http.StatusNotFound, "artifact file not found")
+		return
+	}
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	mimeType := art.MimeType
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	safeName := strings.NewReplacer(`"`, "", "\r", "", "\n", "").Replace(filepath.Base(art.Name))
+	w.Header().Set("Content-Type", mimeType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if safeName != "" && safeName != "." && safeName != "/" {
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename="%s"`, safeName))
+	}
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+// --- WebSocket Handlers ---
+
+func (m *Module) handleRunEventsWS(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	run, err := m.store.GetRun(r.Context(), id)
+	if errors.Is(err, l1store.ErrNotFound) {
+		hub.WriteJSONError(w, http.StatusNotFound, "run not found")
+		return
+	}
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	afterSeq, err := parseAfterSeq(r)
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+	})
+	if err != nil {
+		return
+	}
+	defer ws.Close(websocket.StatusNormalClosure, "")
+
+	wsCtx, cancel := context.WithCancel(m.hub.Context())
+	defer cancel()
+
+	// Subscribe to both RunBroker and the bound Environment's L1 EnvBroker BEFORE snapshot read.
+	runCh, unsubRun := m.broker.Subscribe(run.ID)
+	defer unsubRun()
+	envCh, unsubEnv := m.hub.Broker().Subscribe(run.EnvironmentID)
+	defer unsubEnv()
+
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		for {
+			if _, _, rErr := ws.Read(wsCtx); rErr != nil {
+				cancel()
+				return
+			}
+		}
+	}()
+
+	writeEnvelope := func(env RunStreamEnvelope) error {
+		b, mErr := json.Marshal(env)
+		if mErr != nil {
+			return mErr
+		}
+		wCtx, wCancel := context.WithTimeout(wsCtx, 10*time.Second)
+		defer wCancel()
+		return ws.Write(wCtx, websocket.MessageText, b)
+	}
+
+	if fresh, gErr := m.store.GetRun(wsCtx, run.ID); gErr == nil {
+		if err := writeEnvelope(RunStreamEnvelope{Kind: "run", Run: fresh}); err != nil {
+			return
+		}
+	}
+
+	envResp, previews := m.loadRunEnvAndPreviews(wsCtx, run.EnvironmentID, r)
+	if envResp != nil {
+		if err := writeEnvelope(RunStreamEnvelope{Kind: "environment", Environment: envResp}); err != nil {
+			return
+		}
+	}
+
+	sentArtifacts := make(map[string]struct{})
+	if afterSeq == 0 {
+		if arts, lErr := m.store.ListArtifacts(wsCtx, run.ID); lErr == nil {
+			for i := range arts {
+				art := arts[i]
+				sentArtifacts[art.ID] = struct{}{}
+				if err := writeEnvelope(RunStreamEnvelope{Kind: "artifact", Artifact: &art}); err != nil {
+					return
+				}
+			}
+		}
+		for i := range previews {
+			prev := previews[i]
+			if err := writeEnvelope(RunStreamEnvelope{Kind: "preview", Preview: &prev}); err != nil {
+				return
+			}
+		}
+	}
+
+	seenSeqs := make(map[int64]struct{})
+	if events, lErr := m.store.ListRunEvents(wsCtx, run.ID, afterSeq); lErr == nil {
+		for i := range events {
+			ev := events[i]
+			seenSeqs[ev.Seq] = struct{}{}
+			if err := writeEnvelope(RunStreamEnvelope{Kind: "event", Event: &ev}); err != nil {
+				return
+			}
+		}
+	}
+
+	pingTicker := time.NewTicker(25 * time.Second)
+	defer pingTicker.Stop()
+
+	for {
+		select {
+		case <-wsCtx.Done():
+			return
+		case <-readDone:
+			return
+		case <-pingTicker.C:
+			pCtx, pCancel := context.WithTimeout(wsCtx, 5*time.Second)
+			pErr := ws.Ping(pCtx)
+			pCancel()
+			if pErr != nil {
+				return
+			}
+		case msg, ok := <-runCh:
+			if !ok {
+				return
+			}
+			if msg.Kind == "event" && msg.Event != nil {
+				if msg.Event.Seq <= afterSeq {
+					continue
+				}
+				if _, dup := seenSeqs[msg.Event.Seq]; dup {
+					continue
+				}
+				seenSeqs[msg.Event.Seq] = struct{}{}
+			}
+			if msg.Kind == "artifact" && msg.Artifact != nil {
+				if _, dup := sentArtifacts[msg.Artifact.ID]; dup {
+					continue
+				}
+				sentArtifacts[msg.Artifact.ID] = struct{}{}
+			}
+			if err := writeEnvelope(msg); err != nil {
+				return
+			}
+		case envMsg, ok := <-envCh:
+			if !ok {
+				envCh = nil
+				continue
+			}
+			switch envMsg.Kind {
+			case "environment":
+				if envMsg.Environment != nil {
+					if err := writeEnvelope(RunStreamEnvelope{Kind: "environment", Environment: envMsg.Environment}); err != nil {
+						return
+					}
+				}
+			case "preview":
+				if envMsg.Preview != nil {
+					if err := writeEnvelope(RunStreamEnvelope{Kind: "preview", Preview: envMsg.Preview}); err != nil {
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
+// handleRunVNCWS proxies noVNC binary WebSocket frames <-> 127.0.0.1:5900 inside
+// the run's bound L1 environment via Hub.OpenEnvTCP(ctx, envID, 5900).
+func (m *Module) handleRunVNCWS(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	run, err := m.store.GetRun(r.Context(), id)
+	if errors.Is(err, l1store.ErrNotFound) {
+		hub.WriteJSONError(w, http.StatusNotFound, "run not found")
+		return
+	}
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if env, gErr := m.hub.GetEnvironment(r.Context(), run.EnvironmentID); gErr == nil && env != nil {
+		if env.State == l1proto.EnvStateHibernated {
+			hub.WriteAPIError(w, http.StatusConflict, hub.APIErrorBody{
+				Error: "environment is hibernated",
+				Code:  "environment_hibernated",
+				State: string(env.State),
+			})
+			return
+		}
+	}
+
+	stream, err := m.hub.OpenEnvTCP(r.Context(), run.EnvironmentID, l1proto.PortVNC)
+	if err != nil {
+		hub.WriteNodeRPCError(w, err)
+		return
+	}
+	defer stream.Close()
+
+	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		Subprotocols:       []string{"binary"},
+		InsecureSkipVerify: true,
+	})
+	if err != nil {
+		return
+	}
+	ws.SetReadLimit(16 << 20)
+
+	ctx, cancel := context.WithCancel(m.hub.Context())
+	defer cancel()
+
+	wsConn := websocket.NetConn(ctx, ws, websocket.MessageBinary)
+	defer wsConn.Close()
+
+	spliceBidirectional(ctx, cancel, wsConn, stream)
+}
+
+// --- Helpers ---
+
+func (m *Module) loadRunEnvAndPreviews(ctx context.Context, envID string, r *http.Request) (*hub.EnvironmentResponse, []hub.PreviewResponse) {
+	if envID == "" {
+		return nil, []hub.PreviewResponse{}
+	}
+	env, err := m.hub.GetEnvironment(ctx, envID)
+	if err != nil || env == nil {
+		return nil, []hub.PreviewResponse{}
+	}
+
+	cp := *env
+	cp.Lease.ActiveSSHConnections = m.hub.ActiveStreamCount(env.ID)
+
+	rawPrevs, _ := m.hub.Store().ListEnvironmentPreviews(ctx, env.ID)
+	previews := make([]hub.PreviewResponse, 0, len(rawPrevs))
+	baseURL := strings.TrimRight(strings.TrimSpace(m.hub.Config().PublicURL), "/")
+	if baseURL == "" && r != nil && strings.TrimSpace(r.Host) != "" {
+		scheme := "http"
+		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+			scheme = "https"
+		}
+		baseURL = scheme + "://" + strings.TrimSpace(r.Host)
+	}
+	previewDomain := strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(m.hub.Config().PreviewDomain)), "https://"), "http://")
+	previewDomain = strings.TrimRight(strings.TrimPrefix(strings.TrimPrefix(previewDomain, "*."), "."), "/")
+	previewScheme := strings.ToLower(strings.TrimSpace(m.hub.Config().PreviewScheme))
+	if previewScheme != "https" && previewScheme != "http" {
+		if strings.HasPrefix(strings.ToLower(baseURL), "https://") {
+			previewScheme = "https"
+		} else {
+			previewScheme = "http"
+		}
+	}
+
+	for _, p := range rawPrevs {
+		fallback := p.Path
+		if baseURL != "" {
+			fallback = baseURL + p.Path
+		}
+		primaryURL := fallback
+		if previewDomain != "" && cp.Slug != "" {
+			primaryURL = fmt.Sprintf("%s://%s-%d.%s/", previewScheme, cp.Slug, p.VMPort, previewDomain)
+		}
+		previews = append(previews, hub.PreviewResponse{
+			EnvironmentPreview: p,
+			URL:                primaryURL,
+			FallbackURL:        fallback,
+		})
+	}
+
+	sshHost := cp.ID + ".litchi.internal"
+	if cp.Slug != "" {
+		sshHost = cp.Slug + ".litchi.internal"
+	}
+	workspaceRoot := "/workspace"
+	projectRoot := workspaceRoot
+	orcaRoot := corebp.OrcaRootPrimary
+	if bp, bErr := corebp.Parse([]byte(cp.BlueprintYAML)); bErr == nil {
+		if wsRoot := strings.TrimSpace(bp.Workspace.Root); wsRoot != "" {
+			workspaceRoot = wsRoot
+			projectRoot = workspaceRoot
+		}
+		orcaRoot = bp.EffectiveOrcaRoot()
+	}
+	if orcaRoot != corebp.OrcaRootWorkspace && len(cp.Repos) > 0 {
+		primary := cp.Repos[0]
+		for _, repo := range cp.Repos {
+			if repo.Primary {
+				primary = repo
+				break
+			}
+		}
+		if p := strings.TrimSpace(primary.Path); p != "" && p != "." {
+			if strings.HasPrefix(p, "/") {
+				projectRoot = p
+			} else {
+				projectRoot = strings.TrimRight(workspaceRoot, "/") + "/" + strings.TrimPrefix(p, "/")
+			}
+		}
+	}
+
+	return &hub.EnvironmentResponse{
+		Environment:   cp,
+		SSHHost:       sshHost,
+		WorkspaceRoot: workspaceRoot,
+		ProjectRoot:   projectRoot,
+		OrcaRoot:      orcaRoot,
+		Previews:      previews,
+	}, previews
+}
+
+func deriveRunTitle(prompt string) string {
+	line := prompt
+	if idx := strings.IndexAny(line, "\r\n"); idx >= 0 {
+		line = line[:idx]
+	}
+	line = strings.TrimSpace(line)
+	const maxRunes = 80
+	if utf8.RuneCountInString(line) <= maxRunes {
+		return line
+	}
+	runes := []rune(line)
+	return string(runes[:maxRunes-1]) + "…"
+}
+
+func parseAfterSeq(r *http.Request) (int64, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get("after_seq"))
+	if raw == "" {
+		return 0, nil
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < 0 {
+		return 0, fmt.Errorf("invalid after_seq %q", raw)
+	}
+	return v, nil
+}
+
+func decodeBase64Flexible(s string) ([]byte, error) {
+	cleaned := strings.TrimSpace(s)
+	if cleaned == "" {
+		return []byte{}, nil
+	}
+	if b, err := base64.StdEncoding.DecodeString(cleaned); err == nil {
+		return b, nil
+	}
+	return base64.RawStdEncoding.DecodeString(cleaned)
+}
+
+func spliceBidirectional(ctx context.Context, cancel context.CancelFunc, a, b io.ReadWriteCloser) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		defer cancel()
+		_, _ = io.Copy(b, a)
+	}()
+
+	go func() {
+		defer wg.Done()
+		defer cancel()
+		_, _ = io.Copy(a, b)
+	}()
+
+	<-ctx.Done()
+	_ = a.Close()
+	_ = b.Close()
+	wg.Wait()
+}

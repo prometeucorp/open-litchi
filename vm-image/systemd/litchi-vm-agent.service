@@ -1,7 +1,7 @@
 [Unit]
 Description=Open Litchi VM Agent Daemon
-After=network-online.target docker.service litchi-xvfb.service
-Wants=network-online.target litchi-xvfb.service litchi-vnc.service litchi-browser.service
+After=network-online.target docker.service ssh.service
+Wants=network-online.target ssh.service
 
 [Service]
 Type=simple

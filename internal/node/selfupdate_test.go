@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/prometeucorp/open-litchi/internal/protocol"
+	"github.com/prometeucorp/open-litchi/internal/sandbox"
 	"github.com/prometeucorp/open-litchi/internal/sandbox/mock"
 	"github.com/prometeucorp/open-litchi/internal/version"
 )
@@ -71,7 +73,18 @@ func TestCollectCapabilitiesReportsVersionArchAndBaseImage(t *testing.T) {
 		t.Fatalf("caps.BaseImageName = %q, want litchi-base-vm", caps.BaseImageName)
 	}
 	if !caps.BaseImageReady {
-		t.Fatal("expected BaseImageReady=true for mock driver")
+		t.Fatal("expected BaseImageReady=true for mock driver (no ImageManager)")
+	}
+	if caps.Provider != "mock" || caps.ProviderKind != "self_hosted" || !caps.SupportsSnapshots || !caps.SupportsHibernate {
+		t.Fatalf("unexpected driver capability projection: %+v", caps)
+	}
+	if caps.AutonomousSupported {
+		t.Fatal("expected AutonomousSupported=false before L2 plugin attaches")
+	}
+	d.SetAutonomousSupported(true)
+	caps2 := d.collectCapabilities(context.Background(), []string{})
+	if !caps2.AutonomousSupported {
+		t.Fatal("expected AutonomousSupported=true after SetAutonomousSupported(true)")
 	}
 }
 
@@ -201,11 +214,38 @@ func TestDownloadSplitPartsAndHash(t *testing.T) {
 	}
 }
 
-type fakeIncusDriver struct {
+// fakeImageManagerDriver simulates a local-image driver (like Incus) implementing
+// sandbox.ImageManager without shelling out to any CLI binary.
+type fakeImageManagerDriver struct {
 	*mock.Driver
+
+	mu         sync.Mutex
+	ready      bool
+	infoText   string
+	importErr  error
+	importPath string
 }
 
-func (fakeIncusDriver) Name() string { return "incus" }
+var _ sandbox.ImageManager = (*fakeImageManagerDriver)(nil)
+
+func (f *fakeImageManagerDriver) Name() string { return "incus" }
+
+func (f *fakeImageManagerDriver) CheckBaseImage(_ context.Context, _ string) (bool, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.ready, f.infoText, nil
+}
+
+func (f *fakeImageManagerDriver) ImportBaseImage(_ context.Context, tarPath, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.importErr != nil {
+		return f.importErr
+	}
+	f.ready = true
+	f.importPath = tarPath
+	return nil
+}
 
 func TestHandleSelfUpdateRejectedWhileBaseImageUpdating(t *testing.T) {
 	d := New(Config{
@@ -277,30 +317,10 @@ func TestBaseImageUpdateProgressPhasesAndVersionPersistence(t *testing.T) {
 	defer ts.Close()
 
 	tmpDir := t.TempDir()
-	importedMarker := filepath.Join(tmpDir, "imported")
 	versionFile := filepath.Join(tmpDir, "state", "base-image-version")
-	fakeIncus := filepath.Join(tmpDir, "fake-incus.sh")
-	incusScript := fmt.Sprintf(`#!/bin/sh
-set -eu
-MARKER=%q
-if [ "${1:-}" = "image" ] && [ "${2:-}" = "import" ]; then
-  printf 'imported\n' > "$MARKER"
-  exit 0
-fi
-if [ "${1:-}" = "image" ] && [ "${2:-}" = "alias" ] && [ "${3:-}" = "delete" ]; then
-  exit 0
-fi
-if [ "${1:-}" = "image" ] && [ "${2:-}" = "info" ]; then
-  if [ -f "$MARKER" ]; then
-    printf 'Fingerprint: abc123\nProperties:\n  description: Open Litchi base image (vm, Antigravity CLI (agy))\n'
-    exit 0
-  fi
-  exit 1
-fi
-exit 0
-`, importedMarker)
-	if err := os.WriteFile(fakeIncus, []byte(incusScript), 0o755); err != nil {
-		t.Fatalf("write fake incus: %v", err)
+	drv := &fakeImageManagerDriver{
+		Driver:   mock.New(mock.Config{BaseDir: tmpDir}),
+		infoText: "Fingerprint: abc123\nProperties:\n  description: Open Litchi base image (vm, Antigravity CLI (agy))\n",
 	}
 
 	var (
@@ -311,12 +331,11 @@ exit 0
 	d := New(Config{
 		NodeID:      "prog-node",
 		NodeName:    "Progress Node",
-		Driver:      fakeIncusDriver{Driver: mock.New(mock.Config{BaseDir: tmpDir})},
+		Driver:      drv,
 		BaseImageVM: "litchi-base-vm",
 		UpdateHooks: SelfUpdateHooks{
 			GitHubAPIBase:             ts.URL,
 			GitHubDownloadBase:        ts.URL,
-			IncusBin:                  fakeIncus,
 			BuildBaseScript:           filepath.Join(tmpDir, "missing-build-base.sh"),
 			BaseImageVersionFile:      versionFile,
 			ProgressHeartbeatInterval: 10 * time.Millisecond,
@@ -382,19 +401,12 @@ exit 0
 
 	wantOrder := []string{"downloading", "verifying", "importing", ""}
 	if strings.Join(phasesSeen, "->") != strings.Join(wantOrder, "->") {
-		t.Fatalf("observed phase order = %v, want %v (all heartbeats=%+v)", phasesSeen, wantOrder, snaps)
+		t.Fatalf("observed phase order = %v, want %v", phasesSeen, wantOrder)
 	}
-	if !sawMidDownload {
-		t.Fatalf("expected downloading progress telemetry with non-zero bytes/pct; heartbeats=%+v", snaps)
-	}
-	if !sawVerifying100 {
-		t.Fatalf("expected verifying phase at 100%% with total=%d; heartbeats=%+v", totalBytes, snaps)
-	}
-	if !sawImporting100 {
-		t.Fatalf("expected importing phase at 100%% with total=%d; heartbeats=%+v", totalBytes, snaps)
+	if !sawMidDownload || !sawVerifying100 || !sawImporting100 {
+		t.Fatalf("missing expected progress milestones: mid=%v ver=%v imp=%v", sawMidDownload, sawVerifying100, sawImporting100)
 	}
 
-	// Verify version file persisted on disk and reported by collectCapabilities.
 	verBytes, err := os.ReadFile(versionFile)
 	if err != nil {
 		t.Fatalf("read version file %s: %v", versionFile, err)
@@ -404,17 +416,8 @@ exit 0
 	}
 
 	caps := d.collectCapabilities(context.Background(), []string{})
-	if !caps.BaseImageReady {
-		t.Fatal("expected BaseImageReady=true after import")
-	}
-	if caps.BaseImageUpdating {
-		t.Fatal("expected BaseImageUpdating=false after import")
-	}
-	if caps.BaseImagePhase != "" || caps.BaseImageError != "" {
-		t.Fatalf("expected empty phase/error after import, got phase=%q err=%q", caps.BaseImagePhase, caps.BaseImageError)
-	}
-	if caps.BaseImageVersion != tag {
-		t.Fatalf("caps.BaseImageVersion = %q, want %q", caps.BaseImageVersion, tag)
+	if !caps.BaseImageReady || caps.BaseImageUpdating || caps.BaseImageVersion != tag {
+		t.Fatalf("unexpected capabilities after import: %+v", caps)
 	}
 }
 
@@ -449,33 +452,10 @@ func TestBaseImageUpdateFailedImportSetsErrorAndClearsOnRetry(t *testing.T) {
 	defer ts.Close()
 
 	tmpDir := t.TempDir()
-	failFlag := filepath.Join(tmpDir, "fail_import")
-	if err := os.WriteFile(failFlag, []byte("1\n"), 0o644); err != nil {
-		t.Fatalf("write fail flag: %v", err)
-	}
-	importedMarker := filepath.Join(tmpDir, "imported")
 	versionFile := filepath.Join(tmpDir, "base-image-version")
-	fakeIncus := filepath.Join(tmpDir, "fake-incus.sh")
-	incusScript := fmt.Sprintf(`#!/bin/sh
-set -eu
-FAIL_FLAG=%q
-MARKER=%q
-if [ "${1:-}" = "image" ] && [ "${2:-}" = "import" ]; then
-  if [ -f "$FAIL_FLAG" ]; then
-    echo "Error: storage pool full" >&2
-    exit 1
-  fi
-  printf 'ok\n' > "$MARKER"
-  exit 0
-fi
-if [ "${1:-}" = "image" ] && [ "${2:-}" = "info" ]; then
-  [ -f "$MARKER" ] && exit 0
-  exit 1
-fi
-exit 0
-`, failFlag, importedMarker)
-	if err := os.WriteFile(fakeIncus, []byte(incusScript), 0o755); err != nil {
-		t.Fatalf("write fake incus: %v", err)
+	drv := &fakeImageManagerDriver{
+		Driver:    mock.New(mock.Config{BaseDir: tmpDir}),
+		importErr: errors.New("Error: storage pool full"),
 	}
 
 	errDone := make(chan protocol.NodeCapabilities, 1)
@@ -483,12 +463,11 @@ exit 0
 	d := New(Config{
 		NodeID:      "fail-node",
 		NodeName:    "Fail Node",
-		Driver:      fakeIncusDriver{Driver: mock.New(mock.Config{BaseDir: tmpDir})},
+		Driver:      drv,
 		BaseImageVM: "litchi-base-vm",
 		UpdateHooks: SelfUpdateHooks{
 			GitHubAPIBase:        ts.URL,
 			GitHubDownloadBase:   ts.URL,
-			IncusBin:             fakeIncus,
 			BuildBaseScript:      filepath.Join(tmpDir, "missing-build-base.sh"),
 			BaseImageVersionFile: versionFile,
 			OnHeartbeat: func(caps protocol.NodeCapabilities) {
@@ -518,19 +497,14 @@ exit 0
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for failed import error heartbeat")
 	}
-
-	if errCaps.BaseImagePhase != "error" {
-		t.Fatalf("BaseImagePhase = %q, want error", errCaps.BaseImagePhase)
-	}
-	if errCaps.BaseImageError == "" || !strings.Contains(errCaps.BaseImageError, "storage pool full") {
-		t.Fatalf("expected concise import error mentioning storage pool full, got %q", errCaps.BaseImageError)
-	}
-	if errCaps.BaseImageUpdating {
-		t.Fatal("expected BaseImageUpdating=false after failed import")
+	if errCaps.BaseImagePhase != "error" || !strings.Contains(errCaps.BaseImageError, "storage pool full") || errCaps.BaseImageUpdating {
+		t.Fatalf("unexpected error caps: %+v", errCaps)
 	}
 
-	// Remove failure flag and trigger a new update: lastError must clear immediately and succeed.
-	_ = os.Remove(failFlag)
+	drv.mu.Lock()
+	drv.importErr = nil
+	drv.mu.Unlock()
+
 	if _, err := d.handleUpdateBaseImage(context.Background(), nil); err != nil {
 		t.Fatalf("handleUpdateBaseImage (retry run): %v", err)
 	}
@@ -545,42 +519,34 @@ exit 0
 	}
 }
 
-func TestCollectCapabilitiesBaseImageVersionFallbackFromIncusInfo(t *testing.T) {
+func TestCollectCapabilitiesBaseImageVersionFallbackFromImageManagerInfo(t *testing.T) {
 	tmpDir := t.TempDir()
-	infoFile := filepath.Join(tmpDir, "incus-info.txt")
-	fakeIncus := filepath.Join(tmpDir, "fake-incus.sh")
-	script := fmt.Sprintf(`#!/bin/sh
-cat %q
-`, infoFile)
-	if err := os.WriteFile(fakeIncus, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake incus: %v", err)
+	drv := &fakeImageManagerDriver{
+		Driver:   mock.New(mock.Config{BaseDir: tmpDir}),
+		ready:    true,
+		infoText: "Properties:\n  description: Open Litchi base image (vm, Antigravity CLI (agy))\n",
 	}
 
 	d := New(Config{
 		NodeID:      "fallback-node",
 		NodeName:    "Fallback Node",
-		Driver:      fakeIncusDriver{Driver: mock.New(mock.Config{BaseDir: tmpDir})},
+		Driver:      drv,
 		BaseImageVM: "litchi-base-vm",
 		UpdateHooks: SelfUpdateHooks{
-			IncusBin:             fakeIncus,
 			BaseImageVersionFile: filepath.Join(tmpDir, "nonexistent-version-file"),
 		},
 	})
 
-	// 1. Pre-v0.2.0 image mentioning Antigravity in incus image info -> reports v0.1.3+ fallback.
-	if err := os.WriteFile(infoFile, []byte("Properties:\n  description: Open Litchi base image (vm, Antigravity CLI (agy))\n"), 0o644); err != nil {
-		t.Fatalf("write infoFile: %v", err)
-	}
 	caps := d.collectCapabilities(context.Background(), []string{})
 	if !caps.BaseImageReady || caps.BaseImageVersion != "v0.1.3+" {
 		t.Fatalf("Antigravity fallback caps = (ready=%v, version=%q), want (true, v0.1.3+)", caps.BaseImageReady, caps.BaseImageVersion)
 	}
 
-	// 2. Older legacy image without Antigravity -> leaves BaseImageVersion empty so UI offers update.
+	drv.mu.Lock()
+	drv.infoText = "Properties:\n  description: Open Litchi base image (vm, Claude Code)\n"
+	drv.mu.Unlock()
 	d.invalidateBaseImageCache()
-	if err := os.WriteFile(infoFile, []byte("Properties:\n  description: Open Litchi base image (vm, Claude Code)\n"), 0o644); err != nil {
-		t.Fatalf("write infoFile: %v", err)
-	}
+
 	caps2 := d.collectCapabilities(context.Background(), []string{})
 	if !caps2.BaseImageReady || caps2.BaseImageVersion != "" {
 		t.Fatalf("legacy fallback caps = (ready=%v, version=%q), want (true, \"\")", caps2.BaseImageReady, caps2.BaseImageVersion)

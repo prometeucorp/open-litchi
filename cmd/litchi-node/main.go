@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -28,9 +29,11 @@ func main() {
 	}
 
 	showVersion := flag.Bool("version", false, "Print version information and exit")
-	enrollMode := flag.Bool("enroll", false, "Enroll this node with Control Tower using --join-token, write --env-out, and exit")
+	enrollMode := flag.Bool("enroll", false, "Enroll this node with Control Plane using --join-token, write --env-out, and exit")
 	joinToken := flag.String("join-token", os.Getenv("LITCHI_JOIN_TOKEN"), "One-time enrollment join token (used with --enroll)")
 	envOut := flag.String("env-out", envOrDefault("LITCHI_ENV_OUT", "/etc/litchi/node.env"), "Output path for generated node env file (used with --enroll)")
+
+	autonomous := flag.Bool("autonomous", defaultAutonomousEnabled(), "Enable Layer 2 autonomous runner plugin (env: LITCHI_AUTONOMOUS)")
 
 	serverURL := flag.String("server-url", envOrDefault("LITCHI_SERVER_URL", "ws://127.0.0.1:8090/ws/node"), "Control plane node WebSocket or HTTP base URL")
 	nodeID := flag.String("node-id", os.Getenv("LITCHI_NODE_ID"), "Stable node ID (defaults to sanitized node-name)")
@@ -45,9 +48,11 @@ func main() {
 	vmAgentBin := flag.String("vm-agent-bin", os.Getenv("LITCHI_VM_AGENT_BIN"), "Path to litchi-vm-agent binary (mock driver)")
 	mockBaseDir := flag.String("mock-base-dir", os.Getenv("LITCHI_MOCK_BASE_DIR"), "Base temp directory for mock sandboxes")
 	claudeBin := flag.String("claude-bin", os.Getenv("LITCHI_CLAUDE_BIN"), "Override Claude CLI binary path (mock driver)")
+	codexBin := flag.String("codex-bin", os.Getenv("LITCHI_CODEX_BIN"), "Override Codex CLI binary path (mock driver)")
+	openCodeBin := flag.String("opencode-bin", os.Getenv("LITCHI_OPENCODE_BIN"), "Override OpenCode CLI binary path (mock driver)")
 	agyBin := flag.String("agy-bin", os.Getenv("LITCHI_AGY_BIN"), "Override Antigravity CLI (agy) binary path (mock driver)")
 	mcpPath := flag.String("mcp-path", os.Getenv("LITCHI_MCP_PATH"), "Path to litchi-mcp entrypoint (mock driver)")
-	claudeAuthMode := flag.String("claude-auth-mode", envOrDefault("LITCHI_CLAUDE_AUTH_MODE", node.AuthModeNone), "Runtime Claude auth injection mode: none, api_key, or oauth_copy")
+	claudeAuthMode := flag.String("claude-auth-mode", envOrDefault("LITCHI_CLAUDE_AUTH_MODE", "none"), "Runtime host Claude auth fallback mode (L2 autonomous): none, api_key, or oauth_copy")
 	anthropicKeyFile := flag.String("anthropic-key-file", os.Getenv("LITCHI_ANTHROPIC_KEY_FILE"), "File containing Anthropic API key (for claude-auth-mode=api_key)")
 	claudeHome := flag.String("claude-home", os.Getenv("LITCHI_CLAUDE_HOME"), "Host home directory containing .claude/.credentials.json (for claude-auth-mode=oauth_copy)")
 	gitAuthMode := flag.String("git-auth-mode", envOrDefault("LITCHI_GIT_AUTH_MODE", node.GitAuthModeNone), "Fallback host Git HTTPS auth mode when Control Plane provides no token: none or gh_cli")
@@ -87,9 +92,6 @@ func main() {
 		effectiveNodeName = defaultHost
 	}
 
-	if err := node.ValidateAuthMode(*claudeAuthMode); err != nil {
-		logger.Fatalf("invalid configuration: %v", err)
-	}
 	if err := node.ValidateGitAuthMode(*gitAuthMode); err != nil {
 		logger.Fatalf("invalid configuration: %v", err)
 	}
@@ -104,11 +106,14 @@ func main() {
 		drv = d
 	case "mock":
 		drv = mock.New(mock.Config{
-			VMAgentBin: *vmAgentBin,
-			BaseDir:    *mockBaseDir,
-			ClaudeBin:  *claudeBin,
-			AgyBin:     *agyBin,
-			MCPPath:    *mcpPath,
+			VMAgentBin:        *vmAgentBin,
+			BaseDir:           *mockBaseDir,
+			DisableAutonomous: !*autonomous,
+			ClaudeBin:         *claudeBin,
+			CodexBin:          *codexBin,
+			OpenCodeBin:       *openCodeBin,
+			AgyBin:            *agyBin,
+			MCPPath:           *mcpPath,
 		})
 	default:
 		logger.Fatalf("unsupported --driver %q (expected incus or mock)", *driverName)
@@ -124,18 +129,21 @@ func main() {
 		BaseImageVM:        *baseImageVM,
 		BaseImageContainer: *baseImageContainer,
 		Profile:            *profile,
-		ClaudeAuthMode:     *claudeAuthMode,
-		AnthropicKeyFile:   *anthropicKeyFile,
-		ClaudeHome:         *claudeHome,
 		GitAuthMode:        *gitAuthMode,
 		HeartbeatInterval:  *heartbeatInterval,
 	})
 
+	cleanupPlugin, err := attachAutonomousPlugin(daemon, *autonomous, *claudeAuthMode, *anthropicKeyFile, *claudeHome)
+	if err != nil {
+		logger.Fatalf("init autonomous node plugin: %v", err)
+	}
+	defer cleanupPlugin()
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	logger.Printf("starting litchi-node %s name=%s driver=%s server=%s auth_mode=%s git_auth_mode=%s",
-		version.Version, effectiveNodeName, drv.Name(), *serverURL, *claudeAuthMode, *gitAuthMode)
+	logger.Printf("starting litchi-node %s name=%s driver=%s server=%s autonomous=%t git_auth_mode=%s",
+		version.Version, effectiveNodeName, drv.Name(), *serverURL, *autonomous, *gitAuthMode)
 
 	if err := daemon.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		logger.Fatalf("node daemon exited with error: %v", err)
@@ -148,6 +156,18 @@ func envOrDefault(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func envBoolOrDefault(key string, fallback bool) bool {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		return fallback
+	}
+	return b
 }
 
 func envDurationOrDefault(key string, fallback time.Duration) time.Duration {

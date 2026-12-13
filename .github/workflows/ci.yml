@@ -39,24 +39,32 @@ jobs:
         run: |
           cd packages/web
           npm ci
+          npx tsc -p tsconfig.hub.json --noEmit
           npm run build
+          npm run check:boundaries -- --check-dist
           cd ../..
-          mkdir -p internal/controlplane/webui/dist
-          rm -rf internal/controlplane/webui/dist/*
-          cp -R packages/web/dist/* internal/controlplane/webui/dist/
-          touch internal/controlplane/webui/dist/.gitkeep
+          mkdir -p internal/hub/webui/dist
+          rm -rf internal/hub/webui/dist/*
+          cp -R packages/web/dist/* internal/hub/webui/dist/
+          touch internal/hub/webui/dist/.gitkeep
 
       - name: Run go vet
-        run: go vet ./...
+        run: |
+          go vet ./...
+          go vet -tags coreonly ./cmd/litchi-server ./cmd/litchi-node ./cmd/litchi-vm-agent
 
       - name: Run Go test suite with race detector
         run: go test -race -count=1 ./...
 
-      - name: Verify Go binaries compile
+      - name: Verify Go binaries compile (standard & coreonly)
         run: |
           go build ./cmd/litchi-server
           go build ./cmd/litchi-node
           go build ./cmd/litchi-vm-agent
+          go build ./cmd/litchi
+          go build -tags coreonly -o /dev/null ./cmd/litchi-server
+          go build -tags coreonly -o /dev/null ./cmd/litchi-node
+          go build -tags coreonly -o /dev/null ./cmd/litchi-vm-agent
 
   mcp-test:
     name: MCP Server Tests & Build
@@ -98,7 +106,10 @@ jobs:
         run: |
           npm ci
           npm run typecheck
+          npx tsc -p tsconfig.hub.json --noEmit
+          npm run check:boundaries
           npm run build
+          npm run check:boundaries -- --check-dist
 
   scripts-and-hygiene:
     name: Shell Scripts & Repository Hygiene

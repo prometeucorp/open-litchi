@@ -1,5 +1,5 @@
 class OpenLitchi < Formula
-  desc "Self-hosted autonomous coding agents in isolated Incus KVM VMs"
+  desc "Self-hosted Environment Hub & optional autonomous coding agents in isolated VMs"
   homepage "https://github.com/prometeucorp/open-litchi"
   version "__VERSION__"
   license "MIT"
@@ -26,6 +26,7 @@ class OpenLitchi < Formula
 
   def install
     bin.install "litchi-server"
+    bin.install "litchi"
   end
 
   def post_install
@@ -42,13 +43,20 @@ class OpenLitchi < Formula
 
   def caveats
     <<~EOS
-      Open Litchi Control Tower (`litchi-server`) has been installed.
+      Open Litchi Control Tower (`litchi-server`) and CLI (`litchi`) have been installed.
 
       Start in the background with Homebrew services:
         brew services start open-litchi
 
       Then open the Control Tower UI:
         http://127.0.0.1:8090
+
+      Configure the CLI & Orca Desktop integration:
+        litchi login --server http://127.0.0.1:8090
+        litchi orca init --project <project-slug>
+
+      Run in pure Environment Hub mode (disables Layer 2 Autonomous Runner):
+        litchi-server --autonomous=false
 
       Data directory: #{var}/open-litchi
       Log file:       #{var}/log/open-litchi.log
@@ -59,13 +67,11 @@ class OpenLitchi < Formula
         (`tailscale serve --bg http://127.0.0.1:8090`) or run manually with
         operator authentication enabled:
           litchi-server --listen 0.0.0.0:8090 --auth-token <random-secret>
-
-        Then open the Control Tower UI -> Frota -> + Adicionar Node to provision
-        your Linux KVM homelab via 1-click SSH or a Zero-NAT join command.
     EOS
   end
 
   test do
     assert_match version.to_s, shell_output("#{bin}/litchi-server --version")
+    assert_match version.to_s, shell_output("#{bin}/litchi --version")
   end
 end

@@ -1,0 +1,18 @@
+# Reference Orca Desktop (stablyai/orca) recipe for Open Litchi v2.
+# Generate and keep this file + ./.orca/litchi-*.sh in sync automatically via:
+#   litchi orca init --project shopstack
+environmentRecipes:
+  - id: open-litchi
+    name: Open Litchi VM (shopstack)
+    create: ./.orca/litchi-create.sh
+    suspend: ./.orca/litchi-suspend.sh
+    resume: ./.orca/litchi-resume.sh
+    destroy: ./.orca/litchi-destroy.sh
+    passEnv:
+      - LITCHI_*
+      - SSH_AUTH_SOCK
+    timeoutSeconds:
+      create: 300
+      suspend: 60
+      resume: 180
+      destroy: 60

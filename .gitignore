@@ -16,5 +16,5 @@ packages/web/dist/
 packages/litchi-mcp/node_modules/
 packages/litchi-mcp/dist/
 
-internal/controlplane/webui/dist/*
-!internal/controlplane/webui/dist/.gitkeep
+internal/hub/webui/dist/*
+!internal/hub/webui/dist/.gitkeep

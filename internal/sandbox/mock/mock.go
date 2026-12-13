@@ -22,20 +22,25 @@ import (
 	"github.com/prometeucorp/open-litchi/internal/sandbox"
 )
 
-var _ sandbox.Driver = (*Driver)(nil)
+var (
+	_ sandbox.Driver      = (*Driver)(nil)
+	_ sandbox.Snapshotter = (*Driver)(nil)
+)
 
 // Config configures the local mock sandbox driver.
 type Config struct {
-	VMAgentBin  string
-	BaseDir     string
-	ClaudeBin   string
-	CodexBin    string
-	OpenCodeBin string
-	AgyBin      string
-	MCPPath     string
+	VMAgentBin        string
+	BaseDir           string
+	DisableAutonomous bool
+	ClaudeBin         string
+	CodexBin          string
+	OpenCodeBin       string
+	AgyBin            string
+	MCPPath           string
 }
 
 type mockInstance struct {
+	ref          sandbox.InstanceRef
 	spec         sandbox.CreateSpec
 	dir          string
 	workspaceDir string
@@ -73,6 +78,18 @@ func (d *Driver) Name() string {
 	return "mock"
 }
 
+func (d *Driver) Capabilities() sandbox.DriverCapabilities {
+	return sandbox.DriverCapabilities{
+		Provider:          "mock",
+		ProviderKind:      "self_hosted",
+		ElasticCapacity:   false,
+		SupportsSnapshots: true,
+		SupportsHibernate: true,
+		SupportsRegions:   false,
+		SupportedTypes:    []sandbox.RuntimeType{sandbox.RuntimeVM, sandbox.RuntimeContainer},
+	}
+}
+
 func (d *Driver) HostInfo(ctx context.Context) (*protocol.NodeCapabilities, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -91,16 +108,21 @@ func (d *Driver) HostInfo(ctx context.Context) (*protocol.NodeCapabilities, erro
 	sort.Strings(managed)
 
 	return &protocol.NodeCapabilities{
-		Driver:          "mock",
-		OS:              runtime.GOOS,
-		Arch:            runtime.GOARCH,
-		CPUCores:        runtime.NumCPU(),
-		MemoryTotalMB:   8192,
-		MemoryFreeMB:    4096,
-		DiskFreeGB:      50,
-		SupportedTypes:  []string{string(sandbox.RuntimeVM), string(sandbox.RuntimeContainer)},
-		ActiveSessions:  active,
-		ManagedInstance: managed,
+		Driver:             "mock",
+		Provider:           "mock",
+		ProviderKind:       "self_hosted",
+		ElasticCapacity:    false,
+		SupportsSnapshots:  true,
+		SupportsHibernate:  true,
+		OS:                 runtime.GOOS,
+		Arch:               runtime.GOARCH,
+		CPUCores:           runtime.NumCPU(),
+		MemoryTotalMB:      8192,
+		MemoryFreeMB:       4096,
+		DiskFreeGB:         50,
+		SupportedTypes:     []string{string(sandbox.RuntimeVM), string(sandbox.RuntimeContainer)},
+		ActiveEnvironments: active,
+		ManagedInstances:   managed,
 	}, nil
 }
 
@@ -119,34 +141,34 @@ func (d *Driver) ensureBaseDirLocked() (string, error) {
 	return d.baseDir, nil
 }
 
-func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) error {
+func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) (sandbox.InstanceRef, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return sandbox.InstanceRef{}, err
 	}
 	if strings.TrimSpace(spec.Name) == "" {
-		return errors.New("mock create: instance name is required")
+		return sandbox.InstanceRef{}, errors.New("mock create: instance name is required")
 	}
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	if _, exists := d.instances[spec.Name]; exists {
-		return fmt.Errorf("mock instance %q already exists", spec.Name)
+		return sandbox.InstanceRef{}, fmt.Errorf("mock instance %q already exists", spec.Name)
 	}
 
 	baseDir, err := d.ensureBaseDirLocked()
 	if err != nil {
-		return err
+		return sandbox.InstanceRef{}, err
 	}
 
 	instDir := filepath.Join(baseDir, sanitizeFilename(spec.Name))
 	workspaceDir := filepath.Join(instDir, "workspace")
 	homeDir := filepath.Join(instDir, "home")
 	if err := os.MkdirAll(workspaceDir, 0o755); err != nil {
-		return fmt.Errorf("create mock workspace dir: %w", err)
+		return sandbox.InstanceRef{}, fmt.Errorf("create mock workspace dir: %w", err)
 	}
 	if err := os.MkdirAll(homeDir, 0o700); err != nil {
-		return fmt.Errorf("create mock home dir: %w", err)
+		return sandbox.InstanceRef{}, fmt.Errorf("create mock home dir: %w", err)
 	}
 
 	// Keep the Unix socket path short (< 104 bytes on macOS) even when BaseDir
@@ -154,22 +176,28 @@ func (d *Driver) Create(ctx context.Context, spec sandbox.CreateSpec) error {
 	sockPath := shortSocketPath(instDir, spec.Name)
 	_ = os.Remove(sockPath)
 
+	ref := sandbox.InstanceRef{
+		ID:     spec.Name,
+		Name:   spec.Name,
+		Region: spec.Region,
+	}
 	d.instances[spec.Name] = &mockInstance{
+		ref:          ref,
 		spec:         spec,
 		dir:          instDir,
 		workspaceDir: workspaceDir,
 		homeDir:      homeDir,
 		sockPath:     sockPath,
 	}
-	return nil
+	return ref, nil
 }
 
-func (d *Driver) CreateFromSnapshot(ctx context.Context, spec sandbox.CreateSpec, sourceSnapshot string) error {
+func (d *Driver) CreateFromSnapshot(ctx context.Context, spec sandbox.CreateSpec, sourceSnapshot string) (sandbox.InstanceRef, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return sandbox.InstanceRef{}, err
 	}
 	if strings.TrimSpace(sourceSnapshot) == "" {
-		return errors.New("mock create from snapshot: sourceSnapshot is required")
+		return sandbox.InstanceRef{}, errors.New("mock create from snapshot: sourceSnapshot is required")
 	}
 
 	d.mu.Lock()
@@ -185,11 +213,12 @@ func (d *Driver) CreateFromSnapshot(ctx context.Context, spec sandbox.CreateSpec
 	}
 	d.mu.Unlock()
 	if !ok {
-		return fmt.Errorf("mock snapshot %q not found", sourceSnapshot)
+		return sandbox.InstanceRef{}, fmt.Errorf("mock snapshot %q not found", sourceSnapshot)
 	}
 
-	if err := d.Create(ctx, spec); err != nil {
-		return err
+	ref, err := d.Create(ctx, spec)
+	if err != nil {
+		return sandbox.InstanceRef{}, err
 	}
 
 	d.mu.Lock()
@@ -198,30 +227,32 @@ func (d *Driver) CreateFromSnapshot(ctx context.Context, spec sandbox.CreateSpec
 	d.mu.Unlock()
 
 	if err := copyDirRecursive(snapDir, wsDir); err != nil {
-		_ = d.Delete(context.Background(), spec.Name)
-		return fmt.Errorf("copy mock snapshot %q -> %q: %w", sourceSnapshot, spec.Name, err)
+		_ = d.Delete(context.Background(), ref)
+		return sandbox.InstanceRef{}, fmt.Errorf("copy mock snapshot %q -> %q: %w", sourceSnapshot, spec.Name, err)
 	}
-	return nil
+	return ref, nil
 }
 
-func (d *Driver) CreateSnapshot(ctx context.Context, instanceName, snapshotName string) error {
+func (d *Driver) CreateSnapshot(ctx context.Context, ref sandbox.InstanceRef, snapshotName string) (sandbox.SnapshotRef, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return sandbox.SnapshotRef{}, err
 	}
-	if strings.TrimSpace(instanceName) == "" || strings.TrimSpace(snapshotName) == "" {
-		return errors.New("mock create snapshot: instanceName and snapshotName are required")
+	instanceName := refName(ref)
+	snapshotName = strings.TrimSpace(snapshotName)
+	if instanceName == "" || snapshotName == "" {
+		return sandbox.SnapshotRef{}, errors.New("mock create snapshot: instance ref and snapshotName are required")
 	}
 
 	d.mu.Lock()
 	inst, ok := d.instances[instanceName]
 	if !ok {
 		d.mu.Unlock()
-		return fmt.Errorf("mock instance %q not found", instanceName)
+		return sandbox.SnapshotRef{}, fmt.Errorf("mock instance %q not found", instanceName)
 	}
 	baseDir, err := d.ensureBaseDirLocked()
 	if err != nil {
 		d.mu.Unlock()
-		return err
+		return sandbox.SnapshotRef{}, err
 	}
 	wsDir := inst.workspaceDir
 	d.mu.Unlock()
@@ -229,26 +260,33 @@ func (d *Driver) CreateSnapshot(ctx context.Context, instanceName, snapshotName 
 	snapDir := filepath.Join(baseDir, "_snapshots", sanitizeFilename(instanceName), sanitizeFilename(snapshotName))
 	_ = os.RemoveAll(snapDir)
 	if err := os.MkdirAll(snapDir, 0o755); err != nil {
-		return fmt.Errorf("mkdir mock snapshot dir: %w", err)
+		return sandbox.SnapshotRef{}, fmt.Errorf("mkdir mock snapshot dir: %w", err)
 	}
 	if err := copyDirRecursive(wsDir, snapDir); err != nil {
 		_ = os.RemoveAll(snapDir)
-		return fmt.Errorf("copy workspace to mock snapshot: %w", err)
+		return sandbox.SnapshotRef{}, fmt.Errorf("copy workspace to mock snapshot: %w", err)
 	}
 
+	sizeBytes := dirSizeBytes(snapDir)
 	key := instanceName + "/" + snapshotName
 	d.mu.Lock()
 	d.snapshots[key] = snapDir
 	d.mu.Unlock()
-	return nil
+	return sandbox.SnapshotRef{
+		Ref:       key,
+		SizeBytes: sizeBytes,
+	}, nil
 }
 
-func (d *Driver) DeleteSnapshot(ctx context.Context, instanceName, snapshotName string) error {
+func (d *Driver) DeleteSnapshot(ctx context.Context, snapshotRef string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if snapshotName == "" && strings.Contains(instanceName, "/") {
-		instanceName, snapshotName, _ = strings.Cut(instanceName, "/")
+	instanceName, snapshotName, hasSlash := strings.Cut(strings.TrimSpace(snapshotRef), "/")
+	instanceName = strings.TrimSpace(instanceName)
+	snapshotName = strings.TrimSpace(snapshotName)
+	if !hasSlash || instanceName == "" || snapshotName == "" {
+		return fmt.Errorf("mock delete snapshot: invalid snapshot ref %q (expected instance/snapshot)", snapshotRef)
 	}
 	key := instanceName + "/" + snapshotName
 
@@ -258,7 +296,7 @@ func (d *Driver) DeleteSnapshot(ctx context.Context, instanceName, snapshotName 
 	baseDir := d.baseDir
 	d.mu.Unlock()
 
-	if snapDir == "" && baseDir != "" && instanceName != "" && snapshotName != "" {
+	if snapDir == "" && baseDir != "" {
 		snapDir = filepath.Join(baseDir, "_snapshots", sanitizeFilename(instanceName), sanitizeFilename(snapshotName))
 	}
 	if snapDir != "" {
@@ -267,10 +305,11 @@ func (d *Driver) DeleteSnapshot(ctx context.Context, instanceName, snapshotName 
 	return nil
 }
 
-func (d *Driver) Start(ctx context.Context, name string) error {
+func (d *Driver) Start(ctx context.Context, ref sandbox.InstanceRef) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	name := refName(ref)
 
 	vmAgentBin, err := d.resolveVMAgentBin()
 	if err != nil {
@@ -299,29 +338,39 @@ func (d *Driver) Start(ctx context.Context, name string) error {
 	args := []string{
 		"daemon",
 		"--sock", inst.sockPath,
-		"--internal-addr", "127.0.0.1:0",
-		"--llm-proxy-addr", "127.0.0.1:0",
 		"--workspace", inst.workspaceDir,
 	}
-	if d.cfg.MCPPath != "" {
-		args = append(args, "--mcp-path", d.cfg.MCPPath)
-	}
-	if d.cfg.ClaudeBin != "" {
-		args = append(args, "--claude-bin", d.cfg.ClaudeBin)
-	}
-	if d.cfg.CodexBin != "" {
-		args = append(args, "--codex-bin", d.cfg.CodexBin)
-	}
-	if d.cfg.OpenCodeBin != "" {
-		args = append(args, "--opencode-bin", d.cfg.OpenCodeBin)
-	}
-	if d.cfg.AgyBin != "" {
-		args = append(args, "--agy-bin", d.cfg.AgyBin)
+	if d.cfg.DisableAutonomous {
+		args = append(args, "--autonomous=false")
+	} else {
+		args = append(args,
+			"--internal-addr", "127.0.0.1:0",
+			"--llm-proxy-addr", "127.0.0.1:0",
+		)
+		if d.cfg.MCPPath != "" {
+			args = append(args, "--mcp-path", d.cfg.MCPPath)
+		}
+		if d.cfg.ClaudeBin != "" {
+			args = append(args, "--claude-bin", d.cfg.ClaudeBin)
+		}
+		if d.cfg.CodexBin != "" {
+			args = append(args, "--codex-bin", d.cfg.CodexBin)
+		}
+		if d.cfg.OpenCodeBin != "" {
+			args = append(args, "--opencode-bin", d.cfg.OpenCodeBin)
+		}
+		if d.cfg.AgyBin != "" {
+			args = append(args, "--agy-bin", d.cfg.AgyBin)
+		}
 	}
 
 	cmd := exec.Command(vmAgentBin, args...)
 	cmd.Dir = inst.workspaceDir
-	cmd.Env = replaceEnv(os.Environ(), "HOME", inst.homeDir)
+	env := replaceEnv(os.Environ(), "HOME", inst.homeDir)
+	for k, v := range inst.spec.BootstrapEnv {
+		env = replaceEnv(env, k, v)
+	}
+	cmd.Env = env
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 
@@ -355,10 +404,11 @@ func (d *Driver) Start(ctx context.Context, name string) error {
 	return nil
 }
 
-func (d *Driver) WaitReady(ctx context.Context, name string, timeout time.Duration) error {
+func (d *Driver) WaitReady(ctx context.Context, ref sandbox.InstanceRef, timeout time.Duration) error {
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
+	name := refName(ref)
 
 	d.mu.Lock()
 	inst, ok := d.instances[name]
@@ -403,10 +453,11 @@ func (d *Driver) WaitReady(ctx context.Context, name string, timeout time.Durati
 	}
 }
 
-func (d *Driver) OpenBridge(ctx context.Context, name string) (io.ReadWriteCloser, error) {
+func (d *Driver) OpenBridge(ctx context.Context, ref sandbox.InstanceRef) (io.ReadWriteCloser, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	name := refName(ref)
 
 	d.mu.Lock()
 	inst, ok := d.instances[name]
@@ -425,7 +476,9 @@ func (d *Driver) OpenBridge(ctx context.Context, name string) (io.ReadWriteClose
 	return conn, nil
 }
 
-func (d *Driver) Stop(ctx context.Context, name string, force bool) error {
+func (d *Driver) Stop(ctx context.Context, ref sandbox.InstanceRef, force bool) error {
+	name := refName(ref)
+
 	d.mu.Lock()
 	inst, ok := d.instances[name]
 	if !ok {
@@ -464,22 +517,23 @@ func (d *Driver) Stop(ctx context.Context, name string, force bool) error {
 	return nil
 }
 
-func (d *Driver) Hibernate(ctx context.Context, name string) error {
-	return d.Stop(ctx, name, false)
+func (d *Driver) Hibernate(ctx context.Context, ref sandbox.InstanceRef) error {
+	return d.Stop(ctx, ref, false)
 }
 
-func (d *Driver) Resume(ctx context.Context, name string) error {
-	if err := d.Start(ctx, name); err != nil {
-		return fmt.Errorf("mock resume start %q: %w", name, err)
+func (d *Driver) Resume(ctx context.Context, ref sandbox.InstanceRef) error {
+	if err := d.Start(ctx, ref); err != nil {
+		return fmt.Errorf("mock resume start %q: %w", refName(ref), err)
 	}
-	if err := d.WaitReady(ctx, name, 15*time.Second); err != nil {
-		return fmt.Errorf("mock resume wait ready %q: %w", name, err)
+	if err := d.WaitReady(ctx, ref, 15*time.Second); err != nil {
+		return fmt.Errorf("mock resume wait ready %q: %w", refName(ref), err)
 	}
 	return nil
 }
 
-func (d *Driver) Delete(ctx context.Context, name string) error {
-	_ = d.Stop(ctx, name, true)
+func (d *Driver) Delete(ctx context.Context, ref sandbox.InstanceRef) error {
+	_ = d.Stop(ctx, ref, true)
+	name := refName(ref)
 
 	d.mu.Lock()
 	inst, ok := d.instances[name]
@@ -497,18 +551,52 @@ func (d *Driver) Delete(ctx context.Context, name string) error {
 	return nil
 }
 
-func (d *Driver) ListManaged(ctx context.Context) ([]string, error) {
+func (d *Driver) Inspect(ctx context.Context, ref sandbox.InstanceRef) (sandbox.InstanceStatus, error) {
+	if err := ctx.Err(); err != nil {
+		return sandbox.InstanceStatus{}, err
+	}
+	name := refName(ref)
+	d.mu.Lock()
+	inst, ok := d.instances[name]
+	if !ok {
+		d.mu.Unlock()
+		return sandbox.InstanceStatus{Ref: ref, State: "missing"}, nil
+	}
+	state := "stopped"
+	if inst.running {
+		state = "running"
+	}
+	st := sandbox.InstanceStatus{
+		Ref:   inst.ref,
+		State: state,
+		EnvID: inst.spec.EnvID,
+	}
+	d.mu.Unlock()
+	return st, nil
+}
+
+func (d *Driver) ListManaged(ctx context.Context) ([]sandbox.InstanceStatus, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	names := make([]string, 0, len(d.instances))
-	for name := range d.instances {
-		names = append(names, name)
+	statuses := make([]sandbox.InstanceStatus, 0, len(d.instances))
+	for _, inst := range d.instances {
+		state := "stopped"
+		if inst.running {
+			state = "running"
+		}
+		statuses = append(statuses, sandbox.InstanceStatus{
+			Ref:   inst.ref,
+			State: state,
+			EnvID: inst.spec.EnvID,
+		})
 	}
-	sort.Strings(names)
-	return names, nil
+	sort.Slice(statuses, func(i, j int) bool {
+		return statuses[i].Ref.Name < statuses[j].Ref.Name
+	})
+	return statuses, nil
 }
 
 func (d *Driver) resolveVMAgentBin() (string, error) {
@@ -529,6 +617,27 @@ func (d *Driver) resolveVMAgentBin() (string, error) {
 		}
 	}
 	return "", errors.New("mock driver: litchi-vm-agent binary not configured (set Config.VMAgentBin)")
+}
+
+func refName(ref sandbox.InstanceRef) string {
+	if s := strings.TrimSpace(ref.ID); s != "" {
+		return s
+	}
+	return strings.TrimSpace(ref.Name)
+}
+
+func dirSizeBytes(root string) int64 {
+	var total int64
+	_ = filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, statErr := d.Info(); statErr == nil {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
 }
 
 func shortSocketPath(instDir, name string) string {
