@@ -462,6 +462,14 @@ func (s *Server) buildRuntimeInjection(ctx context.Context, sess *store.Session,
 
 	if isAntigravitySession && hasAgyADCAuth {
 		useProxy = forceLLMProxy || (sess.BudgetUSD > 0 && hasVaultGeminiKey)
+	} else if isAntigravitySession && !hasAgyADCAuth && !hasVaultGeminiKey &&
+		strings.TrimSpace(env["GEMINI_API_KEY"]) == "" &&
+		s.cfg.GeminiUpstream == "" && !forceLLMProxy {
+		// Personal Google OAuth Antigravity session without a Gemini API key:
+		// never let global EnableLLMProxy (or non-Gemini upstreams configured
+		// for Claude/Codex) inject a bogus ephemeral GEMINI_API_KEY that would
+		// force modelProvider="gemini" and block personal OAuth login.
+		useProxy = false
 	}
 
 	var llmCfg *protocol.LLMProxyRuntimeConfig
@@ -694,11 +702,7 @@ func (s *Server) deliverMessageToSession(ctx context.Context, id, msg, reqID str
 			return nil, err
 		}
 
-		evPayload, _ := json.Marshal(map[string]any{
-			"request_id": reqID,
-			"reply":      msg,
-			"message":    msg,
-		})
+		evPayload := s.buildHumanReplyEventPayload(ctx, id, reqID, msg)
 		ev, err := s.store.AppendEvent(ctx, id, protocol.EventHumanReply, evPayload)
 		if err != nil {
 			return nil, err
@@ -738,6 +742,76 @@ func (s *Server) deliverMessageToSession(ctx context.Context, id, msg, reqID str
 	}
 	s.broker.PublishEvent(id, ev)
 	return ev, nil
+}
+
+const agyAuthRequestIDPrefix = "agy-auth-"
+
+func (s *Server) isAuthLoginHumanRequest(ctx context.Context, sessionID, reqID string) bool {
+	if strings.HasPrefix(reqID, agyAuthRequestIDPrefix) {
+		return true
+	}
+	if reqID == "" || s.store == nil {
+		return false
+	}
+	events, err := s.store.ListEvents(ctx, sessionID, 0)
+	if err != nil {
+		return false
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		ev := events[i]
+		if ev.Type != protocol.EventHumanRequest {
+			continue
+		}
+		var payload struct {
+			RequestID string `json:"request_id"`
+			Kind      string `json:"kind"`
+		}
+		if err := json.Unmarshal(ev.Payload, &payload); err != nil {
+			continue
+		}
+		if payload.RequestID == reqID {
+			return payload.Kind == "auth_login"
+		}
+	}
+	return false
+}
+
+func (s *Server) buildHumanReplyEventPayload(ctx context.Context, sessionID, reqID, msg string) json.RawMessage {
+	if s.isAuthLoginHumanRequest(ctx, sessionID, reqID) {
+		switch strings.ToLower(strings.TrimSpace(msg)) {
+		case "retry", "novo link", "gerar novo link":
+			b, _ := json.Marshal(map[string]any{
+				"request_id": reqID,
+				"reply":      "Solicitou novo link de login",
+				"message":    "Solicitou novo link de login",
+				"kind":       "auth_login",
+			})
+			return b
+		case "cancel", "cancelar":
+			b, _ := json.Marshal(map[string]any{
+				"request_id": reqID,
+				"reply":      "Cancelou login do Antigravity",
+				"message":    "Cancelou login do Antigravity",
+				"kind":       "auth_login",
+			})
+			return b
+		default:
+			b, _ := json.Marshal(map[string]any{
+				"request_id": reqID,
+				"reply":      "Código de autorização enviado (ocultado por segurança)",
+				"message":    "Código de autorização enviado (ocultado por segurança)",
+				"redacted":   true,
+				"kind":       "auth_login",
+			})
+			return b
+		}
+	}
+	b, _ := json.Marshal(map[string]any{
+		"request_id": reqID,
+		"reply":      msg,
+		"message":    msg,
+	})
+	return b
 }
 
 func (s *Server) handleSessionTakeover(w http.ResponseWriter, r *http.Request) {

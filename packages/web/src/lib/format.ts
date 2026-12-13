@@ -147,6 +147,67 @@ export interface HumanRequestInfo {
   reason: string;
   needsBrowserTakeover: boolean;
   seq: number;
+  kind?: string;
+  provider?: string;
+  authUrl?: string;
+  attempt?: number;
+  previousError?: string;
+}
+
+export function sanitizeHttpsUrl(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed || !/^https:\/\//i.test(trimmed) || /[\s\u0000-\u001f\u007f]/.test(trimmed)) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || !parsed.hostname) {
+      return undefined;
+    }
+    return trimmed;
+  } catch {
+    return undefined;
+  }
+}
+
+export function parseHumanRequestPayload(
+  payload: unknown,
+  fallbackRequestId?: string,
+  seq = 0,
+): HumanRequestInfo {
+  const obj = parsePayloadObject(payload);
+  const reqId = pickString(obj, ['request_id', 'requestId', 'id']) || fallbackRequestId || '';
+  const kind = pickString(obj, ['kind']) || undefined;
+  const provider = pickString(obj, ['provider']) || undefined;
+  const rawAuthUrl = pickString(obj, ['auth_url', 'authUrl']);
+  const authUrl = rawAuthUrl ? sanitizeHttpsUrl(rawAuthUrl) : undefined;
+
+  let attempt: number | undefined;
+  if (typeof obj.attempt === 'number' && Number.isFinite(obj.attempt) && obj.attempt > 0) {
+    attempt = Math.floor(obj.attempt);
+  } else if (typeof obj.attempt === 'string' && obj.attempt.trim()) {
+    const parsedAttempt = Number(obj.attempt.trim());
+    if (Number.isFinite(parsedAttempt) && parsedAttempt > 0) {
+      attempt = Math.floor(parsedAttempt);
+    }
+  }
+
+  const previousError = pickString(obj, ['previous_error', 'previousError']) || undefined;
+
+  return {
+    requestId: reqId,
+    question:
+      pickString(obj, ['question', 'message', 'prompt', 'text']) ||
+      'O agente aguarda sua entrada para continuar.',
+    reason: pickString(obj, ['reason', 'context', 'detail']),
+    needsBrowserTakeover: Boolean(obj.needs_browser_takeover ?? obj.needsBrowserTakeover ?? false),
+    seq,
+    kind,
+    provider,
+    authUrl,
+    attempt,
+    previousError,
+  };
 }
 
 export function extractLatestHumanRequest(
@@ -161,13 +222,7 @@ export function extractLatestHumanRequest(
     if (pendingRequestId && reqId && reqId !== pendingRequestId) {
       continue;
     }
-    return {
-      requestId: reqId,
-      question: pickString(obj, ['question', 'message', 'prompt', 'text']) || 'O agente aguarda sua entrada para continuar.',
-      reason: pickString(obj, ['reason', 'context', 'detail']),
-      needsBrowserTakeover: Boolean(obj.needs_browser_takeover ?? obj.needsBrowserTakeover ?? false),
-      seq: ev.seq,
-    };
+    return parseHumanRequestPayload(obj, pendingRequestId, ev.seq);
   }
   if (pendingRequestId) {
     return {
@@ -179,6 +234,88 @@ export function extractLatestHumanRequest(
     };
   }
   return null;
+}
+
+const HTTPS_URL_PATTERN = /https:\/\/[^\s<>"'`]+/gi;
+
+function trimTrailingUrlPunctuation(candidate: string): { url: string; trailing: string } {
+  let url = candidate;
+  let trailing = '';
+
+  while (url.length > 'https://'.length) {
+    const last = url[url.length - 1];
+    if (last === '.' || last === ',' || last === ';' || last === ':' || last === '!' || last === '?') {
+      trailing = last + trailing;
+      url = url.slice(0, -1);
+      continue;
+    }
+    if (last === ')') {
+      const opens = (url.match(/\(/g) || []).length;
+      const closes = (url.match(/\)/g) || []).length;
+      if (closes > opens) {
+        trailing = last + trailing;
+        url = url.slice(0, -1);
+        continue;
+      }
+    }
+    if (last === ']') {
+      const opens = (url.match(/\[/g) || []).length;
+      const closes = (url.match(/\]/g) || []).length;
+      if (closes > opens) {
+        trailing = last + trailing;
+        url = url.slice(0, -1);
+        continue;
+      }
+    }
+    break;
+  }
+
+  return { url, trailing };
+}
+
+export function splitTextWithHttpsLinks(text: string): Array<{ text: string; href?: string }> {
+  if (!text) return [];
+  const segments: Array<{ text: string; href?: string }> = [];
+  const re = new RegExp(HTTPS_URL_PATTERN.source, 'gi');
+  let lastIndex = 0;
+
+  const pushPlain = (chunk: string) => {
+    if (!chunk) return;
+    const prev = segments[segments.length - 1];
+    if (prev && !prev.href) {
+      prev.text += chunk;
+    } else {
+      segments.push({ text: chunk });
+    }
+  };
+
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const matchStart = match.index;
+    if (matchStart > lastIndex) {
+      pushPlain(text.slice(lastIndex, matchStart));
+    }
+
+    const raw = match[0];
+    const { url, trailing } = trimTrailingUrlPunctuation(raw);
+    const validHref = sanitizeHttpsUrl(url);
+    if (validHref) {
+      segments.push({ text: url, href: validHref });
+      if (trailing) {
+        pushPlain(trailing);
+      }
+    } else {
+      pushPlain(raw);
+    }
+
+    lastIndex = matchStart + raw.length;
+  }
+
+  if (lastIndex < text.length) {
+    pushPlain(text.slice(lastIndex));
+  }
+
+  return segments;
 }
 
 export function previewUrl(sessionId: string, vmPort: number, path?: string): string {

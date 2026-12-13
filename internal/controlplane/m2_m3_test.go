@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/prometeucorp/open-litchi/internal/controlplane"
 	"github.com/prometeucorp/open-litchi/internal/protocol"
 	"github.com/prometeucorp/open-litchi/internal/store"
@@ -1900,5 +1901,354 @@ func TestM3AntigravityGeminiLLMProxySanitizationAndADCBypass(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for budgeted ADC node.session.start")
+	}
+}
+
+func TestM3AntigravityPersonalOAuthNoGlobalLLMProxyLeakage(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS_JSON", "")
+	t.Setenv("AGY_ADC_AUTH", "")
+
+	// Enable global LLMProxy + Anthropic upstream (typical Claude setup), with NO
+	// GeminiUpstream and NO Vault GEMINI_API_KEY.
+	_, ts, _ := newCustomTestServer(t, controlplane.Config{
+		NodeToken:         "agy-oauth-tok",
+		EnableLLMProxy:    true,
+		AnthropicUpstream: "http://127.0.0.1:19999",
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Store only an Anthropic API key in Vault (none for Gemini/ADC).
+	rKey := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/secrets", map[string]any{
+		"scope": "global",
+		"key":   "ANTHROPIC_API_KEY",
+		"value": "sk-ant-test-only",
+	}, nil, nil)
+	rKey.Body.Close()
+	if rKey.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /secrets ANTHROPIC_API_KEY = %d, want 201", rKey.StatusCode)
+	}
+
+	startCh := make(chan protocol.SessionStartParams, 8)
+	node := connectSimNode(t, ts.URL, "agy-oauth-tok", nil)
+	defer node.Close()
+	node.rpc.Handle("node.session.start", func(_ context.Context, raw json.RawMessage) (any, error) {
+		var p protocol.SessionStartParams
+		_ = json.Unmarshal(raw, &p)
+		startCh <- p
+		return protocol.SessionStartResult{InstanceName: "litchi-agy-oauth"}, nil
+	})
+	if err := node.rpc.Call(ctx, "server.node.register", protocol.NodeRegisterParams{
+		NodeID: "agy-oauth-node", Name: "Agy OAuth Node",
+	}, nil); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	// 1. Personal OAuth Antigravity session (and "agy" alias) MUST NOT inherit global EnableLLMProxy.
+	for _, adapterName := range []string{"antigravity", "agy"} {
+		rSess := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/sessions", map[string]any{
+			"prompt":      "Sign in with personal Google OAuth",
+			"cli_adapter": adapterName,
+		}, nil, nil)
+		rSess.Body.Close()
+		if rSess.StatusCode != http.StatusCreated {
+			t.Fatalf("POST /sessions (%s) = %d, want 201", adapterName, rSess.StatusCode)
+		}
+		select {
+		case sp := <-startCh:
+			if sp.LLMProxy != nil && sp.LLMProxy.Enabled {
+				t.Fatalf("adapter %q personal-OAuth session must NOT inherit global EnableLLMProxy; got %+v", adapterName, sp.LLMProxy)
+			}
+			if strings.TrimSpace(sp.Env["GEMINI_API_KEY"]) != "" {
+				t.Fatalf("adapter %q personal-OAuth session must NOT inject GEMINI_API_KEY; got %q", adapterName, sp.Env["GEMINI_API_KEY"])
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for node.session.start (%s)", adapterName)
+		}
+	}
+
+	// 2. Claude session on the exact same server still receives global LLMProxy.
+	rClaude := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/sessions", map[string]any{
+		"prompt":      "Use Claude with global proxy",
+		"cli_adapter": "claude-code",
+	}, nil, nil)
+	rClaude.Body.Close()
+	if rClaude.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /sessions (claude-code) = %d, want 201", rClaude.StatusCode)
+	}
+	select {
+	case spClaude := <-startCh:
+		if spClaude.LLMProxy == nil || !spClaude.LLMProxy.Enabled {
+			t.Fatalf("expected Claude session to keep global EnableLLMProxy enabled, got %+v", spClaude.LLMProxy)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Claude node.session.start")
+	}
+
+	// 3. Explicit per-session use_llm_proxy=true on Antigravity still honors opt-in.
+	rForced := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/sessions", map[string]any{
+		"prompt":        "Explicitly force proxy",
+		"cli_adapter":   "antigravity",
+		"use_llm_proxy": true,
+	}, nil, nil)
+	rForced.Body.Close()
+	if rForced.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /sessions (force proxy) = %d, want 201", rForced.StatusCode)
+	}
+	select {
+	case spForced := <-startCh:
+		if spForced.LLMProxy == nil || !spForced.LLMProxy.Enabled {
+			t.Fatalf("expected explicit use_llm_proxy=true to enable LLMProxy, got %+v", spForced.LLMProxy)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for forced-proxy node.session.start")
+	}
+}
+
+func TestM3AntigravityAuthHumanReplyRedaction(t *testing.T) {
+	_, ts, st := newCustomTestServer(t, controlplane.Config{
+		NodeToken: "agy-redact-tok",
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var (
+		rpcMu        sync.Mutex
+		humanReplies []protocol.SessionHumanReplyParams
+	)
+	node := connectSimNode(t, ts.URL, "agy-redact-tok", nil)
+	defer node.Close()
+	node.rpc.Handle("node.session.start", func(_ context.Context, _ json.RawMessage) (any, error) {
+		return protocol.SessionStartResult{InstanceName: "litchi-agy-redact"}, nil
+	})
+	node.rpc.Handle("node.session.human_reply", func(_ context.Context, raw json.RawMessage) (any, error) {
+		var p protocol.SessionHumanReplyParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		rpcMu.Lock()
+		humanReplies = append(humanReplies, p)
+		rpcMu.Unlock()
+		return map[string]any{"ok": true}, nil
+	})
+	if err := node.rpc.Call(ctx, "server.node.register", protocol.NodeRegisterParams{
+		NodeID: "agy-redact-node", Name: "Agy Redact Node",
+	}, nil); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	rSess := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/sessions", map[string]any{
+		"prompt":      "Test auth redaction",
+		"cli_adapter": "antigravity",
+	}, nil, nil)
+	var sess store.Session
+	_ = json.NewDecoder(rSess.Body).Decode(&sess)
+	rSess.Body.Close()
+	if rSess.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /sessions = %d, want 201", rSess.StatusCode)
+	}
+
+	// Subscribe to live WS event stream so we also assert broadcasted frames never leak secrets.
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/sessions/" + sess.ID + "/events"
+	evWS, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial /ws/sessions: %v", err)
+	}
+	defer evWS.Close(websocket.StatusNormalClosure, "")
+
+	wsFrames := make(chan string, 64)
+	wsHumanReplies := make(chan *store.SessionEvent, 16)
+	go func() {
+		for {
+			_, data, rErr := evWS.Read(ctx)
+			if rErr != nil {
+				return
+			}
+			wsFrames <- string(data)
+			var env controlplane.StreamEnvelope
+			if json.Unmarshal(data, &env) == nil && env.Kind == "event" && env.Event != nil && env.Event.Type == protocol.EventHumanReply {
+				wsHumanReplies <- env.Event
+			}
+		}
+	}()
+
+	// Put session in needs_human with an agy-auth-* request ID.
+	const reqID1 = "agy-auth-req-1"
+	if err := node.rpc.Call(ctx, "server.session.event", protocol.SessionEventNotification{
+		SessionID: sess.ID,
+		Type:      protocol.EventHumanRequest,
+		Payload:   json.RawMessage(`{"request_id":"agy-auth-req-1","kind":"auth_login","provider":"antigravity","auth_url":"https://accounts.google.com/o/oauth2/auth?state=s1"}`),
+		Timestamp: time.Now().UTC(),
+	}, nil); err != nil {
+		t.Fatalf("emit human_request: %v", err)
+	}
+	if err := node.rpc.Call(ctx, "server.session.state", protocol.SessionStateNotification{
+		SessionID:             sess.ID,
+		State:                 protocol.StateNeedsHuman,
+		PendingHumanRequestID: reqID1,
+	}, nil); err != nil {
+		t.Fatalf("emit needs_human: %v", err)
+	}
+
+	// 1. Send raw callback URL with secret authorization code (without passing request_id explicitly
+	//    to also verify PendingHumanRequestID resolution).
+	const rawSecretCallback = "https://antigravity.google/oauth-callback?code=4/0ASecretOAuthCodeXYZ987&state=pkce-state-777"
+	rCode := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+		"message": rawSecretCallback,
+	}, nil, nil)
+	codeBody, _ := io.ReadAll(rCode.Body)
+	rCode.Body.Close()
+	if rCode.StatusCode != http.StatusOK {
+		t.Fatalf("POST code reply = %d body=%s, want 200", rCode.StatusCode, string(codeBody))
+	}
+	if strings.Contains(string(codeBody), "0ASecretOAuthCodeXYZ987") || strings.Contains(string(codeBody), "pkce-state-777") {
+		t.Fatalf("HTTP response leaked raw OAuth callback/code: %s", string(codeBody))
+	}
+
+	// Verify WS live broadcast event is redacted and never carries raw secret.
+	var wsEv *store.SessionEvent
+	select {
+	case wsEv = <-wsHumanReplies:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for WS human_reply event")
+	}
+	var wsPayload map[string]any
+	if err := json.Unmarshal(wsEv.Payload, &wsPayload); err != nil {
+		t.Fatalf("unmarshal WS payload: %v", err)
+	}
+	if wsPayload["reply"] != "Código de autorização enviado (ocultado por segurança)" ||
+		wsPayload["redacted"] != true ||
+		wsPayload["kind"] != "auth_login" ||
+		wsPayload["request_id"] != reqID1 {
+		t.Fatalf("unexpected redacted WS human_reply payload: %+v", wsPayload)
+	}
+
+	// 2. Send retry and cancel replies with explicit agy-auth-* request IDs.
+	for _, tc := range []struct {
+		reqID    string
+		rawReply string
+		wantText string
+	}{
+		{"agy-auth-req-2", "retry", "Solicitou novo link de login"},
+		{"agy-auth-req-3", "gerar novo link", "Solicitou novo link de login"},
+		{"agy-auth-req-4", "cancelar", "Cancelou login do Antigravity"},
+	} {
+		resp := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"request_id": tc.reqID,
+			"message":    tc.rawReply,
+		}, nil, nil)
+		var respDoc struct {
+			OK    bool               `json:"ok"`
+			Event store.SessionEvent `json:"event"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&respDoc)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST %q reply = %d, want 200", tc.rawReply, resp.StatusCode)
+		}
+		var payload map[string]any
+		_ = json.Unmarshal(respDoc.Event.Payload, &payload)
+		if payload["reply"] != tc.wantText || payload["kind"] != "auth_login" {
+			t.Fatalf("reply %q payload = %+v, want reply=%q kind=auth_login", tc.rawReply, payload, tc.wantText)
+		}
+	}
+
+	// 3. Also test non-prefixed request_id whose EventHumanRequest has kind="auth_login" -> MUST redact!
+	if err := node.rpc.Call(ctx, "server.session.event", protocol.SessionEventNotification{
+		SessionID: sess.ID,
+		Type:      protocol.EventHumanRequest,
+		Payload:   json.RawMessage(`{"request_id":"custom-auth-req-9","kind":"auth_login","provider":"antigravity"}`),
+		Timestamp: time.Now().UTC(),
+	}, nil); err != nil {
+		t.Fatalf("emit custom auth human_request: %v", err)
+	}
+	rCustom := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+		"request_id": "custom-auth-req-9",
+		"message":    "4/0ANonPrefixedSecretCode555",
+	}, nil, nil)
+	rCustom.Body.Close()
+	if rCustom.StatusCode != http.StatusOK {
+		t.Fatalf("POST custom auth reply = %d, want 200", rCustom.StatusCode)
+	}
+
+	// 4. Normal non-auth human_reply MUST NOT be redacted.
+	rNormal := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+		"request_id": "hr-regular-1",
+		"message":    "Proceed with deploy",
+	}, nil, nil)
+	rNormal.Body.Close()
+	if rNormal.StatusCode != http.StatusOK {
+		t.Fatalf("POST regular human reply = %d, want 200", rNormal.StatusCode)
+	}
+
+	// Verify RPC node.session.human_reply received EVERY RAW secret verbatim!
+	rpcMu.Lock()
+	if len(humanReplies) != 6 {
+		t.Fatalf("expected 6 node.session.human_reply RPC calls, got %d: %+v", len(humanReplies), humanReplies)
+	}
+	if humanReplies[0].RequestID != reqID1 || humanReplies[0].Reply != rawSecretCallback {
+		t.Fatalf("RPC[0] = %+v, want raw callback URL verbatim", humanReplies[0])
+	}
+	if humanReplies[1].Reply != "retry" || humanReplies[2].Reply != "gerar novo link" || humanReplies[3].Reply != "cancelar" {
+		t.Fatalf("unexpected retry/cancel RPC replies: %+v", humanReplies[1:4])
+	}
+	if humanReplies[4].RequestID != "custom-auth-req-9" || humanReplies[4].Reply != "4/0ANonPrefixedSecretCode555" {
+		t.Fatalf("RPC[4] = %+v, want raw secret code verbatim", humanReplies[4])
+	}
+	if humanReplies[5].RequestID != "hr-regular-1" || humanReplies[5].Reply != "Proceed with deploy" {
+		t.Fatalf("RPC[5] = %+v, want normal reply verbatim", humanReplies[5])
+	}
+	rpcMu.Unlock()
+
+	// Verify SQLite events NEVER contain ANY raw OAuth code or callback URL!
+	events, err := st.ListEvents(ctx, sess.ID, 0)
+	if err != nil {
+		t.Fatalf("ListEvents: %v", err)
+	}
+	var sawRedacted1, sawRedactedCustom, sawRegular bool
+	for _, ev := range events {
+		raw := string(ev.Payload)
+		for _, secret := range []string{"0ASecretOAuthCodeXYZ987", "pkce-state-777", "0ANonPrefixedSecretCode555", "oauth-callback"} {
+			if strings.Contains(raw, secret) {
+				t.Fatalf("SQLite event seq=%d type=%s leaked secret %q: %s", ev.Seq, ev.Type, secret, raw)
+			}
+		}
+		if ev.Type == protocol.EventHumanReply {
+			var m map[string]any
+			_ = json.Unmarshal(ev.Payload, &m)
+			switch m["request_id"] {
+			case reqID1:
+				if m["redacted"] == true && m["kind"] == "auth_login" {
+					sawRedacted1 = true
+				}
+			case "custom-auth-req-9":
+				if m["redacted"] == true && m["kind"] == "auth_login" {
+					sawRedactedCustom = true
+				}
+			case "hr-regular-1":
+				if m["reply"] == "Proceed with deploy" && m["redacted"] == nil {
+					sawRegular = true
+				}
+			}
+		}
+	}
+	if !sawRedacted1 || !sawRedactedCustom || !sawRegular {
+		t.Fatalf("missing expected human_reply events in SQLite: redacted1=%v redactedCustom=%v regular=%v", sawRedacted1, sawRedactedCustom, sawRegular)
+	}
+
+	// Drain buffered WS frames and ensure zero raw secrets were ever broadcast.
+	for {
+		select {
+		case frame := <-wsFrames:
+			for _, secret := range []string{"0ASecretOAuthCodeXYZ987", "pkce-state-777", "0ANonPrefixedSecretCode555"} {
+				if strings.Contains(frame, secret) {
+					t.Fatalf("WS frame leaked secret %q: %s", secret, frame)
+				}
+			}
+		default:
+			return
+		}
 	}
 }

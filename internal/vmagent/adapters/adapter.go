@@ -14,8 +14,9 @@ const DefaultBrowserCDPURL = "http://127.0.0.1:9222"
 
 // Callbacks receives structured events and state transitions emitted by a CLI adapter.
 type Callbacks struct {
-	OnEvent func(eventType protocol.EventType, payload any)
-	OnState func(state protocol.SessionState, reason string)
+	OnEvent        func(eventType protocol.EventType, payload any)
+	OnState        func(state protocol.SessionState, reason string)
+	OnAuthRequired func(reason string)
 }
 
 // StartConfig holds runtime parameters for starting a coding agent CLI process.

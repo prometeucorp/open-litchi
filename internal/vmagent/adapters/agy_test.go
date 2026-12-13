@@ -700,3 +700,206 @@ sleep 30
 		}
 	})
 }
+
+func TestAgyAdapterMidSessionAuthRequiredAndLinuxDBusStrip(t *testing.T) {
+	t.Run("stripLinuxDBusEnv removes DBUS_SESSION_BUS_ADDRESS only on linux", func(t *testing.T) {
+		linuxEnv := map[string]string{
+			"HOME":                     "/home/litchi",
+			"DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+		}
+		stripLinuxDBusEnv(linuxEnv, "linux")
+		if _, exists := linuxEnv["DBUS_SESSION_BUS_ADDRESS"]; exists {
+			t.Fatalf("expected DBUS_SESSION_BUS_ADDRESS stripped on linux, got %+v", linuxEnv)
+		}
+		if linuxEnv["HOME"] != "/home/litchi" {
+			t.Fatalf("unexpected mutation of HOME: %+v", linuxEnv)
+		}
+
+		darwinEnv := map[string]string{
+			"DBUS_SESSION_BUS_ADDRESS": "unix:path=/tmp/bus",
+		}
+		stripLinuxDBusEnv(darwinEnv, "darwin")
+		if darwinEnv["DBUS_SESSION_BUS_ADDRESS"] == "" {
+			t.Fatalf("expected DBUS_SESSION_BUS_ADDRESS preserved on darwin")
+		}
+	})
+
+	t.Run("stderr Authentication expired stops hanging agy cleanly and calls OnAuthRequired without StateFailed", func(t *testing.T) {
+		t.Setenv("GEMINI_API_KEY", "")
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS_JSON", "")
+		t.Setenv("AGY_ADC_AUTH", "")
+
+		tmp := t.TempDir()
+		homeDir := filepath.Join(tmp, "home")
+		_ = os.MkdirAll(homeDir, 0o700)
+		t.Setenv("HOME", homeDir)
+
+		// Simulates real agy printing Authentication expired on stderr and hanging for 60s.
+		script := `#!/bin/sh
+IFS= read -r _turn || true
+printf 'Authentication expired. Please log back in.\n' >&2
+sleep 30
+`
+		fakeBin := writeSyntheticAgyScript(t, script)
+		rec := newTestRecorder()
+		authCh := make(chan string, 2)
+		cb := rec.callbacks()
+		cb.OnAuthRequired = func(reason string) {
+			authCh <- reason
+		}
+
+		adapter := NewAgyAdapter()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		startedAt := time.Now()
+		if err := adapter.Start(ctx, StartConfig{
+			SessionID: "sess-agy-expired-stderr",
+			Workspace: tmp,
+			Prompt:    "Continue working",
+			AgyBin:    fakeBin,
+			DataDir:   tmp,
+		}, cb); err != nil {
+			t.Fatalf("adapter.Start: %v", err)
+		}
+
+		var reason string
+		select {
+		case reason = <-authCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for OnAuthRequired callback")
+		}
+		if elapsed := time.Since(startedAt); elapsed > 5*time.Second {
+			t.Fatalf("expected quick shutdown on auth expiration, took %s", elapsed)
+		}
+		if !strings.Contains(strings.ToLower(reason), "authentication expired") {
+			t.Fatalf("unexpected OnAuthRequired reason: %q", reason)
+		}
+
+		select {
+		case <-adapter.Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("adapter.Done() not closed when OnAuthRequired fired")
+		}
+
+		rec.mu.Lock()
+		states := append([]recordedState(nil), rec.states...)
+		rec.mu.Unlock()
+		for _, st := range states {
+			if st.State == protocol.StateFailed {
+				t.Fatalf("mid-session OnAuthRequired must NOT emit StateFailed; got %+v", states)
+			}
+		}
+	})
+
+	t.Run("result event Authentication required triggers OnAuthRequired without StateFailed", func(t *testing.T) {
+		t.Setenv("GEMINI_API_KEY", "")
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS_JSON", "")
+		t.Setenv("AGY_ADC_AUTH", "")
+
+		tmp := t.TempDir()
+		homeDir := filepath.Join(tmp, "home")
+		_ = os.MkdirAll(homeDir, 0o700)
+		t.Setenv("HOME", homeDir)
+
+		script := `#!/bin/sh
+IFS= read -r _turn || true
+printf '{"event":"result","result":{"status":"ERROR","error":{"message":"Authentication required. Please log in."}}}\n'
+exit 1
+`
+		fakeBin := writeSyntheticAgyScript(t, script)
+		rec := newTestRecorder()
+		authCh := make(chan string, 2)
+		cb := rec.callbacks()
+		cb.OnAuthRequired = func(reason string) {
+			authCh <- reason
+		}
+
+		adapter := NewAgyAdapter()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		if err := adapter.Start(ctx, StartConfig{
+			SessionID: "sess-agy-expired-result",
+			Workspace: tmp,
+			Prompt:    "Continue working",
+			AgyBin:    fakeBin,
+			DataDir:   tmp,
+		}, cb); err != nil {
+			t.Fatalf("adapter.Start: %v", err)
+		}
+
+		select {
+		case reason := <-authCh:
+			if !strings.Contains(strings.ToLower(reason), "authentication required") {
+				t.Fatalf("unexpected OnAuthRequired reason: %q", reason)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for OnAuthRequired from result event")
+		}
+
+		<-adapter.Done()
+
+		rec.mu.Lock()
+		states := append([]recordedState(nil), rec.states...)
+		rec.mu.Unlock()
+		for _, st := range states {
+			if st.State == protocol.StateFailed {
+				t.Fatalf("result-triggered OnAuthRequired must NOT emit StateFailed; got %+v", states)
+			}
+		}
+	})
+
+	t.Run("direct auth GEMINI_API_KEY does NOT invoke OnAuthRequired and emits StateFailed", func(t *testing.T) {
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS_JSON", "")
+		t.Setenv("AGY_ADC_AUTH", "")
+
+		tmp := t.TempDir()
+		homeDir := filepath.Join(tmp, "home")
+		_ = os.MkdirAll(homeDir, 0o700)
+		t.Setenv("HOME", homeDir)
+
+		script := `#!/bin/sh
+IFS= read -r _turn || true
+printf 'Authentication required: invalid API key\n' >&2
+printf '{"event":"result","result":{"status":"ERROR","error":{"message":"Authentication required: invalid API key"}}}\n'
+exit 1
+`
+		fakeBin := writeSyntheticAgyScript(t, script)
+		rec := newTestRecorder()
+		authCh := make(chan string, 2)
+		cb := rec.callbacks()
+		cb.OnAuthRequired = func(reason string) {
+			authCh <- reason
+		}
+
+		adapter := NewAgyAdapter()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		if err := adapter.Start(ctx, StartConfig{
+			SessionID: "sess-agy-direct-key-fail",
+			Workspace: tmp,
+			Prompt:    "Check key error",
+			AgyBin:    fakeBin,
+			DataDir:   tmp,
+			Env: map[string]string{
+				"GEMINI_API_KEY": "AIza-invalid-test-key",
+			},
+		}, cb); err != nil {
+			t.Fatalf("adapter.Start: %v", err)
+		}
+
+		rec.waitForState(t, protocol.StateFailed, 5*time.Second)
+		<-adapter.Done()
+
+		select {
+		case r := <-authCh:
+			t.Fatalf("OnAuthRequired must NOT fire when GEMINI_API_KEY is configured; got %q", r)
+		default:
+		}
+	})
+}

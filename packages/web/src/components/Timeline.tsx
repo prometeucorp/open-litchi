@@ -4,24 +4,31 @@ import {
   AlertTriangle,
   ArrowDown,
   Bot,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Copy,
   ExternalLink,
   FileText,
   Globe,
   Hand,
   Image as ImageIcon,
   Info,
+  KeyRound,
   Loader2,
+  Lock,
   MessageSquare,
   Milestone,
   MonitorPlay,
+  RefreshCw,
   Send,
+  ShieldCheck,
   Sparkles,
   Terminal,
   User,
   Wrench,
+  X,
 } from 'lucide-react';
 import type { Session, SessionEvent, SessionState } from '../types/api';
 import {
@@ -30,9 +37,12 @@ import {
   formatBytes,
   formatClock,
   isSessionTerminal,
+  parseHumanRequestPayload,
   parsePayloadObject,
   pickString,
   previewUrl,
+  splitTextWithHttpsLinks,
+  type HumanRequestInfo,
 } from '../lib/format';
 import type { LightboxImage } from './ArtifactLightbox';
 import { StateBadge } from './StateBadge';
@@ -219,6 +229,309 @@ function CollapsiblePlanRow({ event }: { event: SessionEvent }) {
   );
 }
 
+const DEFAULT_AUTH_LOGIN_STEPS = [
+  'Abra o link do Google acima.',
+  'Conclua o login e copie o código de autorização (ou a URL completa de callback).',
+  'Cole abaixo e clique em Concluir login.',
+];
+
+async function copyTextWithFallback(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback for non-HTTPS or restricted origins
+    }
+  }
+  try {
+    const el = document.createElement('textarea');
+    el.value = text;
+    el.setAttribute('readonly', '');
+    el.style.position = 'fixed';
+    el.style.left = '-9999px';
+    el.style.opacity = '0';
+    document.body.appendChild(el);
+    el.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(el);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function extractAuthLoginSteps(reason: string): string[] {
+  const lines = reason
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length >= 2) {
+    return lines.map((line) => line.replace(/^\d+[.)]\s*/, '').trim()).filter(Boolean);
+  }
+  return DEFAULT_AUTH_LOGIN_STEPS;
+}
+
+function renderAuthStepText(step: string) {
+  const marker = 'Concluir login';
+  const idx = step.indexOf(marker);
+  if (idx === -1) return step;
+  return (
+    <>
+      {step.slice(0, idx)}
+      <strong className="font-semibold text-zinc-100">{marker}</strong>
+      {step.slice(idx + marker.length)}
+    </>
+  );
+}
+
+function TextWithHttpsLinks({ text }: { text: string }) {
+  const segments = useMemo(() => splitTextWithHttpsLinks(text), [text]);
+  return (
+    <>
+      {segments.map((seg, idx) =>
+        seg.href ? (
+          <a
+            key={idx}
+            href={seg.href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-baseline gap-0.5 break-all font-medium text-emerald-300 underline decoration-emerald-400/50 underline-offset-2 transition hover:text-emerald-200"
+          >
+            <span>{seg.text}</span>
+            <ExternalLink className="inline h-2.5 w-2.5 shrink-0 translate-y-[1px]" />
+          </a>
+        ) : (
+          <span key={idx}>{seg.text}</span>
+        ),
+      )}
+    </>
+  );
+}
+
+interface AuthLoginCardProps {
+  request: HumanRequestInfo;
+  authUrl: string;
+  isActivePending: boolean;
+  variant: 'banner' | 'event';
+  createdAt?: string;
+  busyAction: 'retry' | 'cancel' | null;
+  disabledActions: boolean;
+  onRetry: (requestId: string) => void;
+  onCancel: (requestId: string) => void;
+}
+
+function AuthLoginCard({
+  request,
+  authUrl,
+  isActivePending,
+  variant,
+  createdAt,
+  busyAction,
+  disabledActions,
+  onRetry,
+  onCancel,
+}: AuthLoginCardProps) {
+  const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setCopied(false);
+  }, [authUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopy = async () => {
+    const ok = await copyTextWithFallback(authUrl);
+    if (!ok) return;
+    setCopied(true);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopied(false);
+      copyTimerRef.current = null;
+    }, 2000);
+  };
+
+  const steps = useMemo(() => extractAuthLoginSteps(request.reason), [request.reason]);
+  const isAntigravity = !request.provider || request.provider === 'antigravity';
+  const showAttemptBadge = Boolean(request.attempt && request.attempt > 1);
+
+  const containerClass =
+    variant === 'banner'
+      ? 'max-h-[45vh] overflow-y-auto border-b border-amber-500/45 bg-gradient-to-b from-amber-500/[0.11] via-[#12110e] to-[#0c0d10] px-4 py-3'
+      : isActivePending
+        ? 'rounded-xl border border-amber-500/45 bg-[#12110e] p-3.5 shadow-[0_0_0_1px_rgba(245,158,11,0.08)]'
+        : 'rounded-xl border border-zinc-800/90 bg-[#0e1015] p-3.5';
+
+  return (
+    <div className={containerClass}>
+      <div className="flex items-start gap-3">
+        <div
+          className={`mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${
+            isActivePending
+              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+              : 'border-zinc-700/80 bg-zinc-900 text-zinc-400'
+          }`}
+        >
+          <KeyRound className="h-3.5 w-3.5" />
+        </div>
+
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-semibold text-zinc-100">
+                {isAntigravity ? (
+                  <>
+                    Login no Google Antigravity (
+                    <code className="font-mono text-emerald-300">agy</code>)
+                  </>
+                ) : (
+                  `Login (${request.provider})`
+                )}
+              </span>
+              {isActivePending ? (
+                <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400" />
+                  Aguardando código
+                </span>
+              ) : (
+                <span className="rounded-full border border-zinc-700/80 bg-zinc-900 px-2 py-0.5 text-[10px] font-medium text-zinc-400">
+                  Link anterior
+                </span>
+              )}
+              {showAttemptBadge && (
+                <span className="rounded-full border border-zinc-700/80 bg-zinc-900/90 px-2 py-0.5 font-mono text-[10px] text-zinc-300">
+                  Tentativa #{request.attempt}
+                </span>
+              )}
+            </div>
+
+            {variant === 'event' && createdAt && (
+              <span className="shrink-0 font-mono text-[10px] text-zinc-500 tabular-nums">
+                {formatClock(createdAt)}
+              </span>
+            )}
+          </div>
+
+          {request.question && (
+            <p className="mt-1 text-xs leading-relaxed text-zinc-300">{request.question}</p>
+          )}
+
+          {request.previousError && (
+            <div className="mt-2 flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-2 text-[11px] leading-snug text-rose-100">
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+              <div className="min-w-0 flex-1">
+                <span className="font-semibold text-rose-200">
+                  {request.attempt && request.attempt > 1
+                    ? `Tentativa #${request.attempt} — `
+                    : 'Tentativa anterior — '}
+                </span>
+                <span>{request.previousError}</span>
+                <span className="mt-0.5 block text-[10.5px] text-rose-200/75">
+                  Um novo link de login foi gerado abaixo.
+                </span>
+              </div>
+            </div>
+          )}
+
+          {/* Action Buttons */}
+          <div className="mt-2.5 flex flex-wrap items-center gap-2">
+            <a
+              href={authUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={
+                isActivePending
+                  ? 'inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 shadow-sm transition hover:bg-emerald-400'
+                  : 'inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/20'
+              }
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              Abrir link de login no Google
+            </a>
+
+            <button
+              type="button"
+              onClick={() => void handleCopy()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700/80 bg-zinc-900/90 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-600 hover:bg-zinc-800"
+            >
+              {copied ? (
+                <>
+                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                  <span className="text-emerald-300">Copiado!</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3.5 w-3.5 text-zinc-400" />
+                  Copiar link
+                </>
+              )}
+            </button>
+
+            {isActivePending && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onRetry(request.requestId)}
+                  disabled={disabledActions}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700/80 bg-zinc-900/90 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-amber-500/45 hover:text-amber-200 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {busyAction === 'retry' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-300" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5 text-zinc-400" />
+                  )}
+                  Gerar novo link
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onCancel(request.requestId)}
+                  disabled={disabledActions}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {busyAction === 'cancel' ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <X className="h-3.5 w-3.5" />
+                  )}
+                  Cancelar
+                </button>
+              </>
+            )}
+          </div>
+
+          {/* Verified HTTPS URL preview */}
+          <div className="mt-2 flex items-center gap-1.5 rounded-md border border-zinc-800/80 bg-zinc-950/85 px-2.5 py-1 font-mono text-[10px] text-zinc-400">
+            <Lock className="h-2.5 w-2.5 shrink-0 text-emerald-400/80" />
+            <span className="min-w-0 flex-1 truncate">{authUrl}</span>
+          </div>
+
+          {/* Numbered PT-BR instructions */}
+          <ol className="mt-2.5 space-y-1 text-[11px] leading-snug text-zinc-300">
+            {steps.map((step, idx) => (
+              <li key={idx} className="flex items-start gap-2">
+                <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-emerald-500/35 bg-emerald-500/10 font-mono text-[10px] font-semibold text-emerald-300">
+                  {idx + 1}
+                </span>
+                <span className="min-w-0 flex-1">{renderAuthStepText(step)}</span>
+              </li>
+            ))}
+          </ol>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function Timeline({
   session,
   events,
@@ -229,6 +542,7 @@ export function Timeline({
 }: TimelineProps) {
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
+  const [authActionBusy, setAuthActionBusy] = useState<'retry' | 'cancel' | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
   const [takingOver, setTakingOver] = useState(false);
   const [stickToBottom, setStickToBottom] = useState(true);
@@ -243,6 +557,8 @@ export function Timeline({
     if (!isNeedsHuman && !session.pending_human_request_id) return null;
     return extractLatestHumanRequest(events, session.pending_human_request_id);
   }, [events, isNeedsHuman, session.pending_human_request_id]);
+
+  const isActiveAuthLogin = Boolean(isNeedsHuman && activeHumanRequest?.kind === 'auth_login');
 
   // Auto-scroll when new events arrive if user is near bottom
   useEffect(() => {
@@ -285,10 +601,35 @@ export function Timeline({
     }
   };
 
+  const handleAuthAction = async (action: 'retry' | 'cancel', requestId: string) => {
+    if (authActionBusy !== null || sending) return;
+    setAuthActionBusy(action);
+    setSendError(null);
+    try {
+      const targetReqId =
+        requestId ||
+        session.pending_human_request_id ||
+        (isNeedsHuman ? activeHumanRequest?.requestId : undefined) ||
+        undefined;
+      await onSendMessage(action, targetReqId);
+      setStickToBottom(true);
+    } catch (err) {
+      setSendError(
+        err instanceof Error
+          ? err.message
+          : action === 'retry'
+            ? 'Falha ao gerar novo link de login'
+            : 'Falha ao cancelar login',
+      );
+    } finally {
+      setAuthActionBusy(null);
+    }
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const text = draft.trim();
-    if (!text || sending) return;
+    if (!text || sending || authActionBusy !== null) return;
 
     setSending(true);
     setSendError(null);
@@ -340,58 +681,73 @@ export function Timeline({
       </div>
 
       {/* Prominent Sticky Needs Human Banner */}
-      {isNeedsHuman && activeHumanRequest && (
-        <div className="border-b border-amber-500/45 bg-amber-500/10 px-4 py-3">
-          <div className="flex items-start gap-3">
-            <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-amber-400/40 bg-amber-400/15 text-amber-300">
-              <AlertTriangle className="h-4 w-4 animate-pulse" />
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-semibold uppercase tracking-wide text-amber-300">
-                  Ação Humana Necessária
-                </span>
-                {activeHumanRequest.needsBrowserTakeover && (
-                  <span className="rounded-full border border-amber-400/35 bg-amber-500/20 px-2 py-0.5 text-[10px] font-medium text-amber-200">
-                    Requer Browser Takeover
-                  </span>
-                )}
+      {isNeedsHuman &&
+        activeHumanRequest &&
+        (activeHumanRequest.kind === 'auth_login' && activeHumanRequest.authUrl ? (
+          <AuthLoginCard
+            request={activeHumanRequest}
+            authUrl={activeHumanRequest.authUrl}
+            isActivePending={true}
+            variant="banner"
+            busyAction={authActionBusy}
+            disabledActions={sending || authActionBusy !== null}
+            onRetry={(reqId) => void handleAuthAction('retry', reqId)}
+            onCancel={(reqId) => void handleAuthAction('cancel', reqId)}
+          />
+        ) : (
+          <div className="border-b border-amber-500/45 bg-amber-500/10 px-4 py-3">
+            <div className="flex items-start gap-3">
+              <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-amber-400/40 bg-amber-400/15 text-amber-300">
+                <AlertTriangle className="h-4 w-4 animate-pulse" />
               </div>
-              <p className="mt-1 text-xs font-medium leading-relaxed text-amber-50">
-                {activeHumanRequest.question}
-              </p>
-              {activeHumanRequest.reason && (
-                <p className="mt-0.5 text-[11px] text-amber-200/80">{activeHumanRequest.reason}</p>
-              )}
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-semibold uppercase tracking-wide text-amber-300">
+                    Ação Humana Necessária
+                  </span>
+                  {activeHumanRequest.needsBrowserTakeover && (
+                    <span className="rounded-full border border-amber-400/35 bg-amber-500/20 px-2 py-0.5 text-[10px] font-medium text-amber-200">
+                      Requer Browser Takeover
+                    </span>
+                  )}
+                </div>
+                <p className="mt-1 whitespace-pre-wrap break-words text-xs font-medium leading-relaxed text-amber-50">
+                  <TextWithHttpsLinks text={activeHumanRequest.question} />
+                </p>
+                {activeHumanRequest.reason && (
+                  <p className="mt-0.5 whitespace-pre-wrap break-words text-[11px] text-amber-200/80">
+                    <TextWithHttpsLinks text={activeHumanRequest.reason} />
+                  </p>
+                )}
 
-              <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                {activeHumanRequest.needsBrowserTakeover && (
+                <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                  {activeHumanRequest.needsBrowserTakeover && (
+                    <button
+                      type="button"
+                      onClick={handleTakeoverClick}
+                      disabled={takingOver}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 shadow-sm transition hover:bg-amber-300 disabled:opacity-60"
+                    >
+                      {takingOver ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <MonitorPlay className="h-3.5 w-3.5" />
+                      )}
+                      Abrir Browser e Assumir Controle
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={handleTakeoverClick}
-                    disabled={takingOver}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 shadow-sm transition hover:bg-amber-300 disabled:opacity-60"
+                    onClick={() => inputRef.current?.focus()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/40 bg-zinc-950/60 px-2.5 py-1.5 text-xs font-medium text-amber-200 transition hover:bg-amber-500/15"
                   >
-                    {takingOver ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <MonitorPlay className="h-3.5 w-3.5" />
-                    )}
-                    Abrir Browser e Assumir Controle
+                    Responder abaixo
                   </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => inputRef.current?.focus()}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/40 bg-zinc-950/60 px-2.5 py-1.5 text-xs font-medium text-amber-200 transition hover:bg-amber-500/15"
-                >
-                  Responder abaixo
-                </button>
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      )}
+        ))}
 
       {/* Event Stream */}
       <div className="relative flex-1 min-h-0">
@@ -456,8 +812,14 @@ export function Timeline({
 
               case 'user_message':
               case 'human_reply': {
-                const text = pickString(obj, ['message', 'reply', 'text']) || stringifyCompact(obj);
+                const rawText = pickString(obj, ['message', 'reply', 'text']);
                 const isReply = ev.type === 'human_reply';
+                const isRedacted = isReply && obj.redacted === true;
+                const text =
+                  rawText ||
+                  (isRedacted
+                    ? 'Código de autorização enviado (ocultado por segurança)'
+                    : stringifyCompact(obj));
                 return (
                   <div
                     key={`${ev.seq}-${ev.id}`}
@@ -468,21 +830,36 @@ export function Timeline({
                     }`}
                   >
                     <div className="mb-1.5 flex items-center justify-between gap-2">
-                      <span
-                        className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${
-                          isReply ? 'text-amber-300' : 'text-emerald-300'
-                        }`}
-                      >
-                        <User className="h-3.5 w-3.5" />
-                        {isReply ? 'Resposta do Operador' : 'Operador'}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${
+                            isReply ? 'text-amber-300' : 'text-emerald-300'
+                          }`}
+                        >
+                          <User className="h-3.5 w-3.5" />
+                          {isReply ? 'Resposta do Operador' : 'Operador'}
+                        </span>
+                        {isRedacted && (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                            <ShieldCheck className="h-3 w-3" />
+                            Ocultado por segurança
+                          </span>
+                        )}
+                      </div>
                       <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
                         {formatClock(ev.created_at)}
                       </span>
                     </div>
-                    <div className="whitespace-pre-wrap break-words text-xs leading-relaxed text-zinc-100">
-                      {text}
-                    </div>
+                    {isRedacted ? (
+                      <div className="flex items-center gap-2 text-xs leading-relaxed text-zinc-200">
+                        <Lock className="h-3.5 w-3.5 shrink-0 text-emerald-400/90" />
+                        <span className="whitespace-pre-wrap break-words">{text}</span>
+                      </div>
+                    ) : (
+                      <div className="whitespace-pre-wrap break-words text-xs leading-relaxed text-zinc-100">
+                        {text}
+                      </div>
+                    )}
                   </div>
                 );
               }
@@ -634,11 +1011,31 @@ export function Timeline({
               }
 
               case 'human_request': {
-                const question = pickString(obj, ['question', 'message', 'text']);
-                const reason = pickString(obj, ['reason', 'context']);
-                const needsTakeover = Boolean(
-                  obj.needs_browser_takeover ?? obj.needsBrowserTakeover ?? false,
-                );
+                const req = parseHumanRequestPayload(obj, undefined, ev.seq);
+                const isEventActivePending =
+                  isNeedsHuman &&
+                  activeHumanRequest !== null &&
+                  (activeHumanRequest.seq > 0
+                    ? ev.seq === activeHumanRequest.seq
+                    : Boolean(req.requestId && req.requestId === activeHumanRequest.requestId));
+
+                if (req.kind === 'auth_login' && req.authUrl) {
+                  return (
+                    <AuthLoginCard
+                      key={`${ev.seq}-${ev.id}`}
+                      request={req}
+                      authUrl={req.authUrl}
+                      isActivePending={isEventActivePending}
+                      variant="event"
+                      createdAt={ev.created_at}
+                      busyAction={authActionBusy}
+                      disabledActions={sending || authActionBusy !== null}
+                      onRetry={(reqId) => void handleAuthAction('retry', reqId)}
+                      onCancel={(reqId) => void handleAuthAction('cancel', reqId)}
+                    />
+                  );
+                }
+
                 return (
                   <div
                     key={`${ev.seq}-${ev.id}`}
@@ -653,9 +1050,15 @@ export function Timeline({
                         {formatClock(ev.created_at)}
                       </span>
                     </div>
-                    <p className="mt-1.5 text-xs leading-relaxed text-amber-50">{question}</p>
-                    {reason && <p className="mt-1 text-[11px] text-amber-200/75">{reason}</p>}
-                    {needsTakeover && (
+                    <p className="mt-1.5 whitespace-pre-wrap break-words text-xs leading-relaxed text-amber-50">
+                      <TextWithHttpsLinks text={req.question} />
+                    </p>
+                    {req.reason && (
+                      <p className="mt-1 whitespace-pre-wrap break-words text-[11px] text-amber-200/75">
+                        <TextWithHttpsLinks text={req.reason} />
+                      </p>
+                    )}
+                    {req.needsBrowserTakeover && (
                       <div className="mt-2.5">
                         <button
                           type="button"
@@ -787,9 +1190,11 @@ export function Timeline({
       <form
         onSubmit={handleSubmit}
         className={`border-t p-3 ${
-          isNeedsHuman
-            ? 'border-amber-500/40 bg-amber-500/[0.06]'
-            : 'border-zinc-800/80 bg-[#0b0c0f]'
+          isActiveAuthLogin
+            ? 'border-emerald-500/40 bg-emerald-500/[0.05]'
+            : isNeedsHuman
+              ? 'border-amber-500/40 bg-amber-500/[0.06]'
+              : 'border-zinc-800/80 bg-[#0b0c0f]'
         }`}
       >
         {sendError && (
@@ -798,16 +1203,29 @@ export function Timeline({
           </div>
         )}
 
-        <div className="mb-1.5 flex items-center justify-between">
+        <div className="mb-1.5 flex items-center justify-between gap-2">
           <label
             htmlFor="timeline-composer"
-            className={`text-[11px] font-medium ${
-              isNeedsHuman ? 'text-amber-300' : 'text-zinc-400'
+            className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${
+              isActiveAuthLogin
+                ? 'text-emerald-300'
+                : isNeedsHuman
+                  ? 'text-amber-300'
+                  : 'text-zinc-400'
             }`}
           >
-            {isNeedsHuman ? 'Responder ao agente...' : 'Enviar mensagem ao agente'}
+            {isActiveAuthLogin && <KeyRound className="h-3 w-3" />}
+            {isActiveAuthLogin
+              ? 'Colar código de autorização do Google'
+              : isNeedsHuman
+                ? 'Responder ao agente...'
+                : 'Enviar mensagem ao agente'}
           </label>
-          <span className="font-mono text-[10px] text-zinc-500">Enter envia • Shift+Enter quebra linha</span>
+          <span className="font-mono text-[10px] text-zinc-500">
+            {isActiveAuthLogin
+              ? 'Enter conclui login • código ocultado na timeline'
+              : 'Enter envia • Shift+Enter quebra linha'}
+          </span>
         </div>
 
         <div className="flex items-end gap-2">
@@ -816,7 +1234,9 @@ export function Timeline({
             ref={inputRef}
             rows={2}
             value={draft}
-            disabled={sending || isTerminal}
+            disabled={sending || authActionBusy !== null || isTerminal}
+            autoComplete={isActiveAuthLogin ? 'off' : undefined}
+            spellCheck={isActiveAuthLogin ? false : undefined}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
@@ -829,27 +1249,39 @@ export function Timeline({
                 ? 'Sessão finalizada — não aceita novas mensagens.'
                 : session.state === 'hibernated'
                   ? 'Sessão hibernada — envie uma mensagem para acordar a VM automaticamente...'
-                  : isNeedsHuman
-                    ? 'Responder ao agente... (ex: Login concluído, pode prosseguir!)'
-                    : 'Enviar orientação, ajuste ou novo passo...'
+                  : isActiveAuthLogin
+                    ? 'Cole aqui o código (ou URL de callback) exibido após autenticar...'
+                    : isNeedsHuman
+                      ? 'Responder ao agente... (ex: Login concluído, pode prosseguir!)'
+                      : 'Enviar orientação, ajuste ou novo passo...'
             }
             className={`min-h-[42px] flex-1 resize-none rounded-lg border px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none disabled:opacity-50 ${
-              isNeedsHuman
-                ? 'border-amber-500/45 bg-zinc-950/90 focus:border-amber-400'
-                : 'border-zinc-800 bg-zinc-900/90 focus:border-emerald-500/60'
+              isActiveAuthLogin
+                ? 'border-emerald-500/45 bg-zinc-950/90 font-mono focus:border-emerald-400'
+                : isNeedsHuman
+                  ? 'border-amber-500/45 bg-zinc-950/90 focus:border-amber-400'
+                  : 'border-zinc-800 bg-zinc-900/90 focus:border-emerald-500/60'
             }`}
           />
           <button
             type="submit"
-            disabled={sending || isTerminal || !draft.trim()}
+            disabled={sending || authActionBusy !== null || isTerminal || !draft.trim()}
             className={`inline-flex h-[42px] shrink-0 items-center gap-1.5 rounded-lg px-3.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-45 ${
-              isNeedsHuman
-                ? 'bg-amber-400 text-zinc-950 hover:bg-amber-300'
-                : 'bg-emerald-500 text-zinc-950 hover:bg-emerald-400'
+              isActiveAuthLogin
+                ? 'bg-emerald-500 text-zinc-950 hover:bg-emerald-400'
+                : isNeedsHuman
+                  ? 'bg-amber-400 text-zinc-950 hover:bg-amber-300'
+                  : 'bg-emerald-500 text-zinc-950 hover:bg-emerald-400'
             }`}
           >
-            {sending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-            {isNeedsHuman ? 'Responder' : 'Enviar'}
+            {sending ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : isActiveAuthLogin ? (
+              <KeyRound className="h-3.5 w-3.5" />
+            ) : (
+              <Send className="h-3.5 w-3.5" />
+            )}
+            {isActiveAuthLogin ? 'Concluir login' : isNeedsHuman ? 'Responder' : 'Enviar'}
           </button>
         </div>
       </form>

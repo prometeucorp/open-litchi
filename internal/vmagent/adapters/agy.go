@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -52,6 +53,7 @@ type AgyAdapter struct {
 	stdin        io.WriteCloser
 	stdinMu      sync.Mutex
 	adcCredsPath string
+	directAuth   bool
 	started      bool
 	cb           Callbacks
 
@@ -62,10 +64,12 @@ type AgyAdapter struct {
 	toolCallsSeen   map[int]bool
 	toolResultsSeen map[int]bool
 
-	stopping         atomic.Bool
-	turnHasAssistant atomic.Bool
-	sawResult        atomic.Bool
-	done             chan struct{}
+	stopping              atomic.Bool
+	manualStop            atomic.Bool
+	authRequiredTriggered atomic.Bool
+	turnHasAssistant      atomic.Bool
+	sawResult             atomic.Bool
+	done                  chan struct{}
 }
 
 // NewAgyAdapter constructs a new Google Antigravity CLI adapter instance.
@@ -112,7 +116,7 @@ func (a *AgyAdapter) Start(ctx context.Context, cfg StartConfig, cb Callbacks) e
 		return fmt.Errorf("write antigravity AGENTS.md: %w", err)
 	}
 
-	envList, settingsJSON, model, effort, adcCredsPath, err := buildAgyRuntime(cfg)
+	envList, settingsJSON, model, effort, adcCredsPath, directAuth, err := buildAgyRuntime(cfg)
 	if err != nil {
 		a.mu.Unlock()
 		return fmt.Errorf("prepare antigravity runtime: %w", err)
@@ -179,6 +183,7 @@ func (a *AgyAdapter) Start(ctx context.Context, cfg StartConfig, cb Callbacks) e
 	a.cmd = cmd
 	a.stdin = stdin
 	a.adcCredsPath = adcCredsPath
+	a.directAuth = directAuth
 	a.started = true
 	a.mu.Unlock()
 
@@ -281,6 +286,11 @@ func (a *AgyAdapter) SendMessage(ctx context.Context, message string) error {
 
 // Stop closes stdin so agy can exit cleanly, falling back to SIGTERM -> 3s -> SIGKILL on its process group.
 func (a *AgyAdapter) Stop(ctx context.Context) error {
+	a.manualStop.Store(true)
+	return a.stopInternal(ctx)
+}
+
+func (a *AgyAdapter) stopInternal(ctx context.Context) error {
 	a.stopping.Store(true)
 
 	a.mu.Lock()
@@ -341,6 +351,37 @@ func (a *AgyAdapter) Stop(ctx context.Context) error {
 	return nil
 }
 
+func isAgyAuthRequiredMessage(text string) bool {
+	lower := strings.ToLower(text)
+	return strings.Contains(lower, "authentication expired") ||
+		strings.Contains(lower, "authentication required")
+}
+
+// triggerAuthRequired handles mid-session OAuth expiration or unauthenticated prompts
+// when using personal OAuth (not GEMINI_API_KEY / ADC). It suppresses StateFailed,
+// terminates the stale agy subprocess asynchronously (avoiding read-loop deadlocks
+// and agy's 60s auth hang), and invokes Callbacks.OnAuthRequired once stopped.
+func (a *AgyAdapter) triggerAuthRequired(reason string) bool {
+	if a.directAuth || a.cb.OnAuthRequired == nil || a.manualStop.Load() {
+		return false
+	}
+	if !a.authRequiredTriggered.CompareAndSwap(false, true) {
+		return true
+	}
+	a.stopping.Store(true)
+	cleanReason := SanitizeString(strings.TrimSpace(reason))
+	cb := a.cb.OnAuthRequired
+	go func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = a.stopInternal(stopCtx)
+		cancel()
+		if !a.manualStop.Load() {
+			cb(cleanReason)
+		}
+	}()
+	return true
+}
+
 func (a *AgyAdapter) cleanupADCCreds() {
 	a.mu.Lock()
 	path := a.adcCredsPath
@@ -378,6 +419,9 @@ func (a *AgyAdapter) readStderr(r io.Reader) {
 					"stream": "stderr",
 					"text":   SanitizeString(line),
 				})
+				if isAgyAuthRequiredMessage(line) {
+					a.triggerAuthRequired(line)
+				}
 			}
 		}
 		if err != nil {
@@ -404,6 +448,12 @@ func (a *AgyAdapter) handleStdoutLine(line string) {
 		a.handleStepUpdateEvent(raw)
 	case "error":
 		msg := extractErrorMessage(raw)
+		if isAgyAuthRequiredMessage(msg) && a.triggerAuthRequired(msg) {
+			return
+		}
+		if a.authRequiredTriggered.Load() {
+			return
+		}
 		a.emitEvent(protocol.EventError, map[string]any{
 			"message": SanitizeString(msg),
 		})
@@ -568,6 +618,9 @@ func (a *AgyAdapter) handleStepUpdateEvent(raw map[string]any) {
 }
 
 func (a *AgyAdapter) handleResultEvent(raw map[string]any) {
+	if a.authRequiredTriggered.Load() {
+		return
+	}
 	a.sawResult.Store(true)
 
 	resMap, _ := raw["result"].(map[string]any)
@@ -579,6 +632,9 @@ func (a *AgyAdapter) handleResultEvent(raw map[string]any) {
 	if status != "SUCCESS" {
 		a.resetTurnState()
 		msg := extractAgyResultError(resMap, raw, status)
+		if (isAgyAuthRequiredMessage(msg) && a.triggerAuthRequired(msg)) || a.authRequiredTriggered.Load() {
+			return
+		}
 		payload := map[string]any{
 			"message": SanitizeString(msg),
 			"status":  status,
@@ -685,7 +741,13 @@ type agySettingsPayload struct {
 	ArtifactReviewPolicy string `json:"artifactReviewPolicy"`
 }
 
-func buildAgyRuntime(cfg StartConfig) (env []string, settingsJSON, model, effort, adcCredsPath string, err error) {
+func stripLinuxDBusEnv(envMap map[string]string, goos string) {
+	if goos == "linux" {
+		delete(envMap, "DBUS_SESSION_BUS_ADDRESS")
+	}
+}
+
+func buildAgyRuntime(cfg StartConfig) (env []string, settingsJSON, model, effort, adcCredsPath string, directAuth bool, err error) {
 	envMap := make(map[string]string)
 	for _, kv := range os.Environ() {
 		if k, v, ok := strings.Cut(kv, "="); ok {
@@ -706,12 +768,15 @@ func buildAgyRuntime(cfg StartConfig) (env []string, settingsJSON, model, effort
 	}
 	// Always disable auto-updater in sandbox VMs (critical for non-root litchi user).
 	envMap["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+	// On headless Linux VMs, strip DBUS_SESSION_BUS_ADDRESS so agy cleanly bypasses
+	// D-Bus Secret Service and uses atomic file-backed credentials under $HOME/.gemini/.
+	stripLinuxDBusEnv(envMap, runtime.GOOS)
 
 	useADC := false
 	if adcJSON := envMap["GOOGLE_APPLICATION_CREDENTIALS_JSON"]; strings.TrimSpace(adcJSON) != "" {
 		adcPath, wErr := writeEphemeralADCCredentials(cfg.DataDir, adcJSON)
 		if wErr != nil {
-			return nil, "", "", "", "", fmt.Errorf("write ephemeral ADC credentials: %w", wErr)
+			return nil, "", "", "", "", false, fmt.Errorf("write ephemeral ADC credentials: %w", wErr)
 		}
 		adcCredsPath = adcPath
 		envMap["GOOGLE_APPLICATION_CREDENTIALS"] = adcPath
@@ -723,10 +788,13 @@ func buildAgyRuntime(cfg StartConfig) (env []string, settingsJSON, model, effort
 		useADC = true
 	}
 
+	hasGeminiKey := strings.TrimSpace(envMap["GEMINI_API_KEY"]) != ""
+	directAuth = useADC || hasGeminiKey
+
 	settings := agySettingsPayload{
 		ArtifactReviewPolicy: "always-proceed",
 	}
-	if !useADC && strings.TrimSpace(envMap["GEMINI_API_KEY"]) != "" {
+	if !useADC && hasGeminiKey {
 		settings.ModelProvider = "gemini"
 	}
 	settingsBytes, mErr := json.Marshal(settings)
@@ -734,7 +802,7 @@ func buildAgyRuntime(cfg StartConfig) (env []string, settingsJSON, model, effort
 		if adcCredsPath != "" {
 			_ = os.Remove(adcCredsPath)
 		}
-		return nil, "", "", "", "", fmt.Errorf("marshal antigravity settings: %w", mErr)
+		return nil, "", "", "", "", false, fmt.Errorf("marshal antigravity settings: %w", mErr)
 	}
 
 	model = strings.TrimSpace(envMap["LITCHI_AGY_MODEL"])
@@ -750,7 +818,7 @@ func buildAgyRuntime(cfg StartConfig) (env []string, settingsJSON, model, effort
 	for k, v := range envMap {
 		env = append(env, k+"="+v)
 	}
-	return env, string(settingsBytes), model, effort, adcCredsPath, nil
+	return env, string(settingsBytes), model, effort, adcCredsPath, directAuth, nil
 }
 
 func writeEphemeralADCCredentials(dataDir, rawJSON string) (string, error) {

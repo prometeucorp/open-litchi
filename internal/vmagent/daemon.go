@@ -121,6 +121,11 @@ type Daemon struct {
 	takeoverActive  bool
 	pendingHuman    map[string]chan string
 	lastHumanReqID  string
+	agyLoginActive  bool
+	agyLoginCancel  context.CancelFunc
+	agyLoginDone    chan struct{}
+	agentGen        uint64
+	lastPrompt      string
 	ptys            map[string]*os.File
 	activeBridgeWG  sync.WaitGroup
 	httpServer      *http.Server
@@ -285,6 +290,7 @@ func (d *Daemon) shutdown() {
 	d.cancel()
 
 	d.mu.Lock()
+	d.agentGen++
 	unixLn := d.unixListener
 	httpSrv := d.httpServer
 	relay := d.llmRelay
@@ -299,6 +305,7 @@ func (d *Daemon) shutdown() {
 	}
 	_ = os.Remove(d.cfg.SockPath)
 
+	d.cancelAgyLogin()
 	d.cancelAllPendingHuman()
 
 	if httpSrv != nil {
@@ -990,28 +997,13 @@ func isSafePackageName(pkg string) bool {
 	return true
 }
 
-func (d *Daemon) rpcAgentStart(ctx context.Context, raw json.RawMessage) (any, error) {
-	var params protocol.VMAgentStartParams
-	if err := json.Unmarshal(raw, &params); err != nil {
-		return nil, fmt.Errorf("invalid vm.agent.start params: %w", err)
-	}
-
-	d.mu.Lock()
-	if params.SessionID != "" {
-		d.sessionID = params.SessionID
-	}
-	if params.CLIAdapter != "" {
-		d.cliAdapter = params.CLIAdapter
-	}
-	prevAdapter := d.adapter
-	d.adapter = nil
-	sessionID := d.sessionID
-	internalURL := d.internalURL
-	envCopy := make(map[string]string, len(d.env))
+func (d *Daemon) snapshotAgentRuntimeLocked() (sessionID, internalURL string, envCopy map[string]string, authCopy *protocol.ClaudeAuthBundle) {
+	sessionID = d.sessionID
+	internalURL = d.internalURL
+	envCopy = make(map[string]string, len(d.env))
 	for k, v := range d.env {
 		envCopy[k] = v
 	}
-	var authCopy *protocol.ClaudeAuthBundle
 	if d.claudeAuth != nil {
 		cp := *d.claudeAuth
 		authCopy = &cp
@@ -1030,10 +1022,123 @@ func (d *Daemon) rpcAgentStart(ctx context.Context, raw json.RawMessage) (any, e
 			authCopy.APIKey = ""
 		}
 	}
+	return sessionID, internalURL, envCopy, authCopy
+}
+
+func (d *Daemon) newAgyStartConfig(sessionID, internalURL, prompt string, envCopy map[string]string, authCopy *protocol.ClaudeAuthBundle) adapters.StartConfig {
+	return adapters.StartConfig{
+		SessionID:         sessionID,
+		Workspace:         d.cfg.Workspace,
+		Prompt:            prompt,
+		ClaudeBin:         d.cfg.ClaudeBin,
+		CodexBin:          d.cfg.CodexBin,
+		OpenCodeBin:       d.cfg.OpenCodeBin,
+		AgyBin:            d.cfg.AgyBin,
+		MCPPath:           d.cfg.MCPPath,
+		InternalURL:       internalURL,
+		InternalToken:     d.internalToken,
+		Env:               envCopy,
+		Auth:              authCopy,
+		EnvironmentPrompt: d.buildEnvironmentPrompt(),
+	}
+}
+
+func (d *Daemon) startAgyAdapter(ctx context.Context, gen uint64, startCfg adapters.StartConfig) (adapters.Adapter, error) {
+	adapter := adapters.NewAgyAdapter()
+	cb := adapters.Callbacks{
+		OnEvent: func(eventType protocol.EventType, payload any) {
+			d.emitEvent(eventType, payload)
+		},
+		OnState: func(state protocol.SessionState, reason string) {
+			d.emitState(state, reason, "", nil)
+		},
+		OnAuthRequired: func(reason string) {
+			d.handleAgyAuthRequired(gen, adapter, reason)
+		},
+	}
+	if err := adapter.Start(ctx, startCfg, cb); err != nil {
+		return nil, err
+	}
+	return adapter, nil
+}
+
+func (d *Daemon) rpcAgentStart(ctx context.Context, raw json.RawMessage) (any, error) {
+	var params protocol.VMAgentStartParams
+	if err := json.Unmarshal(raw, &params); err != nil {
+		return nil, fmt.Errorf("invalid vm.agent.start params: %w", err)
+	}
+
+	d.cancelAgyLogin()
+
+	d.mu.Lock()
+	d.agentGen++
+	gen := d.agentGen
+	if params.SessionID != "" {
+		d.sessionID = params.SessionID
+	}
+	if params.CLIAdapter != "" {
+		d.cliAdapter = params.CLIAdapter
+	}
+	d.lastPrompt = params.Prompt
+	prevAdapter := d.adapter
+	d.adapter = nil
+	sessionID, internalURL, envCopy, authCopy := d.snapshotAgentRuntimeLocked()
 	d.mu.Unlock()
 
 	if prevAdapter != nil {
 		_ = prevAdapter.Stop(ctx)
+	}
+
+	if isAgyCLIAdapter(params.CLIAdapter) {
+		agyEnvMap, agyEnvList := buildAgyLoginEnv(envCopy)
+		startCfg := d.newAgyStartConfig(sessionID, internalURL, params.Prompt, envCopy, authCopy)
+
+		if !agyHasDirectAuth(agyEnvMap) {
+			if statusErr := d.checkAgyLoginStatus(ctx, agyEnvList); statusErr != nil {
+				spec := agyLoginFlowSpec{
+					gen:        gen,
+					startCfg:   startCfg,
+					agyEnvList: agyEnvList,
+				}
+				if err := d.startAgyLoginFlow(ctx, spec); err != nil {
+					if !errors.Is(err, context.Canceled) {
+						d.emitEvent(protocol.EventError, map[string]any{"message": err.Error()})
+						d.emitState(protocol.StateFailed, err.Error(), "", nil)
+					}
+					return nil, err
+				}
+				return map[string]any{"ok": true}, nil
+			}
+		}
+
+		d.emitStateSync(ctx, protocol.StateRunning, "agent starting", "", nil)
+		adapter, err := d.startAgyAdapter(ctx, gen, startCfg)
+		if err != nil {
+			d.emitEvent(protocol.EventError, map[string]any{"message": err.Error()})
+			d.emitState(protocol.StateFailed, err.Error(), "", nil)
+			return nil, err
+		}
+
+		adapterDone := false
+		select {
+		case <-adapter.Done():
+			adapterDone = true
+		default:
+		}
+
+		d.mu.Lock()
+		superseded := d.agentGen != gen
+		if !superseded && !d.agyLoginActive && !adapterDone {
+			d.adapter = adapter
+		}
+		d.mu.Unlock()
+
+		if superseded {
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = adapter.Stop(stopCtx)
+			cancel()
+		}
+		return map[string]any{"ok": true}, nil
 	}
 
 	var adapter adapters.Adapter
@@ -1044,8 +1149,6 @@ func (d *Daemon) rpcAgentStart(ctx context.Context, raw json.RawMessage) (any, e
 		adapter = adapters.NewCodexAdapter()
 	case "opencode":
 		adapter = adapters.NewOpenCodeAdapter()
-	case "antigravity", "agy":
-		adapter = adapters.NewAgyAdapter()
 	default:
 		return nil, fmt.Errorf("unsupported cli_adapter %q", params.CLIAdapter)
 	}
@@ -1098,9 +1201,14 @@ func (d *Daemon) rpcAgentSendMessage(ctx context.Context, raw json.RawMessage) (
 	}
 
 	d.mu.Lock()
+	if d.agyLoginActive {
+		d.mu.Unlock()
+		return nil, errors.New("google antigravity login is in progress; reply to the pending login request with the authorization code, 'retry', or 'cancel'")
+	}
 	adapter := d.adapter
 	cliAdapter := d.cliAdapter
 	sessionID := d.sessionID
+	d.lastPrompt = params.Message
 	d.mu.Unlock()
 
 	adapterExited := false
@@ -1189,6 +1297,11 @@ func (d *Daemon) rpcAgentTakeover(_ context.Context, raw json.RawMessage) (any, 
 }
 
 func (d *Daemon) rpcAgentStop(ctx context.Context, _ json.RawMessage) (any, error) {
+	d.mu.Lock()
+	d.agentGen++
+	d.mu.Unlock()
+
+	d.cancelAgyLogin()
 	d.cancelAllPendingHuman()
 	d.stopAgentAndServices(ctx)
 	return map[string]any{"ok": true}, nil

@@ -1156,7 +1156,7 @@ export function SettingsView({
                         Não configurado
                       </span>
                       <span className="font-mono text-[10px] text-zinc-500">
-                        Sem credencial no painel
+                        Sem chave no cofre • OAuth guiado na Timeline
                       </span>
                     </>
                   )}
@@ -1468,14 +1468,24 @@ export function SettingsView({
             </div>
 
             {/* Personal Google OAuth Note */}
-            <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-zinc-800/80 bg-[#0b0c10] px-3.5 py-2.5 text-[11px] text-zinc-400">
+            <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-emerald-500/25 bg-[#0b0e0e] px-3.5 py-2.5 text-[11px] text-zinc-400">
               <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
                 <p className="leading-relaxed">
-                  <strong className="font-medium text-zinc-200">Conta Google pessoal (OAuth):</strong>{' '}
-                  o <code className="font-mono text-zinc-300">agy</code> não possui uma variável de ambiente de token OAuth único como o Claude Code. Para usar sua conta Google pessoal, crie uma{' '}
-                  <strong className="font-medium text-zinc-200">Sessão Persistente</strong> e rode{' '}
-                  <code className="font-mono text-emerald-300">{AGY_LOGIN_SNIPPET}</code> uma vez na aba{' '}
+                  <strong className="font-medium text-zinc-200">
+                    Conta Google pessoal (OAuth guiado):
+                  </strong>{' '}
+                  basta deixar este card vazio e criar uma sessão com{' '}
+                  <strong className="font-medium text-zinc-200">Antigravity</strong> (de preferência
+                  com <strong className="font-medium text-zinc-200">Ambiente Persistente</strong>{' '}
+                  para manter o login entre hibernações). A própria Control Tower exibirá o botão{' '}
+                  <strong className="font-medium text-emerald-300">
+                    Abrir link de login no Google
+                  </strong>{' '}
+                  e o campo para colar o código de autorização diretamente na{' '}
+                  <strong className="font-medium text-zinc-200">Timeline</strong>. Se preferir o
+                  fluxo manual, você ainda pode rodar{' '}
+                  <code className="font-mono text-emerald-300">{AGY_LOGIN_SNIPPET}</code> na aba{' '}
                   <strong className="font-medium text-zinc-200">Terminal</strong> da VM.
                 </p>
               </div>
