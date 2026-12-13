@@ -271,114 +271,349 @@ setup_bridge() {
       dns.mode=managed \
       "raw.dnsmasq=dhcp-option=6,1.1.1.1,8.8.8.8" </dev/null
   else
-    log "Converging bridge '${BRIDGE_NAME}' settings..."
-    incus network set "$BRIDGE_NAME" "ipv4.address=${BRIDGE_CIDR}" </dev/null
-    incus network set "$BRIDGE_NAME" ipv4.nat=true </dev/null
-    incus network set "$BRIDGE_NAME" ipv4.dhcp=true </dev/null
-    incus network set "$BRIDGE_NAME" ipv4.firewall=true </dev/null
-    incus network set "$BRIDGE_NAME" ipv6.address=none </dev/null
-    incus network set "$BRIDGE_NAME" ipv6.nat=false </dev/null
-    incus network set "$BRIDGE_NAME" ipv6.firewall=true </dev/null
-    incus network set "$BRIDGE_NAME" dns.mode=managed </dev/null
     # Advertise public DNS resolvers via DHCP so VMs neither collide with the
     # 10.0.0.0/8 ACL reject precedence nor leak host Tailscale MagicDNS names.
-    incus network set "$BRIDGE_NAME" "raw.dnsmasq=dhcp-option=6,1.1.1.1,8.8.8.8" </dev/null
+    # Only call `incus network set` for keys that actually differ so idempotent
+    # re-runs do not reset bridge addresses, dnsmasq, or nftables chains.
+    local desired_kvs=(
+      "ipv4.address=${BRIDGE_CIDR}"
+      "ipv4.nat=true"
+      "ipv4.dhcp=true"
+      "ipv4.firewall=true"
+      "ipv6.address=none"
+      "ipv6.nat=false"
+      "ipv6.firewall=true"
+      "dns.mode=managed"
+      "raw.dnsmasq=dhcp-option=6,1.1.1.1,8.8.8.8"
+    )
+    local kv key val cur changed=0
+    for kv in "${desired_kvs[@]}"; do
+      key="${kv%%=*}"
+      val="${kv#*=}"
+      cur="$(incus network get "$BRIDGE_NAME" "$key" </dev/null 2>/dev/null || true)"
+      if [[ "$cur" != "$val" ]]; then
+        if [[ "$changed" -eq 0 ]]; then
+          log "Converging bridge '${BRIDGE_NAME}' settings..."
+        fi
+        incus network set "$BRIDGE_NAME" "${key}=${val}" </dev/null
+        changed=1
+      fi
+    done
+    if [[ "$changed" -eq 0 ]]; then
+      log "Bridge '${BRIDGE_NAME}' already matches desired settings; skipping update."
+    fi
   fi
 }
 
-setup_acl() {
-  if ! incus network acl show "$ACL_NAME" </dev/null >/dev/null 2>&1; then
-    log "Creating Incus Network ACL '${ACL_NAME}'..."
-    incus network acl create "$ACL_NAME" </dev/null
-  else
-    log "Updating Incus Network ACL '${ACL_NAME}'..."
+find_nft_bin() {
+  if command -v nft >/dev/null 2>&1; then
+    command -v nft
+  elif [[ -x /usr/sbin/nft ]]; then
+    printf '/usr/sbin/nft\n'
+  elif [[ -x /sbin/nft ]]; then
+    printf '/sbin/nft\n'
+  fi
+}
+
+cleanup_temp_acl_chains() {
+  local nft_bin="$1"
+  shift
+  [[ -n "$nft_bin" ]] || return 0
+  local ch net_name
+  for ch in "$@"; do
+    [[ -n "$ch" ]] || continue
+    net_name="${ch#acl.}"
+    # Only delete a temporary placeholder chain if the bridge does not have real
+    # bridge-level ACL hook chains (aclin/aclout/aclfwd) jumping into it.
+    if ! "$nft_bin" list chain inet incus "aclin.${net_name}" </dev/null >/dev/null 2>&1 \
+      && ! "$nft_bin" list chain inet incus "aclout.${net_name}" </dev/null >/dev/null 2>&1 \
+      && ! "$nft_bin" list chain inet incus "aclfwd.${net_name}" </dev/null >/dev/null 2>&1; then
+      "$nft_bin" flush chain inet incus "$ch" </dev/null >/dev/null 2>&1 || true
+      "$nft_bin" delete chain inet incus "$ch" </dev/null >/dev/null 2>&1 || true
+    fi
+  done
+}
+
+# Work around an upstream Incus 6.0.x bug (fixed in later Incus releases) where
+# updating an ACL referenced by a profile's bridge NIC causes Incus to run
+# `flush chain inet incus acl.<bridge>` even though the bridge itself has no
+# direct `security.acls` (and therefore no `acl.<bridge>` chain in `table inet
+# incus`). Creating an unhooked placeholder chain for the duration of the edit
+# lets Incus commit the ACL/profile update and reload any running instances'
+# per-NIC `table bridge incus` filters with zero security gap, after which we
+# remove the temporary unhooked chain.
+incus_edit_with_acl_workaround() {
+  local payload="$1"
+  shift
+
+  local nft_bin
+  nft_bin="$(find_nft_bin || true)"
+  local temp_chains=()
+  local err_out=""
+  local rc=0
+  local attempt missing_chain already_added existing
+  local acl_chain_re='flush chain inet incus (acl\.[A-Za-z0-9._-]+)'
+
+  for attempt in 1 2 3 4 5; do
+    set +e
+    err_out="$(printf '%s\n' "$payload" | "$@" 2>&1)"
+    rc=$?
+    set -e
+
+    if [[ "$rc" -eq 0 ]]; then
+      if [[ "${#temp_chains[@]}" -gt 0 ]]; then
+        cleanup_temp_acl_chains "$nft_bin" "${temp_chains[@]}"
+      fi
+      return 0
+    fi
+
+    if [[ "$err_out" != *"flush chain inet incus acl."* && "$err_out" != *"acl.${BRIDGE_NAME}"* ]]; then
+      break
+    fi
+    if [[ "$err_out" != *"No such file or directory"* && "$err_out" != *"does not exist"* ]]; then
+      break
+    fi
+    if [[ -z "$nft_bin" ]]; then
+      break
+    fi
+    if ! "$nft_bin" list table inet incus </dev/null >/dev/null 2>&1; then
+      break
+    fi
+
+    if [[ "$err_out" =~ $acl_chain_re ]]; then
+      missing_chain="${BASH_REMATCH[1]}"
+    else
+      missing_chain="acl.${BRIDGE_NAME}"
+    fi
+
+    already_added=0
+    for existing in "${temp_chains[@]:-}"; do
+      if [[ "$existing" == "$missing_chain" ]]; then
+        already_added=1
+        break
+      fi
+    done
+    if [[ "$already_added" -eq 1 ]]; then
+      break
+    fi
+
+    if "$nft_bin" list chain inet incus "$missing_chain" </dev/null >/dev/null 2>&1; then
+      break
+    fi
+
+    warn "Hit Incus 6.0.x nftables ACL bug (missing chain 'inet incus ${missing_chain}'); creating temporary placeholder chain for atomic update..."
+    if ! "$nft_bin" add chain inet incus "$missing_chain" </dev/null; then
+      break
+    fi
+    temp_chains+=("$missing_chain")
+  done
+
+  if [[ "${#temp_chains[@]}" -gt 0 ]]; then
+    cleanup_temp_acl_chains "$nft_bin" "${temp_chains[@]}"
   fi
 
-  # Atomic, idempotent ACL definition.
+  printf '%s\n' "$err_out" >&2
+  return "$rc"
+}
+
+acl_matches_desired() {
+  local desired_json="$1"
+  command -v python3 >/dev/null 2>&1 || return 1
+
+  local cur_json
+  cur_json="$(incus query "/1.0/network-acls/${ACL_NAME}" </dev/null 2>/dev/null || true)"
+  [[ -n "$cur_json" ]] || return 1
+
+  python3 - "$cur_json" "$desired_json" <<'PY' >/dev/null 2>&1
+import json, sys
+
+cur = json.loads(sys.argv[1])
+want = json.loads(sys.argv[2])
+
+def norm_rule(rule):
+    return {str(k): str(v) for k, v in (rule or {}).items() if v not in ("", None)}
+
+def norm_rules(rules):
+    items = [norm_rule(r) for r in (rules or [])]
+    return sorted(items, key=lambda x: json.dumps(x, sort_keys=True))
+
+def norm_acl(doc):
+    return {
+        "description": doc.get("description") or "",
+        "config": {str(k): str(v) for k, v in (doc.get("config") or {}).items()},
+        "ingress": norm_rules(doc.get("ingress")),
+        "egress": norm_rules(doc.get("egress")),
+    }
+
+sys.exit(0 if norm_acl(cur) == norm_acl(want) else 1)
+PY
+}
+
+profile_matches_desired() {
+  local desired_json="$1"
+  command -v python3 >/dev/null 2>&1 || return 1
+
+  local cur_json
+  cur_json="$(incus query "/1.0/profiles/${PROFILE_NAME}" </dev/null 2>/dev/null || true)"
+  [[ -n "$cur_json" ]] || return 1
+
+  python3 - "$cur_json" "$desired_json" <<'PY' >/dev/null 2>&1
+import json, sys
+
+cur = json.loads(sys.argv[1])
+want = json.loads(sys.argv[2])
+
+def norm_profile(doc):
+    cfg = {str(k): str(v) for k, v in (doc.get("config") or {}).items()}
+    devs = {
+        str(dn): {str(k): str(v) for k, v in (dv or {}).items()}
+        for dn, dv in (doc.get("devices") or {}).items()
+    }
+    return {
+        "description": doc.get("description") or "",
+        "config": cfg,
+        "devices": devs,
+    }
+
+sys.exit(0 if norm_profile(cur) == norm_profile(want) else 1)
+PY
+}
+
+setup_acl() {
+  # Atomic, idempotent ACL definition (JSON is valid YAML 1.2 for `incus network acl edit`
+  # and enables exact semantic diffing against `incus query` without external YAML parsers).
   # Incus evaluates drop -> reject -> allow within an ACL while bridge baseline
   # rules handle local DHCP/DNS; we declare explicit DNS/DHCP allow rules,
   # reject all RFC1918 + Tailscale + link-local CIDRs, and allow remaining
   # public WAN egress only.
-  incus network acl edit "$ACL_NAME" <<EOF
-name: ${ACL_NAME}
-description: "Open Litchi strict egress isolation: WAN + bridge DNS/DHCP only; blocks RFC1918, Tailscale CGNAT, and link-local"
-config: {}
-ingress: []
-egress:
-  - action: allow
-    destination: "${BRIDGE_IP}/32"
-    protocol: udp
-    destination_port: "53"
-    description: "Allow DNS UDP to ${BRIDGE_NAME} gateway"
-    state: enabled
-  - action: allow
-    destination: "${BRIDGE_IP}/32"
-    protocol: tcp
-    destination_port: "53"
-    description: "Allow DNS TCP to ${BRIDGE_NAME} gateway"
-    state: enabled
-  - action: allow
-    protocol: udp
-    destination_port: "67"
-    description: "Allow DHCP client requests"
-    state: enabled
-  - action: reject
-    destination: "10.0.0.0/8"
-    description: "Reject RFC1918 10.0.0.0/8 (internal networks and bridge gateway non-DNS/DHCP)"
-    state: enabled
-  - action: reject
-    destination: "172.16.0.0/12"
-    description: "Reject RFC1918 172.16.0.0/12 (Docker bridges: docker0, custom bridges)"
-    state: enabled
-  - action: reject
-    destination: "192.168.0.0/16"
-    description: "Reject RFC1918 192.168.0.0/16 (local LAN)"
-    state: enabled
-  - action: reject
-    destination: "100.64.0.0/10"
-    description: "Reject Tailscale CGNAT 100.64.0.0/10"
-    state: enabled
-  - action: reject
-    destination: "169.254.0.0/16"
-    description: "Reject IPv4 link-local and cloud metadata 169.254.0.0/16"
-    state: enabled
-  - action: allow
-    description: "Allow remaining public WAN egress"
-    state: enabled
+  local desired_acl_json
+  desired_acl_json="$(cat <<EOF
+{
+  "name": "${ACL_NAME}",
+  "description": "Open Litchi strict egress isolation: WAN + bridge DNS/DHCP only; blocks RFC1918, Tailscale CGNAT, and link-local",
+  "config": {},
+  "ingress": [],
+  "egress": [
+    {
+      "action": "allow",
+      "destination": "${BRIDGE_IP}/32",
+      "protocol": "udp",
+      "destination_port": "53",
+      "description": "Allow DNS UDP to ${BRIDGE_NAME} gateway",
+      "state": "enabled"
+    },
+    {
+      "action": "allow",
+      "destination": "${BRIDGE_IP}/32",
+      "protocol": "tcp",
+      "destination_port": "53",
+      "description": "Allow DNS TCP to ${BRIDGE_NAME} gateway",
+      "state": "enabled"
+    },
+    {
+      "action": "allow",
+      "protocol": "udp",
+      "destination_port": "67",
+      "description": "Allow DHCP client requests",
+      "state": "enabled"
+    },
+    {
+      "action": "reject",
+      "destination": "10.0.0.0/8",
+      "description": "Reject RFC1918 10.0.0.0/8 (internal networks and bridge gateway non-DNS/DHCP)",
+      "state": "enabled"
+    },
+    {
+      "action": "reject",
+      "destination": "172.16.0.0/12",
+      "description": "Reject RFC1918 172.16.0.0/12 (Docker bridges: docker0, custom bridges)",
+      "state": "enabled"
+    },
+    {
+      "action": "reject",
+      "destination": "192.168.0.0/16",
+      "description": "Reject RFC1918 192.168.0.0/16 (local LAN)",
+      "state": "enabled"
+    },
+    {
+      "action": "reject",
+      "destination": "100.64.0.0/10",
+      "description": "Reject Tailscale CGNAT 100.64.0.0/10",
+      "state": "enabled"
+    },
+    {
+      "action": "reject",
+      "destination": "169.254.0.0/16",
+      "description": "Reject IPv4 link-local and cloud metadata 169.254.0.0/16",
+      "state": "enabled"
+    },
+    {
+      "action": "allow",
+      "description": "Allow remaining public WAN egress",
+      "state": "enabled"
+    }
+  ]
+}
 EOF
+)"
+
+  if ! incus network acl show "$ACL_NAME" </dev/null >/dev/null 2>&1; then
+    log "Creating Incus Network ACL '${ACL_NAME}'..."
+    incus network acl create "$ACL_NAME" </dev/null
+  elif acl_matches_desired "$desired_acl_json"; then
+    log "Incus Network ACL '${ACL_NAME}' already matches desired rules; skipping update."
+    return 0
+  else
+    log "Updating Incus Network ACL '${ACL_NAME}'..."
+  fi
+
+  incus_edit_with_acl_workaround "$desired_acl_json" incus network acl edit "$ACL_NAME"
 }
 
 setup_profile() {
+  local desired_profile_json
+  desired_profile_json="$(cat <<EOF
+{
+  "name": "${PROFILE_NAME}",
+  "description": "Open Litchi strictly isolated sandbox profile (WAN-only egress, bounded ${POOL_NAME} storage)",
+  "config": {
+    "limits.cpu": "2",
+    "limits.memory": "4GiB",
+    "boot.autostart": "false"
+  },
+  "devices": {
+    "eth0": {
+      "name": "eth0",
+      "network": "${BRIDGE_NAME}",
+      "type": "nic",
+      "security.acls": "${ACL_NAME}",
+      "security.acls.default.ingress.action": "drop",
+      "security.acls.default.egress.action": "reject",
+      "security.mac_filtering": "true",
+      "security.ipv4_filtering": "true"
+    },
+    "root": {
+      "path": "/",
+      "pool": "${POOL_NAME}",
+      "size": "25GiB",
+      "type": "disk"
+    }
+  }
+}
+EOF
+)"
+
   if ! incus profile show "$PROFILE_NAME" </dev/null >/dev/null 2>&1; then
     log "Creating Incus profile '${PROFILE_NAME}'..."
     incus profile create "$PROFILE_NAME" </dev/null
+  elif profile_matches_desired "$desired_profile_json"; then
+    log "Incus profile '${PROFILE_NAME}' already matches desired configuration; skipping update."
+    return 0
   else
     log "Updating Incus profile '${PROFILE_NAME}'..."
   fi
 
-  incus profile edit "$PROFILE_NAME" <<EOF
-name: ${PROFILE_NAME}
-description: "Open Litchi strictly isolated sandbox profile (WAN-only egress, bounded ${POOL_NAME} storage)"
-config:
-  limits.cpu: "2"
-  limits.memory: 4GiB
-  boot.autostart: "false"
-devices:
-  eth0:
-    name: eth0
-    network: ${BRIDGE_NAME}
-    type: nic
-    security.acls: ${ACL_NAME}
-    security.acls.default.ingress.action: drop
-    security.acls.default.egress.action: reject
-    security.mac_filtering: "true"
-    security.ipv4_filtering: "true"
-  root:
-    path: /
-    pool: ${POOL_NAME}
-    size: 25GiB
-    type: disk
-EOF
+  incus_edit_with_acl_workaround "$desired_profile_json" incus profile edit "$PROFILE_NAME"
 }
 
 ensure_jump_top() {

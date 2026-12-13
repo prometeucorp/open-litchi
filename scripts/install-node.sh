@@ -400,12 +400,7 @@ install_incus_and_user() {
   install -d -m 0700 -o litchi -g litchi /var/lib/litchi
   install -d -m 0755 -o root -g root /opt/open-litchi
 
-  if [[ -x /opt/open-litchi/scripts/setup-incus-network.sh ]]; then
-    log "Applying Incus storage pool (${POOL_SIZE}), isolated bridge, ACL, and firewall rules..."
-    LITCHI_POOL_SIZE="$POOL_SIZE" bash /opt/open-litchi/scripts/setup-incus-network.sh </dev/null
-  else
-    log "Incus daemon ready; isolated storage pool and firewall will be configured from verified bundle."
-  fi
+  log "Incus daemon ready; isolated storage pool, bridge, ACL, and firewall will be configured after unpacking the verified bundle."
 }
 
 github_curl() {
@@ -771,7 +766,7 @@ install_binaries_and_bundle() {
 
   # Converge Incus storage pool, isolated bridge/ACL/profile, and host iptables firewall
   if [[ -x /opt/open-litchi/scripts/setup-incus-network.sh ]]; then
-    log "Configuring Incus storage pool (${POOL_SIZE}), isolated bridge, ACL, and firewall..."
+    step incus "Configuring Incus storage pool (${POOL_SIZE}), isolated bridge, ACL, and firewall..."
     LITCHI_POOL_SIZE="$POOL_SIZE" bash /opt/open-litchi/scripts/setup-incus-network.sh </dev/null
     install_firewall_persistence
   else

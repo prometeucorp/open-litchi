@@ -162,6 +162,47 @@ Host homelab-dell
 	}
 }
 
+func TestServerInfoExcludesWellKnownGitSSHHosts(t *testing.T) {
+	sshDir := t.TempDir()
+	sshConfig := `
+Host github.com GitHub.com ssh.github.com gist.github.com
+    User git
+Host gitlab.com GITLAB.COM.
+    User git
+Host bitbucket.org codeberg.org sr.ht git.sr.ht
+    User git
+Host vps homelab-dell
+    User ubuntu
+`
+	if err := os.WriteFile(filepath.Join(sshDir, "config"), []byte(sshConfig), 0o600); err != nil {
+		t.Fatalf("write ssh config: %v", err)
+	}
+
+	cp, ts, _ := newCustomTestServer(t, controlplane.Config{
+		ListenAddr: "0.0.0.0:8090",
+	})
+	cp.SetDiscoveryHooksForTest(
+		func(ctx context.Context) (string, string) { return "", "" },
+		func(excludeIP string) []string { return nil },
+		func() bool { return true },
+		func() string { return sshDir },
+	)
+
+	resp := doJSONReq(t, http.MethodGet, ts.URL+"/api/v1/server/info", nil, nil, nil)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/server/info = %d, want 200", resp.StatusCode)
+	}
+
+	var info controlplane.ServerInfo
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		t.Fatalf("decode ServerInfo: %v", err)
+	}
+	if len(info.SSHHosts) != 2 || info.SSHHosts[0] != "vps" || info.SSHHosts[1] != "homelab-dell" {
+		t.Fatalf("ssh_hosts = %v, want [vps homelab-dell] (all well-known git hosts must be excluded)", info.SSHHosts)
+	}
+}
+
 func TestNodeEnrollmentPerNodeAuthAndRevocation(t *testing.T) {
 	cp, ts, st := newCustomTestServer(t, controlplane.Config{
 		NodeToken: "", // Zero static shared node token — rely strictly on per-node enrolled credentials!

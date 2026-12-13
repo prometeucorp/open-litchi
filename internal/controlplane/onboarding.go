@@ -544,6 +544,23 @@ func detectLocalLANIPs(excludeIP string) []string {
 	return ips
 }
 
+var ignoredSSHConfigHosts = map[string]struct{}{
+	"github.com":      {},
+	"ssh.github.com":  {},
+	"gist.github.com": {},
+	"gitlab.com":      {},
+	"bitbucket.org":   {},
+	"codeberg.org":    {},
+	"sr.ht":           {},
+	"git.sr.ht":       {},
+}
+
+func isIgnoredSSHConfigHost(alias string) bool {
+	normalized := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(alias), "."))
+	_, ignored := ignoredSSHConfigHosts[normalized]
+	return ignored
+}
+
 func parseSSHConfigHosts(configPath string) []string {
 	f, err := os.Open(configPath)
 	if err != nil {
@@ -572,6 +589,9 @@ func parseSSHConfigHosts(configPath string) []string {
 		for _, alias := range fields[1:] {
 			alias = strings.TrimSpace(alias)
 			if alias == "" || strings.ContainsAny(alias, "*?!") || strings.HasPrefix(alias, "-") {
+				continue
+			}
+			if isIgnoredSSHConfigHost(alias) {
 				continue
 			}
 			if _, dup := seen[alias]; dup {
