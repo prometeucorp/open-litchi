@@ -1,28 +1,28 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Box,
-  Clock,
-  DollarSign,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from 'react';
+import {
   ExternalLink,
   FileDiff,
   GitBranch,
   GitPullRequest,
   Globe,
-  Hand,
-  Infinity as InfinityIcon,
-  Loader2,
+  Info,
   Menu,
   MessageSquare,
   Monitor,
-  Moon,
+  Pause,
   Play,
-  Server,
-  Shield,
+  Plus,
   Square,
   Terminal as TerminalIcon,
   Trash2,
   X,
-  Zap,
 } from 'lucide-react';
 import type {
   Artifact,
@@ -61,7 +61,6 @@ import {
   isSessionTerminal,
   sessionDisplayTitle,
   sortSessionsATC,
-  triggerBadgeLabel,
 } from './lib/format';
 import { AddNodeModal } from './components/AddNodeModal';
 import { ArtifactLightbox, type LightboxImage } from './components/ArtifactLightbox';
@@ -69,7 +68,7 @@ import { AuthModal } from './components/AuthModal';
 import { AutomationsView } from './components/AutomationsView';
 import { BrowserPanel } from './components/BrowserPanel';
 import { CreatePRModal } from './components/CreatePRModal';
-import { DiffPreviewPanel } from './components/DiffPreviewPanel';
+import { DiffPreviewPanel, parseUnifiedDiff } from './components/DiffPreviewPanel';
 import { FleetModal } from './components/FleetModal';
 import { NewSessionModal } from './components/NewSessionModal';
 import { ProjectsView } from './components/ProjectsView';
@@ -78,12 +77,43 @@ import { Sidebar, type ActiveView } from './components/Sidebar';
 import { StateBadge } from './components/StateBadge';
 import { TerminalPanel } from './components/TerminalPanel';
 import { Timeline } from './components/Timeline';
+import {
+  Button,
+  Dialog,
+  DropdownMenu,
+  EmptyState,
+  ProgressBar,
+  StatusDot,
+  Tabs,
+  type DropdownMenuItem,
+  type TabItem,
+} from './components/ui';
 
-type RightTab = 'browser' | 'terminal' | 'diff';
+type RightTab = 'browser' | 'terminal' | 'changes' | 'previews';
 type MobilePane = 'timeline' | 'right';
+
+const SPLIT_STORAGE_KEY = 'litchi_workspace_split_pct';
+const DEFAULT_SPLIT_PCT = 45;
+const MIN_SPLIT_PCT = 28;
+const MAX_SPLIT_PCT = 72;
 
 // Consume #token=... from the URL hash synchronously before any API request fires
 consumeHashToken();
+
+function readInitialSplitPct(): number {
+  if (typeof window === 'undefined') return DEFAULT_SPLIT_PCT;
+  try {
+    const raw = window.localStorage.getItem(SPLIT_STORAGE_KEY);
+    if (!raw) return DEFAULT_SPLIT_PCT;
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= MIN_SPLIT_PCT && n <= MAX_SPLIT_PCT) {
+      return n;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_SPLIT_PCT;
+}
 
 export function App() {
   const [activeView, setActiveView] = useState<ActiveView>('sessions');
@@ -128,29 +158,72 @@ export function App() {
   const [hibernating, setHibernating] = useState(false);
   const [resuming, setResuming] = useState(false);
   const [destroying, setDestroying] = useState(false);
-  const [confirmDestroy, setConfirmDestroy] = useState(false);
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [infoOpen, setInfoOpen] = useState(false);
   const [bannerError, setBannerError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Resizable split pane
+  const [splitPct, setSplitPct] = useState<number>(readInitialSplitPct);
+  const [draggingSplit, setDraggingSplit] = useState(false);
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
+  const infoPopoverRef = useRef<HTMLDivElement | null>(null);
 
   const lastSeqRef = useRef<number>(0);
   const hasAutoSelectedRef = useRef(false);
   const diffLoadedSessionRef = useRef<string | null>(null);
-  const confirmTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     syncAuthCookie();
-    return () => {
-      if (confirmTimerRef.current !== null) {
-        window.clearTimeout(confirmTimerRef.current);
-      }
-    };
   }, []);
 
-  // Live 1s clock for elapsed time and heartbeat timestamps
+  // Live 1s clock for elapsed time and relative timestamps
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
+
+  // Safe Cmd/Ctrl+N shortcut to open New Session modal when not typing
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
+      if (e.key.toLowerCase() !== 'n') return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      setNewSessionInitialProject(null);
+      setNewSessionOpen(true);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // Close environment info popover on outside click / Escape
+  useEffect(() => {
+    if (!infoOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (infoPopoverRef.current && !infoPopoverRef.current.contains(e.target as globalThis.Node)) {
+        setInfoOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setInfoOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [infoOpen]);
 
   const handleApiError = useCallback((err: unknown, silent = false) => {
     if (err instanceof APIError && err.status === 401) {
@@ -159,7 +232,7 @@ export function App() {
       return;
     }
     if (!silent) {
-      setBannerError(err instanceof Error ? err.message : 'Erro de comunicação com o servidor');
+      setBannerError(err instanceof Error ? err.message : 'Unable to reach server.');
     }
   }, []);
 
@@ -171,20 +244,21 @@ export function App() {
           api.listSessions(),
           api.listProjects(),
         ]);
-        setNodes(Array.isArray(nodeList) ? nodeList : []);
-        setSessions(Array.isArray(sessionList) ? sessionList : []);
-        setProjects(Array.isArray(projectList) ? projectList : []);
+        const safeNodes = Array.isArray(nodeList) ? nodeList : [];
+        const safeSessions = Array.isArray(sessionList) ? sessionList : [];
+        const safeProjects = Array.isArray(projectList) ? projectList : [];
+        setNodes(safeNodes);
+        setSessions(safeSessions);
+        setProjects(safeProjects);
         setAuthRequired(false);
 
         if (!hasAutoSelectedRef.current) {
           hasAutoSelectedRef.current = true;
-          if (sessionList.length > 0) {
-            const top = sortSessionsATC(sessionList)[0];
+          if (safeSessions.length > 0) {
+            const top = sortSessionsATC(safeSessions)[0];
             setSelectedSessionId(top.id);
-            setActiveView('sessions');
-          } else {
-            setActiveView('fleet');
           }
+          setActiveView('sessions');
         }
       } catch (err) {
         handleApiError(err, silent);
@@ -222,12 +296,10 @@ export function App() {
     }
   }, [handleApiError]);
 
-  // Fetch server info once on load and whenever auth token status changes
   useEffect(() => {
     void fetchServerInfo();
   }, [fetchServerInfo, hasAuthToken]);
 
-  // Initial fetch + background polling every 4s
   useEffect(() => {
     void fetchCoreData(false);
     void fetchM3Data(true);
@@ -239,14 +311,12 @@ export function App() {
     return () => window.clearInterval(interval);
   }, [fetchCoreData, fetchM3Data, authRequired]);
 
-  // Refresh M3 data whenever switching to Automations or Settings
   useEffect(() => {
     if (activeView === 'automations' || activeView === 'settings') {
       void fetchM3Data(false);
     }
   }, [activeView, fetchM3Data]);
 
-  // Keep activeSession synced with sidebar list when selected changes
   const currentSession = useMemo(() => {
     if (!selectedSessionId) return null;
     if (activeSession && activeSession.id === selectedSessionId) return activeSession;
@@ -278,6 +348,7 @@ export function App() {
       setDiffData(null);
       setDiffError(null);
       setWsStatus('disconnected');
+      setInfoOpen(false);
       return;
     }
 
@@ -291,7 +362,8 @@ export function App() {
     setPreviews([]);
     setDiffData(null);
     setDiffError(null);
-    setConfirmDestroy(false);
+    setInfoOpen(false);
+    setDeleteDialogOpen(false);
     lastSeqRef.current = 0;
     diffLoadedSessionRef.current = null;
 
@@ -403,7 +475,7 @@ export function App() {
       setDiffData(res);
       diffLoadedSessionRef.current = selectedSessionId;
     } catch (err) {
-      setDiffError(err instanceof Error ? err.message : 'Falha ao obter git diff');
+      setDiffError(err instanceof Error ? err.message : 'Failed to load file changes.');
     } finally {
       setDiffLoading(false);
     }
@@ -411,7 +483,7 @@ export function App() {
 
   useEffect(() => {
     if (
-      rightTab === 'diff' &&
+      rightTab === 'changes' &&
       selectedSessionId &&
       activeView === 'sessions' &&
       diffLoadedSessionRef.current !== selectedSessionId &&
@@ -421,6 +493,49 @@ export function App() {
       void handleRefreshDiff();
     }
   }, [rightTab, selectedSessionId, activeView, diffLoading, handleRefreshDiff]);
+
+  const changedFilesCount = useMemo(() => {
+    if (!diffData) return 0;
+    if (diffData.changed_files && diffData.changed_files.length > 0) {
+      return diffData.changed_files.length;
+    }
+    return parseUnifiedDiff(diffData.diff || '').length;
+  }, [diffData]);
+
+  // Split pane pointer drag handlers
+  const handleSplitPointerDown = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDraggingSplit(true);
+  }, []);
+
+  const handleSplitPointerMove = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (!draggingSplit || !splitContainerRef.current) return;
+      const rect = splitContainerRef.current.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const rawPct = ((e.clientX - rect.left) / rect.width) * 100;
+      const clamped = Math.max(MIN_SPLIT_PCT, Math.min(MAX_SPLIT_PCT, rawPct));
+      setSplitPct(clamped);
+    },
+    [draggingSplit],
+  );
+
+  const handleSplitPointerUp = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (!draggingSplit) return;
+      setDraggingSplit(false);
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      try {
+        window.localStorage.setItem(SPLIT_STORAGE_KEY, String(Math.round(splitPct)));
+      } catch {
+        // ignore storage errors
+      }
+    },
+    [draggingSplit, splitPct],
+  );
 
   const handleCreateProject = useCallback(async (req: CreateProjectRequest): Promise<Project> => {
     const created = await api.createProject(req);
@@ -557,35 +672,19 @@ export function App() {
     }
   }, [selectedSessionId, fetchCoreData, handleApiError]);
 
-  const handleDestroySession = useCallback(async () => {
+  const handleConfirmDeleteSession = useCallback(async () => {
     if (!selectedSessionId) return;
-    if (!confirmDestroy) {
-      setConfirmDestroy(true);
-      if (confirmTimerRef.current !== null) {
-        window.clearTimeout(confirmTimerRef.current);
-      }
-      confirmTimerRef.current = window.setTimeout(() => {
-        setConfirmDestroy(false);
-        confirmTimerRef.current = null;
-      }, 4000);
-      return;
-    }
-    if (confirmTimerRef.current !== null) {
-      window.clearTimeout(confirmTimerRef.current);
-      confirmTimerRef.current = null;
-    }
     setDestroying(true);
     try {
       const deletedId = selectedSessionId;
       await api.deleteSession(deletedId);
-      setConfirmDestroy(false);
+      setDeleteDialogOpen(false);
       setSessions((prev) => {
         const remaining = prev.filter((s) => s.id !== deletedId);
         if (remaining.length > 0) {
           setSelectedSessionId(sortSessionsATC(remaining)[0].id);
         } else {
           setSelectedSessionId(null);
-          setActiveView('fleet');
         }
         return remaining;
       });
@@ -594,7 +693,7 @@ export function App() {
     } finally {
       setDestroying(false);
     }
-  }, [selectedSessionId, confirmDestroy, handleApiError]);
+  }, [selectedSessionId, handleApiError]);
 
   // M3 handlers
   const handleCreateSecret = useCallback(async (req: CreateSecretRequest) => {
@@ -683,7 +782,6 @@ export function App() {
     void fetchM3Data(true);
   }, [fetchServerInfo, fetchCoreData, fetchM3Data]);
 
-  // Also accept #token=... pasted into the URL bar of an already-open tab
   useEffect(() => {
     const onHashChange = () => {
       if (consumeHashToken()) {
@@ -709,14 +807,136 @@ export function App() {
     currentSession?.state !== 'queued' &&
     currentSession?.state !== 'provisioning' &&
     currentSession?.state !== 'destroyed';
+  const canStop =
+    Boolean(currentSession) &&
+    !isSessionTerminal(currentSession!.state) &&
+    currentSession!.state !== 'hibernated';
+
+  // Single contextual primary CTA decision
+  const primaryAction: 'open_pr' | 'resume' | 'pause' | null = useMemo(() => {
+    if (!currentSession) return null;
+    if (
+      canOpenPR &&
+      Boolean(currentSession.repo_url) &&
+      (currentSessionState === 'ready_for_review' || currentSessionState === 'completed')
+    ) {
+      return 'open_pr';
+    }
+    if (canResume) {
+      return 'resume';
+    }
+    if (currentSessionState === 'running') {
+      return 'pause';
+    }
+    return null;
+  }, [currentSession, canOpenPR, canResume, currentSessionState]);
+
+  const overflowMenuItems = useMemo<DropdownMenuItem[]>(() => {
+    if (!currentSession) return [];
+    const items: DropdownMenuItem[] = [];
+
+    if (canHibernate && primaryAction !== 'pause') {
+      items.push({
+        id: 'pause',
+        label: hibernating ? 'Pausing…' : 'Pause',
+        icon: <Pause className="h-3.5 w-3.5" />,
+        disabled: hibernating,
+        onSelect: () => void handleHibernateSession(),
+      });
+    }
+
+    if (canResume && primaryAction !== 'resume') {
+      items.push({
+        id: 'resume',
+        label: resuming ? 'Resuming…' : 'Resume',
+        icon: <Play className="h-3.5 w-3.5" />,
+        disabled: resuming,
+        onSelect: () => void handleResumeSession(),
+      });
+    }
+
+    if (canOpenPR && primaryAction !== 'open_pr') {
+      items.push({
+        id: 'open_pr',
+        label: 'Open PR',
+        icon: <GitPullRequest className="h-3.5 w-3.5" />,
+        onSelect: () => setPrModalOpen(true),
+      });
+    }
+
+    if (canStop) {
+      items.push({
+        id: 'stop',
+        label: stopping ? 'Stopping…' : 'Stop',
+        icon: <Square className="h-3.5 w-3.5" />,
+        disabled: stopping,
+        onSelect: () => void handleStopSession(),
+      });
+    }
+
+    items.push({
+      id: 'delete',
+      label: 'Delete session',
+      icon: <Trash2 className="h-3.5 w-3.5" />,
+      danger: true,
+      separatorBefore: items.length > 0,
+      onSelect: () => setDeleteDialogOpen(true),
+    });
+
+    return items;
+  }, [
+    currentSession,
+    canHibernate,
+    canResume,
+    canOpenPR,
+    canStop,
+    primaryAction,
+    hibernating,
+    resuming,
+    stopping,
+    handleHibernateSession,
+    handleResumeSession,
+    handleStopSession,
+  ]);
+
+  const rightTabs = useMemo<TabItem<RightTab>[]>(() => {
+    const previewArtifactCount = previews.length + artifacts.length;
+    return [
+      {
+        id: 'browser',
+        label: 'Browser',
+        icon: <Monitor className="h-3.5 w-3.5" />,
+        badge: currentSession?.takeover_active ? (
+          <StatusDot tone="attention" pulse size="sm" />
+        ) : undefined,
+      },
+      {
+        id: 'terminal',
+        label: 'Terminal',
+        icon: <TerminalIcon className="h-3.5 w-3.5" />,
+      },
+      {
+        id: 'changes',
+        label: 'Changes',
+        icon: <FileDiff className="h-3.5 w-3.5" />,
+        count: changedFilesCount > 0 ? changedFilesCount : undefined,
+      },
+      {
+        id: 'previews',
+        label: 'Previews',
+        icon: <Globe className="h-3.5 w-3.5" />,
+        count: previewArtifactCount > 0 ? previewArtifactCount : undefined,
+      },
+    ];
+  }, [currentSession?.takeover_active, changedFilesCount, previews.length, artifacts.length]);
 
   const budgetUSD = currentSession?.budget_usd ?? 0;
   const spentUSD = currentSession?.spent_usd ?? 0;
   const budgetPct = budgetUSD > 0 ? Math.min(100, Math.round((spentUSD / budgetUSD) * 100)) : 0;
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-zinc-950 text-zinc-100">
-      {/* Left Navigation Sidebar */}
+    <div className="flex h-screen w-screen overflow-hidden bg-canvas text-ink">
+      {/* Two-Layer Navigation Sidebar */}
       <Sidebar
         activeView={activeView}
         nodes={nodes}
@@ -748,300 +968,263 @@ export function App() {
       />
 
       {/* Main Content Area */}
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
         {/* Global Error Banner */}
         {bannerError && (
-          <div className="flex items-center justify-between gap-2 border-b border-rose-500/40 bg-rose-500/10 px-4 py-2 text-xs text-rose-200">
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-status-danger/35 bg-status-danger-soft px-4 py-2 text-[12.5px] text-status-danger">
             <span className="truncate">{bannerError}</span>
             <button
               type="button"
               onClick={() => setBannerError(null)}
-              className="rounded p-0.5 text-rose-300 hover:bg-rose-500/20"
-              aria-label="Dispensar erro"
+              className="rounded p-0.5 text-status-danger hover:bg-status-danger/15 cursor-pointer"
+              aria-label="Dismiss error"
             >
               <X className="h-3.5 w-3.5" />
             </button>
           </div>
         )}
 
-        {/* Mobile Top Bar for non-session views */}
+        {/* Mobile Top Bar for non-session views or empty sessions state */}
         {!showSessionWorkspace && (
-          <div className="flex items-center justify-between border-b border-zinc-800/80 bg-[#0b0c0f] px-3 py-2 lg:hidden">
-            <button
-              type="button"
+          <div className="flex h-12 shrink-0 items-center justify-between border-b border-line-subtle bg-canvas px-3 lg:hidden">
+            <Button
+              variant="secondary"
+              size="xs"
               onClick={() => setMobileMenuOpen(true)}
-              className="inline-flex items-center gap-2 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200"
+              icon={<Menu className="h-4 w-4" />}
             >
-              <Menu className="h-4 w-4" />
               Menu
-            </button>
-            <span className="text-xs font-semibold text-zinc-300">Open Litchi</span>
+            </Button>
+            <span className="text-[13px] font-semibold text-ink">Open Litchi</span>
           </div>
         )}
 
         {showSessionWorkspace && currentSession ? (
           <>
-            {/* Session Top Header */}
-            <header className="border-b border-zinc-800/85 bg-[#0b0c0f] px-4 py-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <button
-                    type="button"
-                    onClick={() => setMobileMenuOpen(true)}
-                    className="rounded-md border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-300 lg:hidden"
-                    aria-label="Abrir menu"
+            {/* Single-Row Quiet Session Header */}
+            <header className="flex h-13 shrink-0 items-center justify-between gap-3 border-b border-line-subtle bg-canvas px-4">
+              {/* Left: Title + StateBadge + Branch */}
+              <div className="flex min-w-0 items-center gap-2.5">
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  iconOnly
+                  onClick={() => setMobileMenuOpen(true)}
+                  aria-label="Open menu"
+                  icon={<Menu className="h-4 w-4" />}
+                  className="lg:hidden"
+                />
+
+                <h1 className="truncate text-[15px] font-semibold tracking-tight text-ink">
+                  {sessionDisplayTitle(currentSession)}
+                </h1>
+
+                <StateBadge state={currentSession.state} compact />
+
+                {currentSession.branch_name && (
+                  <span className="hidden max-w-[200px] items-center gap-1 rounded-md border border-line-subtle bg-surface px-2 py-0.5 font-mono text-[11px] text-ink-secondary sm:inline-flex">
+                    <GitBranch className="h-3 w-3 shrink-0 text-ink-muted" />
+                    <span className="truncate">{currentSession.branch_name}</span>
+                  </span>
+                )}
+
+                {currentSession.pr_url && (
+                  <a
+                    href={currentSession.pr_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="hidden items-center gap-1 rounded-md border border-line bg-surface px-2 py-0.5 text-[11.5px] font-medium text-ink transition-colors hover:bg-elevated md:inline-flex"
                   >
-                    <Menu className="h-4 w-4" />
-                  </button>
-
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h2 className="truncate text-sm font-semibold text-zinc-100">
-                        {sessionDisplayTitle(currentSession)}
-                      </h2>
-                      <StateBadge state={currentSession.state} />
-
-                      {currentSession.persistent && (
-                        <span className="inline-flex items-center gap-1 rounded-full border border-violet-500/35 bg-violet-500/12 px-2 py-0.5 text-[10px] font-medium text-violet-300">
-                          <InfinityIcon className="h-3 w-3" />
-                          Persistente
-                        </span>
-                      )}
-
-                      {currentSession.trigger_type && currentSession.trigger_type !== 'ui' && (
-                        <span
-                          className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[10px] font-medium text-sky-300"
-                          title={currentSession.trigger_ref || currentSession.trigger_type}
-                        >
-                          <Zap className="h-2.5 w-2.5" />
-                          {triggerBadgeLabel(currentSession.trigger_type)}
-                        </span>
-                      )}
-
-                      {currentSession.takeover_active && (
-                        <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/50 bg-amber-400/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
-                          <Hand className="h-3 w-3" />
-                          Takeover Ativo
-                        </span>
-                      )}
-
-                      {currentSession.pr_url && (
-                        <a
-                          href={currentSession.pr_url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/12 px-2.5 py-0.5 text-[10.5px] font-semibold text-emerald-300 transition hover:bg-emerald-500/20"
-                        >
-                          <GitPullRequest className="h-3 w-3" />
-                          PR Aberto
-                          <ExternalLink className="h-2.5 w-2.5" />
-                        </a>
-                      )}
-                    </div>
-
-                    <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-zinc-400">
-                      {currentSession.branch_name && (
-                        <span className="inline-flex items-center gap-1 text-emerald-400/90">
-                          <GitBranch className="h-3 w-3" />
-                          {currentSession.branch_name}
-                        </span>
-                      )}
-                      {currentSession.vm_instance_name && (
-                        <span className="inline-flex items-center gap-1 text-zinc-300">
-                          {currentSession.runtime_type === 'container' ? (
-                            <Box className="h-3 w-3 text-sky-400" />
-                          ) : (
-                            <Shield className="h-3 w-3 text-emerald-400" />
-                          )}
-                          {currentSession.vm_instance_name}
-                        </span>
-                      )}
-                      {currentNodeName && (
-                        <span className="hidden items-center gap-1 sm:inline-flex">
-                          <Server className="h-3 w-3 text-zinc-500" />
-                          {currentNodeName}
-                        </span>
-                      )}
-                      <span className="hidden text-zinc-500 md:inline tabular-nums">
-                        {currentSession.vcpu} vCPU • {formatMemMB(currentSession.memory_mb)} •{' '}
-                        {currentSession.disk_gb} GB
-                      </span>
-                      <span className="inline-flex items-center gap-1 text-zinc-400 tabular-nums">
-                        <Clock className="h-3 w-3 text-zinc-500" />
-                        {formatElapsed(
-                          currentSession.started_at,
-                          currentSession.finished_at,
-                          currentSession.created_at,
-                          nowMs,
-                        )}
-                      </span>
-
-                      {/* Compact Budget Meter */}
-                      {budgetUSD > 0 && (
-                        <span
-                          className="inline-flex items-center gap-1.5 rounded border border-zinc-800 bg-zinc-900/90 px-2 py-0.5 text-[10px] tabular-nums"
-                          title={`Gasto LLM: ${formatUSD(spentUSD)} de ${formatUSD(budgetUSD)}`}
-                        >
-                          <DollarSign
-                            className={`h-3 w-3 ${
-                              budgetPct >= 100
-                                ? 'text-rose-400'
-                                : budgetPct >= 75
-                                  ? 'text-amber-400'
-                                  : 'text-emerald-400'
-                            }`}
-                          />
-                          <span
-                            className={
-                              budgetPct >= 100
-                                ? 'text-rose-300'
-                                : budgetPct >= 75
-                                  ? 'text-amber-300'
-                                  : 'text-zinc-200'
-                            }
-                          >
-                            {formatUSD(spentUSD)} / {formatUSD(budgetUSD)}
-                          </span>
-                          <span className="h-1.5 w-10 overflow-hidden rounded-full bg-zinc-800">
-                            <span
-                              className={`block h-full rounded-full ${
-                                budgetPct >= 100
-                                  ? 'bg-rose-500'
-                                  : budgetPct >= 75
-                                    ? 'bg-amber-400'
-                                    : 'bg-emerald-500'
-                              }`}
-                              style={{ width: `${budgetPct}%` }}
-                            />
-                          </span>
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Quick Actions: Resume / Hibernate / PR / Stop / Destroy */}
-                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                  {canResume && (
-                    <button
-                      type="button"
-                      onClick={() => void handleResumeSession()}
-                      disabled={resuming}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-2.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
-                      title={isHibernated ? 'Acordar VM hibernada' : 'Retomar VM encerrada'}
-                    >
-                      {resuming ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Play className="h-3 w-3 fill-current" />
-                      )}
-                      {isHibernated ? 'Acordar' : 'Retomar VM'}
-                    </button>
-                  )}
-
-                  {canHibernate && (
-                    <button
-                      type="button"
-                      onClick={() => void handleHibernateSession()}
-                      disabled={hibernating}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/12 px-2.5 py-1.5 text-xs font-medium text-indigo-200 transition hover:bg-indigo-500/20 disabled:opacity-50"
-                      title="Hibernar VM (RAM=0, mantém estado em disco)"
-                    >
-                      {hibernating ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Moon className="h-3.5 w-3.5" />
-                      )}
-                      Hibernar
-                    </button>
-                  )}
-
-                  {canOpenPR && (
-                    <button
-                      type="button"
-                      onClick={() => setPrModalOpen(true)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/12 px-2.5 py-1.5 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/20"
-                      title="Push da branch e abrir Pull Request no GitHub"
-                    >
-                      <GitPullRequest className="h-3.5 w-3.5" />
-                      Abrir PR
-                    </button>
-                  )}
-
-                  {!isSessionTerminal(currentSession.state) && currentSession.state !== 'hibernated' && (
-                    <button
-                      type="button"
-                      onClick={() => void handleStopSession()}
-                      disabled={stopping}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700/80 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-amber-500/50 hover:text-amber-200 disabled:opacity-50"
-                      title="Parar agente e VM"
-                    >
-                      {stopping ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Square className="h-3 w-3 fill-current" />
-                      )}
-                      Parar
-                    </button>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() => void handleDestroySession()}
-                    disabled={destroying}
-                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
-                      confirmDestroy
-                        ? 'border-rose-500 bg-rose-500 text-zinc-950 font-semibold'
-                        : 'border-zinc-800 bg-zinc-900/90 text-zinc-300 hover:border-rose-500/50 hover:text-rose-300'
-                    }`}
-                    title="Destruir VM e remover sessão"
-                  >
-                    {destroying ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Trash2 className="h-3.5 w-3.5" />
-                    )}
-                    {confirmDestroy ? 'Confirmar Destruir?' : 'Destruir'}
-                  </button>
-                </div>
+                    <GitPullRequest className="h-3 w-3 text-status-success" />
+                    <span>PR</span>
+                    <ExternalLink className="h-2.5 w-2.5 text-ink-muted" />
+                  </a>
+                )}
               </div>
 
-              {/* Mobile Pane Switcher */}
-              <div className="mt-2.5 grid grid-cols-2 gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 p-1 lg:hidden">
-                <button
-                  type="button"
-                  onClick={() => setMobilePane('timeline')}
-                  className={`flex items-center justify-center gap-1.5 rounded-md py-1.5 text-xs font-medium transition ${
-                    mobilePane === 'timeline'
-                      ? 'bg-zinc-800 text-zinc-100'
-                      : 'text-zinc-400 hover:text-zinc-200'
-                  }`}
-                >
-                  <MessageSquare className="h-3.5 w-3.5" />
-                  Timeline
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMobilePane('right')}
-                  className={`flex items-center justify-center gap-1.5 rounded-md py-1.5 text-xs font-medium transition ${
-                    mobilePane === 'right'
-                      ? 'bg-zinc-800 text-zinc-100'
-                      : 'text-zinc-400 hover:text-zinc-200'
-                  }`}
-                >
-                  <Monitor className="h-3.5 w-3.5" />
-                  Browser / Terminal / Diff
-                </button>
+              {/* Right: 1 contextual CTA + i details popover + ... overflow menu */}
+              <div className="flex shrink-0 items-center gap-1.5">
+                {primaryAction === 'open_pr' && (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    onClick={() => setPrModalOpen(true)}
+                    icon={<GitPullRequest className="h-3.5 w-3.5" />}
+                  >
+                    Open PR
+                  </Button>
+                )}
+
+                {primaryAction === 'resume' && (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    loading={resuming}
+                    onClick={() => void handleResumeSession()}
+                    icon={<Play className="h-3.5 w-3.5 fill-current" />}
+                  >
+                    Resume
+                  </Button>
+                )}
+
+                {primaryAction === 'pause' && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    loading={hibernating}
+                    onClick={() => void handleHibernateSession()}
+                    icon={<Pause className="h-3.5 w-3.5" />}
+                  >
+                    Pause
+                  </Button>
+                )}
+
+                {/* Environment Details Popover */}
+                <div ref={infoPopoverRef} className="relative">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    iconOnly
+                    onClick={() => setInfoOpen((v) => !v)}
+                    aria-label="Environment details"
+                    aria-expanded={infoOpen}
+                    icon={<Info className="h-4 w-4" />}
+                    className={infoOpen ? 'bg-elevated text-ink' : ''}
+                  />
+
+                  {infoOpen && (
+                    <div className="absolute right-0 top-full z-40 mt-1.5 w-76 rounded-xl border border-line bg-surface p-4 text-[12px] text-ink shadow-popover">
+                      <div className="mb-3 flex items-center justify-between">
+                        <span className="text-[12.5px] font-semibold text-ink">
+                          Environment details
+                        </span>
+                        <span className="font-mono text-[10.5px] text-ink-muted tabular-nums">
+                          {formatElapsed(
+                            currentSession.started_at,
+                            currentSession.finished_at,
+                            currentSession.created_at,
+                            nowMs,
+                          )}
+                        </span>
+                      </div>
+
+                      <dl className="space-y-2 text-[12px]">
+                        <div className="flex items-center justify-between gap-3">
+                          <dt className="text-ink-secondary">Machine</dt>
+                          <dd className="truncate font-mono text-[11.5px] text-ink">
+                            {currentNodeName || 'Auto'}
+                          </dd>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-3">
+                          <dt className="text-ink-secondary">Agent</dt>
+                          <dd className="truncate font-mono text-[11.5px] text-ink">
+                            {currentSession.cli_adapter || 'claude-code'}
+                          </dd>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-3">
+                          <dt className="text-ink-secondary">Resources</dt>
+                          <dd className="font-mono text-[11.5px] text-ink tabular-nums">
+                            {currentSession.vcpu} vCPU · {formatMemMB(currentSession.memory_mb)} ·{' '}
+                            {currentSession.disk_gb} GB
+                          </dd>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-3">
+                          <dt className="text-ink-secondary">Runtime</dt>
+                          <dd className="text-ink">
+                            {currentSession.runtime_type === 'container'
+                              ? 'Container'
+                              : 'Virtual Machine'}
+                            {currentSession.persistent ? ' · Persistent' : ''}
+                          </dd>
+                        </div>
+
+                        {currentSession.repo_url && (
+                          <div className="flex items-center justify-between gap-3">
+                            <dt className="shrink-0 text-ink-secondary">Repository</dt>
+                            <dd
+                              className="truncate font-mono text-[11px] text-ink"
+                              title={currentSession.repo_url}
+                            >
+                              {currentSession.repo_url.replace(/^https?:\/\//i, '')}
+                            </dd>
+                          </div>
+                        )}
+
+                        {currentSession.branch_name && (
+                          <div className="flex items-center justify-between gap-3">
+                            <dt className="shrink-0 text-ink-secondary">Branch</dt>
+                            <dd className="truncate font-mono text-[11px] text-ink">
+                              {currentSession.branch_name}
+                            </dd>
+                          </div>
+                        )}
+                      </dl>
+
+                      {budgetUSD > 0 && (
+                        <div className="mt-3.5 border-t border-line-subtle pt-3">
+                          <ProgressBar
+                            value={budgetPct}
+                            tone={
+                              budgetPct >= 100
+                                ? 'danger'
+                                : budgetPct >= 75
+                                  ? 'attention'
+                                  : 'success'
+                            }
+                            size="xs"
+                            label="Budget"
+                            valueLabel={`${formatUSD(spentUSD)} / ${formatUSD(budgetUSD)}`}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Secondary Actions Overflow Menu */}
+                <DropdownMenu items={overflowMenuItems} ariaLabel="Session actions" />
               </div>
             </header>
 
-            {/* Split Workspace: Left Timeline | Right Interactive Tabs */}
-            <div className="flex min-h-0 flex-1 overflow-hidden">
-              {/* Left Pane — Live Timeline */}
+            {/* Mobile Pane Switcher */}
+            <div className="flex shrink-0 items-center justify-center border-b border-line-subtle bg-canvas px-3 py-1.5 lg:hidden">
+              <Tabs<MobilePane>
+                variant="segmented"
+                size="sm"
+                value={mobilePane}
+                onChange={setMobilePane}
+                ariaLabel="Workspace panes"
+                items={[
+                  {
+                    id: 'timeline',
+                    label: 'Conversation',
+                    icon: <MessageSquare className="h-3.5 w-3.5" />,
+                  },
+                  {
+                    id: 'right',
+                    label: 'Workspace',
+                    icon: <Monitor className="h-3.5 w-3.5" />,
+                  },
+                ]}
+              />
+            </div>
+
+            {/* Resizable Split Workspace */}
+            <div
+              ref={splitContainerRef}
+              className={`flex min-h-0 flex-1 overflow-hidden ${
+                draggingSplit ? 'select-none' : ''
+              }`}
+            >
+              {/* Left Pane — Conversation Timeline */}
               <div
+                style={{ flexBasis: `${splitPct}%` }}
                 className={`${
                   mobilePane === 'timeline' ? 'flex' : 'hidden'
-                } h-full min-h-0 w-full flex-col border-r border-zinc-800/80 lg:flex lg:w-[46%] xl:w-[44%]`}
+                } h-full min-h-0 w-full flex-col lg:flex lg:shrink-0 lg:grow-0`}
               >
                 <Timeline
                   session={currentSession}
@@ -1053,64 +1236,38 @@ export function App() {
                 />
               </div>
 
-              {/* Right Pane — Browser / Terminal / Preview & Diff */}
+              {/* Draggable Resize Handle (Desktop) */}
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize workspace panels"
+                onPointerDown={handleSplitPointerDown}
+                onPointerMove={handleSplitPointerMove}
+                onPointerUp={handleSplitPointerUp}
+                onPointerCancel={handleSplitPointerUp}
+                onDoubleClick={() => setSplitPct(DEFAULT_SPLIT_PCT)}
+                className={`hidden w-1 shrink-0 cursor-col-resize transition-colors lg:block ${
+                  draggingSplit ? 'bg-accent' : 'bg-line-subtle hover:bg-accent/50'
+                }`}
+              />
+
+              {/* Right Pane — 4 Neutral Underline Tabs */}
               <div
                 className={`${
                   mobilePane === 'right' ? 'flex' : 'hidden'
-                } h-full min-h-0 min-w-0 flex-1 flex-col bg-zinc-950 lg:flex`}
+                } h-full min-h-0 min-w-0 flex-1 flex-col bg-canvas lg:flex`}
               >
-                {/* Interactive Tab Bar */}
-                <div className="flex items-center gap-1 border-b border-zinc-800/80 bg-[#0c0d10] px-3 py-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setRightTab('browser')}
-                    className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
-                      rightTab === 'browser'
-                        ? 'bg-zinc-800/95 text-zinc-100 shadow-xs'
-                        : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
-                    }`}
-                  >
-                    <Monitor className="h-3.5 w-3.5" />
-                    Browser
-                    {currentSession.takeover_active && (
-                      <span className="h-2 w-2 rounded-full bg-amber-400 animate-pulse" />
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setRightTab('terminal')}
-                    className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
-                      rightTab === 'terminal'
-                        ? 'bg-zinc-800/95 text-zinc-100 shadow-xs'
-                        : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
-                    }`}
-                  >
-                    <TerminalIcon className="h-3.5 w-3.5" />
-                    Terminal
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setRightTab('diff')}
-                    className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
-                      rightTab === 'diff'
-                        ? 'bg-zinc-800/95 text-zinc-100 shadow-xs'
-                        : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
-                    }`}
-                  >
-                    <FileDiff className="h-3.5 w-3.5" />
-                    Preview & Diff
-                    {(previews.length > 0 || artifacts.length > 0) && (
-                      <span className="ml-0.5 inline-flex items-center gap-1 rounded-full bg-zinc-900 px-1.5 py-0.2 font-mono text-[10px] text-emerald-400 tabular-nums">
-                        {previews.length > 0 && <Globe className="h-2.5 w-2.5" />}
-                        {previews.length + artifacts.length}
-                      </span>
-                    )}
-                  </button>
+                <div className="shrink-0 bg-canvas px-3">
+                  <Tabs<RightTab>
+                    variant="underline"
+                    size="sm"
+                    value={rightTab}
+                    onChange={setRightTab}
+                    ariaLabel="Session views"
+                    items={rightTabs}
+                  />
                 </div>
 
-                {/* Tab Panels */}
                 <div className="relative min-h-0 flex-1 overflow-hidden">
                   <div className={`h-full ${rightTab === 'browser' ? 'block' : 'hidden'}`}>
                     <BrowserPanel
@@ -1132,7 +1289,7 @@ export function App() {
                     />
                   </div>
 
-                  {rightTab === 'diff' && (
+                  {rightTab === 'changes' && (
                     <DiffPreviewPanel
                       session={currentSession}
                       previews={previews}
@@ -1140,6 +1297,21 @@ export function App() {
                       diff={diffData}
                       diffLoading={diffLoading}
                       diffError={diffError}
+                      mode="changes"
+                      onRefreshDiff={() => void handleRefreshDiff()}
+                      onOpenImage={setLightboxImage}
+                    />
+                  )}
+
+                  {rightTab === 'previews' && (
+                    <DiffPreviewPanel
+                      session={currentSession}
+                      previews={previews}
+                      artifacts={artifacts}
+                      diff={diffData}
+                      diffLoading={diffLoading}
+                      diffError={diffError}
+                      mode="previews"
                       onRefreshDiff={() => void handleRefreshDiff()}
                       onOpenImage={setLightboxImage}
                     />
@@ -1148,6 +1320,31 @@ export function App() {
               </div>
             </div>
           </>
+        ) : activeView === 'sessions' ? (
+          <div className="flex flex-1 items-center justify-center bg-canvas">
+            <EmptyState
+              icon={<MessageSquare className="h-5 w-5" />}
+              title={sessions.length === 0 ? 'No sessions yet' : 'Select a session'}
+              description={
+                sessions.length === 0
+                  ? 'Launch an isolated coding session with a live browser, terminal, and pull request workflow.'
+                  : 'Choose a session from the list or start a new one.'
+              }
+              action={
+                <Button
+                  variant="primary"
+                  size="md"
+                  onClick={() => {
+                    setNewSessionInitialProject(null);
+                    setNewSessionOpen(true);
+                  }}
+                  icon={<Plus className="h-4 w-4" />}
+                >
+                  New Session
+                </Button>
+              }
+            />
+          </div>
         ) : activeView === 'projects' ? (
           <ProjectsView
             projects={projects}
@@ -1205,6 +1402,47 @@ export function App() {
           />
         )}
       </div>
+
+      {/* Delete Session Confirmation Dialog */}
+      <Dialog
+        open={deleteDialogOpen}
+        onClose={() => {
+          if (!destroying) setDeleteDialogOpen(false);
+        }}
+        closeOnBackdrop={!destroying}
+        size="sm"
+        title="Delete session"
+        description="This permanently stops the environment and removes the session history."
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setDeleteDialogOpen(false)}
+              disabled={destroying}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              loading={destroying}
+              onClick={() => void handleConfirmDeleteSession()}
+              icon={<Trash2 className="h-3.5 w-3.5" />}
+            >
+              {destroying ? 'Deleting…' : 'Delete session'}
+            </Button>
+          </>
+        }
+      >
+        <p className="text-[13px] leading-relaxed text-ink-secondary">
+          Are you sure you want to delete{' '}
+          <span className="font-medium text-ink">
+            {currentSession ? sessionDisplayTitle(currentSession) : 'this session'}
+          </span>
+          ? Unpushed changes in the session environment will be lost.
+        </p>
+      </Dialog>
 
       {/* Modals */}
       <NewSessionModal

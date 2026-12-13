@@ -26,8 +26,8 @@ import (
 const (
 	agyAuthRequestPrefix = "agy-auth-"
 
-	agyAuthQuestion = "Faça login na sua conta Google para autenticar o Antigravity CLI (agy)."
-	agyAuthReason   = "1. Abra o link do Google acima.\n2. Conclua o login e copie o código de autorização (ou a URL completa de callback).\n3. Cole abaixo e clique em Concluir login."
+	agyAuthQuestion = "Sign in with your Google account to authenticate Antigravity."
+	agyAuthReason   = "1. Open the Google sign-in link above.\n2. Complete sign-in and copy the authorization code (or full callback URL).\n3. Paste it below and click Complete sign-in."
 
 	maxAgyLoginCaptureBytes = 16 * 1024
 )
@@ -449,7 +449,7 @@ func (d *Daemon) startAgyLoginFlow(ctx context.Context, spec agyLoginFlowSpec) e
 	d.mu.Unlock()
 
 	d.emitAgyLoginHumanRequest(reqID, authURL, 1, spec.initialError)
-	d.emitStateSync(ctx, protocol.StateNeedsHuman, "Aguardando login do Google Antigravity", reqID, nil)
+	d.emitStateSync(ctx, protocol.StateNeedsHuman, "Waiting for Google Antigravity sign-in", reqID, nil)
 
 	go d.runAgyLoginLoop(loginCtx, loginCancel, done, spec, proc, reqID, replyCh, 1)
 	return nil
@@ -502,7 +502,7 @@ func (d *Daemon) runAgyLoginLoop(
 			if loginCtx.Err() != nil {
 				return false
 			}
-			errMsg := fmt.Sprintf("Falha ao gerar novo link de login do Antigravity: %v", err)
+			errMsg := fmt.Sprintf("Failed to generate a new Antigravity sign-in link: %v", err)
 			d.emitEvent(protocol.EventError, map[string]any{"message": errMsg})
 			d.emitStateSync(loginCtx, protocol.StateFailed, errMsg, "", nil)
 			return false
@@ -527,7 +527,7 @@ func (d *Daemon) runAgyLoginLoop(
 		attempt = nextAttempt
 
 		d.emitAgyLoginHumanRequest(nextReqID, nextURL, nextAttempt, prevErr)
-		d.emitStateSync(loginCtx, protocol.StateNeedsHuman, "Aguardando login do Google Antigravity", nextReqID, nil)
+		d.emitStateSync(loginCtx, protocol.StateNeedsHuman, "Waiting for Google Antigravity sign-in", nextReqID, nil)
 		return true
 	}
 
@@ -555,13 +555,13 @@ func (d *Daemon) runAgyLoginLoop(
 			currentReqID = ""
 			d.emitEvent(protocol.EventProgress, map[string]any{
 				"phase":   "auth",
-				"summary": "O link de login do Google Antigravity expirou por inatividade. Envie uma nova mensagem para gerar um novo link.",
+				"summary": "Sign-in link expired. Send a message to generate a new link.",
 			})
 			d.emitEvent(protocol.EventLog, map[string]any{
 				"source": "agy.login",
 				"text":   "Google Antigravity OAuth login link expired after inactivity; send a new message to generate a fresh link.",
 			})
-			d.emitStateSync(loginCtx, protocol.StateReadyForReview, "Link de login do Google Antigravity expirou. Envie uma mensagem para gerar um novo link.", "", nil)
+			d.emitStateSync(loginCtx, protocol.StateReadyForReview, "Sign-in link expired. Send a message to generate a new link.", "", nil)
 			return
 		}
 
@@ -580,14 +580,14 @@ func (d *Daemon) runAgyLoginLoop(
 			}
 			d.unregisterPendingHuman(currentReqID)
 			currentReqID = ""
-			const cancelMsg = "Login do Google Antigravity cancelado pelo operador."
+			const cancelMsg = "Google Antigravity sign-in cancelled."
 			d.emitEvent(protocol.EventError, map[string]any{
 				"message": cancelMsg,
 			})
 			d.emitStateSync(loginCtx, protocol.StateFailed, cancelMsg, "", nil)
 			return
 
-		case "retry", "novo link", "gerar novo link":
+		case "retry", "new link", "generate new link", "novo link", "gerar novo link":
 			if !respawnForNextAttempt(attempt, "") {
 				return
 			}
@@ -595,7 +595,7 @@ func (d *Daemon) runAgyLoginLoop(
 		}
 
 		if trimmed == "" {
-			if !respawnForNextAttempt(attempt+1, "Nenhum código de autorização foi informado. Um novo link foi gerado — abra-o e cole o código exibido pelo Google.") {
+			if !respawnForNextAttempt(attempt+1, "No authorization code was provided. A new sign-in link has been generated — open it and paste the code from Google.") {
 				return
 			}
 			continue
@@ -616,7 +616,7 @@ func (d *Daemon) runAgyLoginLoop(
 		}
 
 		if timedOut {
-			if !respawnForNextAttempt(attempt+1, "Tempo esgotado ao validar o código de autorização com o Google. Um novo link foi gerado — tente novamente.") {
+			if !respawnForNextAttempt(attempt+1, "Timed out validating the authorization code with Google. A new sign-in link has been generated — please try again.") {
 				return
 			}
 			continue
@@ -654,9 +654,9 @@ func (d *Daemon) runAgyLoginLoop(
 		// Login succeeded and credentials are verified by `agy login --status`.
 		d.emitEvent(protocol.EventProgress, map[string]any{
 			"phase":   "auth",
-			"summary": "Login concluído! Iniciando Antigravity...",
+			"summary": "Sign-in complete — starting Antigravity...",
 		})
-		d.emitStateSync(loginCtx, protocol.StateRunning, "Login concluído! Iniciando Antigravity...", "", nil)
+		d.emitStateSync(loginCtx, protocol.StateRunning, "Sign-in complete — starting Antigravity...", "", nil)
 
 		d.mu.Lock()
 		canceled := loginCtx.Err() != nil || d.agyLoginDone != done || d.agentGen != spec.gen
@@ -754,9 +754,9 @@ func (d *Daemon) handleAgyAuthRequired(gen uint64, staleAdapter adapters.Adapter
 func formatMidSessionAuthReason(reason string) string {
 	lower := strings.ToLower(reason)
 	if strings.Contains(lower, "expired") {
-		return "Sua sessão do Google Antigravity expirou. Faça login novamente para continuar."
+		return "Your Google Antigravity session has expired. Sign in again to continue."
 	}
-	return "O Google Antigravity solicitou nova autenticação. Faça login novamente para continuar."
+	return "Google Antigravity requires re-authentication. Sign in again to continue."
 }
 
 func sanitizeAgyLoginError(stderr, submittedCode string, waitErr error) string {
@@ -766,30 +766,30 @@ func sanitizeAgyLoginError(stderr, submittedCode string, waitErr error) string {
 
 	switch {
 	case strings.Contains(lower, "state mismatch") || strings.Contains(lower, "invalid_state"):
-		return "O código não corresponde ao link atual (state inválido). Um novo link foi gerado — use o novo link acima."
+		return "The authorization code does not match the current link (state mismatch). A new sign-in link has been generated — use the new link above."
 	case strings.Contains(lower, "invalid_grant") || strings.Contains(lower, "invalid code") ||
 		strings.Contains(lower, "malformed") || strings.Contains(lower, "expired") ||
 		strings.Contains(lower, "bad request"):
-		return "Código de autorização inválido ou expirado. Um novo link foi gerado — abra-o novamente e cole o novo código."
+		return "Invalid or expired authorization code. A new sign-in link has been generated."
 	case strings.Contains(lower, "access_denied"):
-		return "Autorização negada no Google. Um novo link foi gerado caso queira tentar novamente."
+		return "Google sign-in was denied. A new sign-in link has been generated if you would like to try again."
 	case strings.Contains(lower, "empty") || strings.Contains(lower, "eof") ||
 		strings.Contains(lower, "no code") || strings.Contains(lower, "missing code"):
-		return "Código de autorização ausente ou incompleto. Um novo link foi gerado — cole o código completo ou a URL de callback."
+		return "Missing or incomplete authorization code. A new sign-in link has been generated — paste the full code or callback URL."
 	case strings.Contains(lower, "connection refused") || strings.Contains(lower, "no such host") ||
 		strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline exceeded") ||
 		strings.Contains(lower, "tls") || strings.Contains(lower, "dial tcp") ||
 		strings.Contains(lower, "network"):
-		return "Erro de rede ao validar o login com o Google. Um novo link foi gerado — tente novamente."
+		return "Network error while validating Google sign-in. A new sign-in link has been generated — please try again."
 	}
 
 	if snippet := compactSafeDiagnostic(cleaned); snippet != "" {
-		return fmt.Sprintf("Não foi possível validar o login com o Google (%s). Um novo link foi gerado — tente novamente.", snippet)
+		return fmt.Sprintf("Could not verify Google sign-in (%s). A new sign-in link has been generated — please try again.", snippet)
 	}
 	if waitErr != nil {
-		return "Não foi possível validar o código de autorização com o Google. Um novo link foi gerado — tente novamente."
+		return "Could not validate the authorization code with Google. A new sign-in link has been generated — please try again."
 	}
-	return "O login não pôde ser confirmado pelo Antigravity CLI. Um novo link foi gerado — tente novamente."
+	return "Sign-in could not be confirmed by Antigravity. A new sign-in link has been generated — please try again."
 }
 
 func redactSubmittedCode(text, submittedCode string) string {

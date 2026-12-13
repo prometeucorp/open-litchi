@@ -21,36 +21,46 @@ import (
 	"time"
 
 	"github.com/prometeucorp/open-litchi/internal/protocol"
+	"github.com/prometeucorp/open-litchi/internal/version"
 )
 
 const (
-	defaultReleaseRepo       = "prometeucorp/open-litchi"
-	defaultGitHubAPIBase     = "https://api.github.com"
-	defaultGitHubDownload    = "https://github.com"
-	defaultBuildBaseScript   = "/opt/open-litchi/vm-image/build-base.sh"
-	defaultVMAgentBundleBin  = "/opt/open-litchi/litchi-vm-agent"
-	defaultMCPBundleDir      = "/opt/open-litchi/litchi-mcp"
-	defaultIncusStoragePool  = "litchi-pool"
-	maxSelfUpdateBinaryBytes = 200 << 20 // 200 MiB safety cap
+	defaultReleaseRepo            = "prometeucorp/open-litchi"
+	defaultGitHubAPIBase          = "https://api.github.com"
+	defaultGitHubDownload         = "https://github.com"
+	defaultBuildBaseScript        = "/opt/open-litchi/vm-image/build-base.sh"
+	defaultVMAgentBundleBin       = "/opt/open-litchi/litchi-vm-agent"
+	defaultMCPBundleDir           = "/opt/open-litchi/litchi-mcp"
+	defaultIncusStoragePool       = "litchi-pool"
+	defaultBaseImageVersionFile   = "/var/lib/litchi/base-image-version"
+	defaultProgressHeartbeatEvery = 1500 * time.Millisecond
+	defaultHeadProbeTimeout       = 5 * time.Second
+	maxSelfUpdateBinaryBytes      = 200 << 20 // 200 MiB safety cap
 )
 
-var validReleaseTagRe = regexp.MustCompile(`^[A-Za-z0-9._\-]+$`)
+var (
+	validReleaseTagRe        = regexp.MustCompile(`^[A-Za-z0-9._\-]+$`)
+	errBaseImageImportFailed = errors.New("incus image import failed")
+)
 
 // SelfUpdateHooks configures endpoints and filesystem/process hooks for node
 // self-update and base-image update RPCs (overridable in unit tests).
 type SelfUpdateHooks struct {
-	GitHubRepo         string
-	GitHubAPIBase      string
-	GitHubDownloadBase string
-	TargetOS           string
-	TargetArch         string
-	BinaryPath         string
-	RestartDelay       time.Duration
-	RestartFunc        func()
-	HTTPClient         *http.Client
-	BuildBaseScript    string
-	IncusBin           string
-	BaseImageCheckFn   func(ctx context.Context, alias string) bool
+	GitHubRepo                string
+	GitHubAPIBase             string
+	GitHubDownloadBase        string
+	TargetOS                  string
+	TargetArch                string
+	BinaryPath                string
+	RestartDelay              time.Duration
+	RestartFunc               func()
+	HTTPClient                *http.Client
+	BuildBaseScript           string
+	IncusBin                  string
+	BaseImageCheckFn          func(ctx context.Context, alias string) bool
+	BaseImageVersionFile      string
+	ProgressHeartbeatInterval time.Duration
+	OnHeartbeat               func(protocol.NodeCapabilities)
 }
 
 func (d *Daemon) effectiveUpdateHooks() SelfUpdateHooks {
@@ -89,7 +99,165 @@ func (d *Daemon) effectiveUpdateHooks() SelfUpdateHooks {
 	if h.IncusBin == "" {
 		h.IncusBin = "incus"
 	}
+	if h.ProgressHeartbeatInterval <= 0 {
+		h.ProgressHeartbeatInterval = defaultProgressHeartbeatEvery
+	}
 	return h
+}
+
+func (d *Daemon) baseImageVersionFile(hooks SelfUpdateHooks) string {
+	if p := strings.TrimSpace(hooks.BaseImageVersionFile); p != "" {
+		return p
+	}
+	if d.cfg.Driver != nil && d.cfg.Driver.Name() == "mock" {
+		return ""
+	}
+	return defaultBaseImageVersionFile
+}
+
+func (d *Daemon) snapshotBaseImageProgress() baseImageProgressState {
+	d.updateMu.Lock()
+	defer d.updateMu.Unlock()
+	return d.baseImgProgress
+}
+
+func (d *Daemon) resolveBaseImageVersion(ready bool, infoText, memVersion string) string {
+	if !ready {
+		return ""
+	}
+	hooks := d.effectiveUpdateHooks()
+	if path := d.baseImageVersionFile(hooks); path != "" {
+		if raw, err := os.ReadFile(path); err == nil {
+			if v := strings.TrimSpace(string(raw)); v != "" {
+				return v
+			}
+		}
+	}
+	if v := strings.TrimSpace(memVersion); v != "" {
+		return v
+	}
+	if strings.Contains(strings.ToLower(infoText), "antigravity") {
+		return "v0.1.3+"
+	}
+	return ""
+}
+
+func (d *Daemon) writeBaseImageVersionFile(hooks SelfUpdateHooks, ver string) {
+	ver = strings.TrimSpace(ver)
+	if ver == "" {
+		return
+	}
+	path := d.baseImageVersionFile(hooks)
+	if path == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		d.logger.Printf("warning: create dir for base image version file %s: %v", path, err)
+		return
+	}
+	tmpPath := fmt.Sprintf("%s.tmp.%d", path, os.Getpid())
+	if err := os.WriteFile(tmpPath, []byte(ver+"\n"), 0o644); err != nil {
+		d.logger.Printf("warning: write base image version file %s: %v", path, err)
+		return
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		d.logger.Printf("warning: rename base image version file %s: %v", path, err)
+	}
+}
+
+func computeProgressPct(downloaded, total int64) int {
+	if total <= 0 || downloaded <= 0 {
+		return 0
+	}
+	pct := int((downloaded * 100) / total)
+	if pct < 0 {
+		return 0
+	}
+	if pct > 100 {
+		return 100
+	}
+	return pct
+}
+
+func (d *Daemon) setBaseImagePhase(phase string, pct int, downloaded, total int64) {
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	d.updateMu.Lock()
+	d.baseImgProgress.updating = true
+	d.baseImgProgress.phase = phase
+	d.baseImgProgress.progressPct = pct
+	d.baseImgProgress.downloadedBytes = downloaded
+	d.baseImgProgress.totalBytes = total
+	d.baseImgProgress.lastError = ""
+	d.updateMu.Unlock()
+	d.sendImmediateHeartbeat()
+}
+
+func (d *Daemon) updateBaseImageDownloadProgress(downloaded, total int64) {
+	pct := computeProgressPct(downloaded, total)
+	d.updateMu.Lock()
+	d.baseImgProgress.updating = true
+	d.baseImgProgress.phase = "downloading"
+	d.baseImgProgress.downloadedBytes = downloaded
+	if total > 0 {
+		d.baseImgProgress.totalBytes = total
+	}
+	d.baseImgProgress.progressPct = pct
+	d.updateMu.Unlock()
+}
+
+func (d *Daemon) completeBaseImageUpdateSuccess(hooks SelfUpdateHooks, installedVersion string) {
+	installedVersion = strings.TrimSpace(installedVersion)
+	if installedVersion != "" {
+		d.writeBaseImageVersionFile(hooks, installedVersion)
+	}
+	d.updateMu.Lock()
+	d.baseImgUpdating = false
+	d.baseImgProgress.updating = false
+	d.baseImgProgress.phase = ""
+	d.baseImgProgress.progressPct = 0
+	d.baseImgProgress.downloadedBytes = 0
+	d.baseImgProgress.totalBytes = 0
+	d.baseImgProgress.lastError = ""
+	if installedVersion != "" {
+		d.baseImgProgress.version = installedVersion
+	}
+	d.updateMu.Unlock()
+	d.invalidateBaseImageCache()
+	d.sendImmediateHeartbeat()
+}
+
+func (d *Daemon) completeBaseImageUpdateError(errMsg string) {
+	concise := conciseUpdateError(errMsg)
+	d.updateMu.Lock()
+	d.baseImgUpdating = false
+	d.baseImgProgress.updating = false
+	d.baseImgProgress.phase = "error"
+	d.baseImgProgress.progressPct = 0
+	d.baseImgProgress.downloadedBytes = 0
+	d.baseImgProgress.totalBytes = 0
+	d.baseImgProgress.lastError = concise
+	d.updateMu.Unlock()
+	d.invalidateBaseImageCache()
+	d.sendImmediateHeartbeat()
+}
+
+func conciseUpdateError(raw string) string {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) == 0 {
+		return "base image update failed"
+	}
+	msg := strings.Join(fields, " ")
+	const maxLen = 240
+	if len(msg) > maxLen {
+		return msg[:maxLen-3] + "..."
+	}
+	return msg
 }
 
 func (d *Daemon) handleSelfUpdate(ctx context.Context, rawParams json.RawMessage) (any, error) {
@@ -101,6 +269,10 @@ func (d *Daemon) handleSelfUpdate(ctx context.Context, rawParams json.RawMessage
 	}
 
 	d.updateMu.Lock()
+	if d.baseImgUpdating || d.baseImgProgress.updating {
+		d.updateMu.Unlock()
+		return nil, errors.New("Cannot restart node daemon while a VM image update is in progress")
+	}
 	if d.selfUpdating {
 		d.updateMu.Unlock()
 		return nil, errors.New("self-update already in progress")
@@ -197,14 +369,28 @@ func (d *Daemon) handleUpdateBaseImage(ctx context.Context, rawParams json.RawMe
 	}
 
 	d.updateMu.Lock()
-	if d.baseImgUpdating {
+	if d.selfUpdating {
+		d.updateMu.Unlock()
+		return nil, errors.New("Cannot update base VM image while node self-update is in progress")
+	}
+	if d.baseImgUpdating || d.baseImgProgress.updating {
 		d.updateMu.Unlock()
 		return &protocol.NodeActionResponse{
 			OK:      true,
 			Message: "Base image update already in progress",
 		}, nil
 	}
+	initialPhase := "downloading"
+	if params.RebuildLocally {
+		initialPhase = "building"
+	}
 	d.baseImgUpdating = true
+	d.baseImgProgress.updating = true
+	d.baseImgProgress.phase = initialPhase
+	d.baseImgProgress.progressPct = 0
+	d.baseImgProgress.downloadedBytes = 0
+	d.baseImgProgress.totalBytes = 0
+	d.baseImgProgress.lastError = ""
 	d.updateMu.Unlock()
 
 	go d.runBaseImageUpdate(d.runContext(), params)
@@ -216,12 +402,11 @@ func (d *Daemon) handleUpdateBaseImage(ctx context.Context, rawParams json.RawMe
 }
 
 func (d *Daemon) runBaseImageUpdate(parentCtx context.Context, params protocol.NodeUpdateBaseImageParams) {
+	completed := false
 	defer func() {
-		d.updateMu.Lock()
-		d.baseImgUpdating = false
-		d.updateMu.Unlock()
-		d.invalidateBaseImageCache()
-		d.sendImmediateHeartbeat()
+		if !completed {
+			d.completeBaseImageUpdateError("base image update aborted unexpectedly")
+		}
 	}()
 
 	hooks := d.effectiveUpdateHooks()
@@ -233,20 +418,38 @@ func (d *Daemon) runBaseImageUpdate(parentCtx context.Context, params protocol.N
 	ctx, cancel := context.WithTimeout(parentCtx, 30*time.Minute)
 	defer cancel()
 
+	var prebuiltErr error
 	if !params.RebuildLocally {
-		if err := d.tryImportPrebuiltBaseImage(ctx, hooks, alias, strings.TrimSpace(params.Version)); err == nil {
-			d.logger.Printf("prebuilt base image %q imported successfully", alias)
+		d.setBaseImagePhase("downloading", 0, 0, 0)
+		tag, err := d.tryImportPrebuiltBaseImage(ctx, hooks, alias, strings.TrimSpace(params.Version))
+		if err == nil {
+			d.logger.Printf("prebuilt base image %q (%s) imported successfully", alias, tag)
+			completed = true
+			d.completeBaseImageUpdateSuccess(hooks, tag)
 			return
-		} else {
-			d.logger.Printf("prebuilt base image import unavailable (%v); falling back to local build", err)
 		}
+		prebuiltErr = err
+		if errors.Is(err, errBaseImageImportFailed) || ctx.Err() != nil {
+			d.logger.Printf("prebuilt base image %q update failed: %v", alias, err)
+			completed = true
+			d.completeBaseImageUpdateError(err.Error())
+			return
+		}
+		d.logger.Printf("prebuilt base image import unavailable (%v); falling back to local build", err)
 	}
 
 	if _, err := os.Stat(hooks.BuildBaseScript); err != nil {
 		d.logger.Printf("base image build script not found at %s: %v", hooks.BuildBaseScript, err)
+		errMsg := fmt.Sprintf("local build script not found at %s", hooks.BuildBaseScript)
+		if prebuiltErr != nil {
+			errMsg = prebuiltErr.Error()
+		}
+		completed = true
+		d.completeBaseImageUpdateError(errMsg)
 		return
 	}
 
+	d.setBaseImagePhase("building", 0, 0, 0)
 	d.logger.Printf("building base image %q locally via %s", alias, hooks.BuildBaseScript)
 	cmd := exec.CommandContext(
 		ctx,
@@ -261,15 +464,28 @@ func (d *Daemon) runBaseImageUpdate(parentCtx context.Context, params protocol.N
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		d.logger.Printf("local base image build failed: %v (%s)", err, tailString(string(out), 400))
+		msg := fmt.Sprintf("local base image build failed: %v", err)
+		if detail := tailString(string(out), 180); detail != "" {
+			msg = fmt.Sprintf("%s (%s)", msg, detail)
+		}
+		completed = true
+		d.completeBaseImageUpdateError(msg)
 		return
 	}
-	d.logger.Printf("local base image %q built successfully", alias)
+
+	builtVersion := strings.TrimSpace(params.Version)
+	if builtVersion == "" || strings.EqualFold(builtVersion, "latest") {
+		builtVersion = strings.TrimSpace(version.Version)
+	}
+	d.logger.Printf("local base image %q built successfully (version=%s)", alias, builtVersion)
+	completed = true
+	d.completeBaseImageUpdateSuccess(hooks, builtVersion)
 }
 
-func (d *Daemon) tryImportPrebuiltBaseImage(ctx context.Context, hooks SelfUpdateHooks, alias, requestedVersion string) error {
+func (d *Daemon) tryImportPrebuiltBaseImage(ctx context.Context, hooks SelfUpdateHooks, alias, requestedVersion string) (string, error) {
 	tag, err := resolveReleaseTag(ctx, hooks, requestedVersion)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	arch := hooks.TargetArch
@@ -279,12 +495,12 @@ func (d *Daemon) tryImportPrebuiltBaseImage(ctx context.Context, hooks SelfUpdat
 
 	expectedSHA, err := fetchExpectedSHA256(ctx, hooks.HTTPClient, baseURL+"/"+shaAsset, baseAsset)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	tmpDir, err := os.MkdirTemp("", "litchi-base-img-*")
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer os.RemoveAll(tmpDir)
 
@@ -294,36 +510,73 @@ func (d *Daemon) tryImportPrebuiltBaseImage(ctx context.Context, hooks SelfUpdat
 		dlClient.Transport = hooks.HTTPClient.Transport
 	}
 
-	gotSHA, err := downloadAndHashFile(ctx, dlClient, baseURL+"/"+baseAsset, imgPath)
-	if err != nil {
-		// Fall back to split chunks (.part.aa, .part.ab, ...) per release contract.
-		gotSHA, err = downloadSplitPartsAndHash(ctx, dlClient, baseURL+"/"+baseAsset, imgPath)
-		if err != nil {
-			return fmt.Errorf("download prebuilt base image: %w", err)
-		}
+	assetURL := baseURL + "/" + baseAsset
+	probe := probeBaseImageDownload(ctx, dlClient, assetURL)
+	tracker := &downloadProgressTracker{
+		daemon:        d,
+		totalBytes:    probe.totalBytes,
+		interval:      hooks.ProgressHeartbeatInterval,
+		lastHeartbeat: time.Now(),
 	}
-	if !strings.EqualFold(gotSHA, expectedSHA) {
-		return fmt.Errorf("base image checksum mismatch: got %s, expected %s", gotSHA, expectedSHA)
+	if probe.totalBytes > 0 {
+		d.setBaseImagePhase("downloading", 0, 0, probe.totalBytes)
 	}
 
+	var gotSHA string
+	if probe.useSplit {
+		gotSHA, err = downloadSplitPartsAndHashWithProgress(ctx, dlClient, assetURL, imgPath, tracker)
+		if err != nil {
+			return "", fmt.Errorf("download prebuilt base image: %w", err)
+		}
+	} else {
+		gotSHA, err = downloadAndHashFileWithProgress(ctx, dlClient, assetURL, imgPath, tracker)
+		if err != nil {
+			// Fall back to split chunks (.part.aa, .part.ab, ...) per release contract.
+			tracker.reset(0)
+			gotSHA, err = downloadSplitPartsAndHashWithProgress(ctx, dlClient, assetURL, imgPath, tracker)
+			if err != nil {
+				return "", fmt.Errorf("download prebuilt base image: %w", err)
+			}
+		}
+	}
+
+	downloaded := tracker.downloaded
+	total := tracker.totalBytes
+	if total <= 0 && downloaded > 0 {
+		total = downloaded
+	}
+
+	d.setBaseImagePhase("verifying", 100, downloaded, total)
+	if !strings.EqualFold(gotSHA, expectedSHA) {
+		return "", fmt.Errorf("base image checksum mismatch: got %s, expected %s", gotSHA, expectedSHA)
+	}
+
+	d.setBaseImagePhase("importing", 100, downloaded, total)
 	// Best-effort remove existing alias before importing updated base image.
 	_ = exec.CommandContext(ctx, hooks.IncusBin, "image", "alias", "delete", alias).Run()
 
 	importOut, err := exec.CommandContext(ctx, hooks.IncusBin, "image", "import", imgPath, "--alias", alias).CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("incus image import: %w (%s)", err, tailString(string(importOut), 300))
+		return "", fmt.Errorf("%w: %v (%s)", errBaseImageImportFailed, err, tailString(string(importOut), 300))
 	}
-	return nil
+	return tag, nil
 }
 
 func (d *Daemon) sendImmediateHeartbeat() {
+	hooks := d.effectiveUpdateHooks()
 	srvRPC := d.getServerRPC()
-	if srvRPC == nil {
+	if srvRPC == nil && hooks.OnHeartbeat == nil {
 		return
 	}
 	hbCtx, cancel := context.WithTimeout(d.runContext(), 10*time.Second)
 	defer cancel()
 	caps := d.collectCapabilities(hbCtx, nil)
+	if hooks.OnHeartbeat != nil {
+		hooks.OnHeartbeat(caps)
+	}
+	if srvRPC == nil {
+		return
+	}
 	_ = srvRPC.Notify("server.node.heartbeat", protocol.NodeHeartbeatParams{
 		NodeID:       d.cfg.NodeID,
 		Capabilities: caps,
@@ -444,7 +697,137 @@ func parseSHA256FromChecksums(raw, filename string) (string, error) {
 	return "", fmt.Errorf("checksum entry for %s not found", filename)
 }
 
+type baseImageProbeResult struct {
+	useSplit   bool
+	totalBytes int64
+}
+
+func probeBaseImageDownload(ctx context.Context, client *http.Client, singleURL string) baseImageProbeResult {
+	headSize := func(rawURL string) (status int, length int64, ok bool) {
+		probeCtx, cancel := context.WithTimeout(ctx, defaultHeadProbeTimeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(probeCtx, http.MethodHead, rawURL, nil)
+		if err != nil {
+			return 0, 0, false
+		}
+		req.Header.Set("User-Agent", "open-litchi-node")
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, 0, false
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, resp.ContentLength, true
+	}
+
+	status, length, ok := headSize(singleURL)
+	if !ok {
+		return baseImageProbeResult{}
+	}
+	if status == http.StatusOK {
+		if length < 0 {
+			length = 0
+		}
+		return baseImageProbeResult{useSplit: false, totalBytes: length}
+	}
+	if status != http.StatusNotFound {
+		return baseImageProbeResult{}
+	}
+
+	var total int64
+	partsFound := 0
+	allKnown := true
+	for i := 0; i < 26*26; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		suffix := string([]byte{byte('a' + i/26), byte('a' + i%26)})
+		partURL := singleURL + ".part." + suffix
+		pStatus, pLen, pOK := headSize(partURL)
+		if !pOK {
+			allKnown = false
+			break
+		}
+		if pStatus == http.StatusNotFound {
+			break
+		}
+		if pStatus != http.StatusOK {
+			allKnown = false
+			break
+		}
+		partsFound++
+		if pLen > 0 {
+			total += pLen
+		} else {
+			allKnown = false
+		}
+	}
+	if partsFound == 0 {
+		return baseImageProbeResult{}
+	}
+	if !allKnown {
+		total = 0
+	}
+	return baseImageProbeResult{useSplit: true, totalBytes: total}
+}
+
+type downloadProgressTracker struct {
+	daemon        *Daemon
+	totalBytes    int64
+	downloaded    int64
+	interval      time.Duration
+	lastHeartbeat time.Time
+}
+
+func (t *downloadProgressTracker) reset(total int64) {
+	if t == nil {
+		return
+	}
+	t.downloaded = 0
+	t.totalBytes = total
+	t.daemon.updateBaseImageDownloadProgress(0, total)
+}
+
+func (t *downloadProgressTracker) setTotal(n int64) {
+	if t == nil || n <= 0 || t.totalBytes > 0 {
+		return
+	}
+	t.totalBytes = n
+	t.daemon.updateBaseImageDownloadProgress(t.downloaded, t.totalBytes)
+	t.lastHeartbeat = time.Now()
+	t.daemon.sendImmediateHeartbeat()
+}
+
+func (t *downloadProgressTracker) add(n int64) {
+	if t == nil || n <= 0 {
+		return
+	}
+	t.downloaded += n
+	t.daemon.updateBaseImageDownloadProgress(t.downloaded, t.totalBytes)
+	if t.interval > 0 && time.Since(t.lastHeartbeat) >= t.interval {
+		t.lastHeartbeat = time.Now()
+		t.daemon.sendImmediateHeartbeat()
+	}
+}
+
+type progressReader struct {
+	r       io.Reader
+	tracker *downloadProgressTracker
+}
+
+func (pr *progressReader) Read(p []byte) (int, error) {
+	n, err := pr.r.Read(p)
+	if n > 0 && pr.tracker != nil {
+		pr.tracker.add(int64(n))
+	}
+	return n, err
+}
+
 func downloadAndHashFile(ctx context.Context, client *http.Client, rawURL, destPath string) (string, error) {
+	return downloadAndHashFileWithProgress(ctx, client, rawURL, destPath, nil)
+}
+
+func downloadAndHashFileWithProgress(ctx context.Context, client *http.Client, rawURL, destPath string, tracker *downloadProgressTracker) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", err
@@ -458,13 +841,20 @@ func downloadAndHashFile(ctx context.Context, client *http.Client, rawURL, destP
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("HTTP %d downloading %s", resp.StatusCode, rawURL)
 	}
+	if tracker != nil && resp.ContentLength > 0 {
+		tracker.setTotal(resp.ContentLength)
+	}
 
 	out, err := os.Create(destPath)
 	if err != nil {
 		return "", err
 	}
 	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(out, h), resp.Body); err != nil {
+	var bodyReader io.Reader = resp.Body
+	if tracker != nil {
+		bodyReader = &progressReader{r: resp.Body, tracker: tracker}
+	}
+	if _, err := io.Copy(io.MultiWriter(out, h), bodyReader); err != nil {
 		_ = out.Close()
 		_ = os.Remove(destPath)
 		return "", err
@@ -477,6 +867,10 @@ func downloadAndHashFile(ctx context.Context, client *http.Client, rawURL, destP
 }
 
 func downloadSplitPartsAndHash(ctx context.Context, client *http.Client, baseAssetURL, destPath string) (string, error) {
+	return downloadSplitPartsAndHashWithProgress(ctx, client, baseAssetURL, destPath, nil)
+}
+
+func downloadSplitPartsAndHashWithProgress(ctx context.Context, client *http.Client, baseAssetURL, destPath string, tracker *downloadProgressTracker) (string, error) {
 	out, err := os.Create(destPath)
 	if err != nil {
 		return "", err
@@ -515,7 +909,11 @@ func downloadSplitPartsAndHash(ctx context.Context, client *http.Client, baseAss
 			_ = os.Remove(destPath)
 			return "", fmt.Errorf("HTTP %d downloading %s", resp.StatusCode, partURL)
 		}
-		if _, err := io.Copy(io.MultiWriter(out, h), resp.Body); err != nil {
+		var bodyReader io.Reader = resp.Body
+		if tracker != nil {
+			bodyReader = &progressReader{r: resp.Body, tracker: tracker}
+		}
+		if _, err := io.Copy(io.MultiWriter(out, h), bodyReader); err != nil {
 			_ = resp.Body.Close()
 			_ = out.Close()
 			_ = os.Remove(destPath)

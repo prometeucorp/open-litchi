@@ -363,7 +363,7 @@ func TestAgyLoginHappyPathAndFollowUpMessage(t *testing.T) {
 		}
 		var m map[string]any
 		_ = json.Unmarshal(e.Payload, &m)
-		return m["phase"] == "auth" && strings.Contains(fmt.Sprint(m["summary"]), "Login concluído")
+		return m["phase"] == "auth" && strings.Contains(fmt.Sprint(m["summary"]), "Sign-in complete")
 	})
 
 	waitStateMatching(t, h.up, "ready_for_review after login", 5*time.Second, func(s protocol.SessionStateNotification) bool {
@@ -425,7 +425,7 @@ func TestAgyLoginInvalidCodeRetriesWithFreshLinkAndSanitizedError(t *testing.T) 
 		t.Fatalf("human_reply bad code: %v", err)
 	}
 
-	// Must spawn fresh agy login --no-browser with fresh URL, new reqID, attempt: 2, and sanitized PT-BR previous_error.
+	// Must spawn fresh agy login --no-browser with fresh URL, new reqID, attempt: 2, and sanitized English previous_error.
 	ev2 := waitEventMatching(t, h.up, "second human_request", 5*time.Second, func(e protocol.SessionEventNotification) bool {
 		return e.Type == protocol.EventHumanRequest
 	})
@@ -444,8 +444,8 @@ func TestAgyLoginInvalidCodeRetriesWithFreshLinkAndSanitizedError(t *testing.T) 
 	if hr2["attempt"] != float64(2) {
 		t.Fatalf("attempt = %v, want 2", hr2["attempt"])
 	}
-	if prevErr == "" {
-		t.Fatal("expected non-empty previous_error on retry after invalid code")
+	if !strings.Contains(prevErr, "Invalid or expired authorization code") {
+		t.Fatalf("expected English invalid code message in previous_error, got %q", prevErr)
 	}
 	if strings.Contains(prevErr, badCode) {
 		t.Fatalf("previous_error leaked pasted code %q: %q", badCode, prevErr)
@@ -708,8 +708,8 @@ func TestAgyLoginMidSessionExpirationTriggersGuidedReAuth(t *testing.T) {
 	if !strings.HasPrefix(reqID, "agy-auth-") || hr["kind"] != "auth_login" {
 		t.Fatalf("unexpected mid-session human_request: %+v", hr)
 	}
-	if prevErr, _ := hr["previous_error"].(string); !strings.Contains(strings.ToLower(prevErr), "expirou") {
-		t.Fatalf("expected PT-BR expired session message in previous_error, got %q", prevErr)
+	if prevErr, _ := hr["previous_error"].(string); !strings.Contains(strings.ToLower(prevErr), "expired") {
+		t.Fatalf("expected English expired session message in previous_error, got %q", prevErr)
 	}
 
 	waitStateMatching(t, h.up, "mid-session needs_human", 5*time.Second, func(s protocol.SessionStateNotification) bool {

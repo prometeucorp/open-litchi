@@ -75,10 +75,22 @@ type Daemon struct {
 	baseImgMu        sync.Mutex
 	baseImgCheckedAt time.Time
 	baseImgReady     bool
+	baseImgInfoText  string
 
 	updateMu        sync.Mutex
 	selfUpdating    bool
 	baseImgUpdating bool
+	baseImgProgress baseImageProgressState
+}
+
+type baseImageProgressState struct {
+	updating        bool
+	phase           string
+	progressPct     int
+	downloadedBytes int64
+	totalBytes      int64
+	lastError       string
+	version         string
 }
 
 type activeSession struct {
@@ -487,21 +499,37 @@ func (d *Daemon) collectCapabilities(ctx context.Context, managed []string) prot
 	caps := CollectHostCapabilities(ctx, d.cfg.Driver, activeCount, managed)
 	caps.Version = version.Version
 	caps.BaseImageName = d.cfg.BaseImageVM
-	caps.BaseImageReady = d.isBaseImageReady(ctx)
+	ready, infoText := d.inspectBaseImage(ctx)
+	caps.BaseImageReady = ready
+
+	prog := d.snapshotBaseImageProgress()
+	caps.BaseImageUpdating = prog.updating
+	caps.BaseImagePhase = prog.phase
+	caps.BaseImageProgressPct = prog.progressPct
+	caps.BaseImageDownloadedBytes = prog.downloadedBytes
+	caps.BaseImageTotalBytes = prog.totalBytes
+	caps.BaseImageError = prog.lastError
+	caps.BaseImageVersion = d.resolveBaseImageVersion(ready, infoText, prog.version)
 	return caps
 }
 
 func (d *Daemon) isBaseImageReady(ctx context.Context) bool {
+	ready, _ := d.inspectBaseImage(ctx)
+	return ready
+}
+
+func (d *Daemon) inspectBaseImage(ctx context.Context) (bool, string) {
 	if d.cfg.Driver != nil && d.cfg.Driver.Name() == "mock" {
-		return true
+		return true, ""
 	}
 
 	const cacheTTL = 30 * time.Second
 	d.baseImgMu.Lock()
 	if !d.baseImgCheckedAt.IsZero() && time.Since(d.baseImgCheckedAt) < cacheTTL {
 		ready := d.baseImgReady
+		infoText := d.baseImgInfoText
 		d.baseImgMu.Unlock()
-		return ready
+		return ready, infoText
 	}
 	d.baseImgMu.Unlock()
 
@@ -511,26 +539,34 @@ func (d *Daemon) isBaseImageReady(ctx context.Context) bool {
 	}
 
 	hooks := d.effectiveUpdateHooks()
-	var ready bool
+	var (
+		ready    bool
+		infoText string
+	)
 	if hooks.BaseImageCheckFn != nil {
 		ready = hooks.BaseImageCheckFn(ctx, alias)
 	} else {
 		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := exec.CommandContext(checkCtx, hooks.IncusBin, "image", "info", alias).Run()
+		out, err := exec.CommandContext(checkCtx, hooks.IncusBin, "image", "info", alias).CombinedOutput()
 		cancel()
 		ready = err == nil
+		if ready {
+			infoText = string(out)
+		}
 	}
 
 	d.baseImgMu.Lock()
 	d.baseImgReady = ready
+	d.baseImgInfoText = infoText
 	d.baseImgCheckedAt = time.Now()
 	d.baseImgMu.Unlock()
-	return ready
+	return ready, infoText
 }
 
 func (d *Daemon) invalidateBaseImageCache() {
 	d.baseImgMu.Lock()
 	d.baseImgCheckedAt = time.Time{}
+	d.baseImgInfoText = ""
 	d.baseImgMu.Unlock()
 }
 

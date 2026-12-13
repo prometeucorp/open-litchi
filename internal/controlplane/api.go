@@ -779,27 +779,27 @@ func (s *Server) isAuthLoginHumanRequest(ctx context.Context, sessionID, reqID s
 func (s *Server) buildHumanReplyEventPayload(ctx context.Context, sessionID, reqID, msg string) json.RawMessage {
 	if s.isAuthLoginHumanRequest(ctx, sessionID, reqID) {
 		switch strings.ToLower(strings.TrimSpace(msg)) {
-		case "retry", "novo link", "gerar novo link":
+		case "retry", "new link", "generate new link", "novo link", "gerar novo link":
 			b, _ := json.Marshal(map[string]any{
 				"request_id": reqID,
-				"reply":      "Solicitou novo link de login",
-				"message":    "Solicitou novo link de login",
+				"reply":      "Requested a new sign-in link",
+				"message":    "Requested a new sign-in link",
 				"kind":       "auth_login",
 			})
 			return b
 		case "cancel", "cancelar":
 			b, _ := json.Marshal(map[string]any{
 				"request_id": reqID,
-				"reply":      "Cancelou login do Antigravity",
-				"message":    "Cancelou login do Antigravity",
+				"reply":      "Cancelled Antigravity sign-in",
+				"message":    "Cancelled Antigravity sign-in",
 				"kind":       "auth_login",
 			})
 			return b
 		default:
 			b, _ := json.Marshal(map[string]any{
 				"request_id": reqID,
-				"reply":      "Código de autorização enviado (ocultado por segurança)",
-				"message":    "Código de autorização enviado (ocultado por segurança)",
+				"reply":      "Authorization code submitted (redacted)",
+				"message":    "Authorization code submitted (redacted)",
 				"redacted":   true,
 				"kind":       "auth_login",
 			})

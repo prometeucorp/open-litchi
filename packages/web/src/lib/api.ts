@@ -239,6 +239,14 @@ export function syncAuthCookie(): void {
   }
 }
 
+function defaultStatusMessage(status: number, statusText?: string): string {
+  if (status === 401) return 'Authentication required.';
+  if (status === 403) return 'Access denied.';
+  if (status === 404) return 'Resource not found.';
+  if (status >= 500) return 'Server error. Please try again.';
+  return statusText || `Request failed (HTTP ${status})`;
+}
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   if (init.body && !headers.has('Content-Type')) {
@@ -249,15 +257,20 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers.set('Authorization', `Bearer ${token}`);
   }
 
-  const res = await fetch(path, {
-    ...init,
-    headers,
-    credentials: 'same-origin',
-  });
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      ...init,
+      headers,
+      credentials: 'same-origin',
+    });
+  } catch {
+    throw new APIError(0, 'Unable to reach the server. Check your connection.');
+  }
 
   if (!res.ok) {
     const raw = await res.text().catch(() => '');
-    let msg = res.statusText || `HTTP ${res.status}`;
+    let msg = defaultStatusMessage(res.status, res.statusText);
     if (raw) {
       try {
         const parsed = JSON.parse(raw) as { error?: string; message?: string };

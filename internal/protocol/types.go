@@ -67,19 +67,26 @@ type PTYControlMessage struct {
 }
 
 type NodeCapabilities struct {
-	Driver          string   `json:"driver"` // "incus" | "mock"
-	OS              string   `json:"os"`
-	Arch            string   `json:"arch,omitempty"`
-	Version         string   `json:"version,omitempty"`
-	BaseImageReady  bool     `json:"base_image_ready,omitempty"`
-	BaseImageName   string   `json:"base_image_name,omitempty"`
-	CPUCores        int      `json:"cpu_cores"`
-	MemoryTotalMB   int64    `json:"memory_total_mb"`
-	MemoryFreeMB    int64    `json:"memory_free_mb"`
-	DiskFreeGB      int64    `json:"disk_free_gb"`
-	SupportedTypes  []string `json:"supported_types"` // ["vm", "container"]
-	ActiveSessions  int      `json:"active_sessions"`
-	ManagedInstance []string `json:"managed_instances,omitempty"`
+	Driver                   string   `json:"driver"` // "incus" | "mock"
+	OS                       string   `json:"os"`
+	Arch                     string   `json:"arch,omitempty"`
+	Version                  string   `json:"version,omitempty"`
+	BaseImageReady           bool     `json:"base_image_ready,omitempty"`
+	BaseImageName            string   `json:"base_image_name,omitempty"`
+	BaseImageVersion         string   `json:"base_image_version,omitempty"`
+	BaseImageUpdating        bool     `json:"base_image_updating,omitempty"`
+	BaseImagePhase           string   `json:"base_image_phase,omitempty"` // "" | "downloading" | "verifying" | "importing" | "building" | "error"
+	BaseImageProgressPct     int      `json:"base_image_progress_pct,omitempty"`
+	BaseImageDownloadedBytes int64    `json:"base_image_downloaded_bytes,omitempty"`
+	BaseImageTotalBytes      int64    `json:"base_image_total_bytes,omitempty"`
+	BaseImageError           string   `json:"base_image_error,omitempty"`
+	CPUCores                 int      `json:"cpu_cores"`
+	MemoryTotalMB            int64    `json:"memory_total_mb"`
+	MemoryFreeMB             int64    `json:"memory_free_mb"`
+	DiskFreeGB               int64    `json:"disk_free_gb"`
+	SupportedTypes           []string `json:"supported_types"` // ["vm", "container"]
+	ActiveSessions           int      `json:"active_sessions"`
+	ManagedInstance          []string `json:"managed_instances,omitempty"`
 }
 
 type NodeRegisterParams struct {

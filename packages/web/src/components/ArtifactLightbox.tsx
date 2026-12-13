@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { Download, ExternalLink, X } from 'lucide-react';
 import { formatBytes, formatClock } from '../lib/format';
+import { Button } from './ui';
 
 export interface LightboxImage {
   url: string;
@@ -29,19 +30,19 @@ export function ArtifactLightbox({ image, onClose }: ArtifactLightboxProps) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col bg-black/90 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex flex-col bg-backdrop backdrop-blur-sm"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
       aria-label={image.name}
     >
       <div
-        className="flex items-center justify-between border-b border-zinc-800 bg-zinc-950/90 px-4 py-3"
+        className="flex items-center justify-between gap-4 border-b border-line bg-surface px-4 py-3"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="min-w-0">
-          <div className="truncate font-mono text-sm font-medium text-zinc-100">{image.name}</div>
-          <div className="flex items-center gap-3 text-xs text-zinc-400">
+          <div className="truncate font-mono text-[13px] font-medium text-ink">{image.name}</div>
+          <div className="mt-0.5 flex items-center gap-3 text-[11.5px] text-ink-secondary">
             {image.mimeType && <span>{image.mimeType}</span>}
             {typeof image.sizeBytes === 'number' && image.sizeBytes > 0 && (
               <span className="tabular-nums">{formatBytes(image.sizeBytes)}</span>
@@ -49,32 +50,33 @@ export function ArtifactLightbox({ image, onClose }: ArtifactLightboxProps) {
             {image.createdAt && <span className="tabular-nums">{formatClock(image.createdAt)}</span>}
           </div>
         </div>
+
         <div className="flex items-center gap-2">
           <a
             href={image.url}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-700 hover:bg-zinc-800"
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 text-[12.5px] font-medium text-ink transition-colors hover:border-line-strong hover:bg-elevated focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
           >
             <ExternalLink className="h-3.5 w-3.5" />
-            Abrir
+            Open
           </a>
           <a
             href={image.url}
             download={image.name}
-            className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-700 hover:bg-zinc-800"
+            className="inline-flex h-8 items-center gap-1.5 rounded-md border border-line bg-surface px-2.5 text-[12.5px] font-medium text-ink transition-colors hover:border-line-strong hover:bg-elevated focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
           >
             <Download className="h-3.5 w-3.5" />
-            Baixar
+            Download
           </a>
-          <button
-            type="button"
+          <Button
+            variant="ghost"
+            size="sm"
+            iconOnly
             onClick={onClose}
-            className="rounded-md border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-400 transition hover:border-zinc-700 hover:text-zinc-100"
-            aria-label="Fechar"
-          >
-            <X className="h-4 w-4" />
-          </button>
+            aria-label="Close"
+            icon={<X className="h-4 w-4" />}
+          />
         </div>
       </div>
 
@@ -83,7 +85,7 @@ export function ArtifactLightbox({ image, onClose }: ArtifactLightboxProps) {
           src={image.url}
           alt={image.name}
           onClick={(e) => e.stopPropagation()}
-          className="max-h-full max-w-full rounded-lg border border-zinc-800 shadow-2xl"
+          className="max-h-full max-w-full rounded-lg border border-line shadow-elevated"
         />
       </div>
     </div>

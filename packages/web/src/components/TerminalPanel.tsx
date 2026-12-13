@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { RefreshCw, Terminal as TerminalIcon, Trash2 } from 'lucide-react';
-import { Terminal } from '@xterm/xterm';
+import { RefreshCw, Trash2 } from 'lucide-react';
+import { Terminal, type ITheme } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { buildTerminalWsUrl } from '../lib/api';
+import { useTheme, type ThemeMode } from '../lib/theme';
+import { Button, StatusDot, type StatusTone } from './ui';
 
 type TermStatus = 'connecting' | 'connected' | 'disconnected' | 'error';
 
@@ -11,7 +13,63 @@ interface TerminalPanelProps {
   active: boolean;
 }
 
+function getXtermTheme(mode: ThemeMode): ITheme {
+  if (mode === 'light') {
+    return {
+      background: '#FAFAFA',
+      foreground: '#111318',
+      cursor: '#D94662',
+      cursorAccent: '#FAFAFA',
+      selectionBackground: 'rgba(217, 70, 98, 0.18)',
+      black: '#111318',
+      red: '#DC2626',
+      green: '#16A34A',
+      yellow: '#B45309',
+      blue: '#2563EB',
+      magenta: '#9333EA',
+      cyan: '#0891B2',
+      white: '#525866',
+      brightBlack: '#7C8496',
+      brightRed: '#EF4444',
+      brightGreen: '#22C55E',
+      brightYellow: '#D97706',
+      brightBlue: '#3B82F6',
+      brightMagenta: '#A855F7',
+      brightCyan: '#06B6D4',
+      brightWhite: '#111318',
+    };
+  }
+
+  return {
+    background: '#0D0E11',
+    foreground: '#F2F4F8',
+    cursor: '#E85D75',
+    cursorAccent: '#0D0E11',
+    selectionBackground: 'rgba(232, 93, 117, 0.24)',
+    black: '#1F232D',
+    red: '#E5484D',
+    green: '#3ECF8E',
+    yellow: '#F5A524',
+    blue: '#60A5FA',
+    magenta: '#C084FC',
+    cyan: '#22D3EE',
+    white: '#E2E6EE',
+    brightBlack: '#636A7B',
+    brightRed: '#F87171',
+    brightGreen: '#6EE7B7',
+    brightYellow: '#FBBF24',
+    brightBlue: '#93C5FD',
+    brightMagenta: '#D8B4FE',
+    brightCyan: '#67E8F9',
+    brightWhite: '#FFFFFF',
+  };
+}
+
 export function TerminalPanel({ sessionId, active }: TerminalPanelProps) {
+  const { theme } = useTheme();
+  const themeRef = useRef<ThemeMode>(theme);
+  themeRef.current = theme;
+
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -22,7 +80,6 @@ export function TerminalPanel({ sessionId, active }: TerminalPanelProps) {
   );
   const [status, setStatus] = useState<TermStatus>('disconnected');
   const [reconnectSeq, setReconnectSeq] = useState(0);
-  const [dims, setDims] = useState<{ cols: number; rows: number }>({ cols: 120, rows: 36 });
 
   useEffect(() => {
     if (active) {
@@ -33,12 +90,18 @@ export function TerminalPanel({ sessionId, active }: TerminalPanelProps) {
   const shouldMount = active || activatedSessionId === sessionId;
 
   const sendResize = useCallback((cols: number, rows: number) => {
-    setDims({ cols, rows });
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN && cols > 0 && rows > 0) {
       ws.send(JSON.stringify({ type: 'resize', cols, rows }));
     }
   }, []);
+
+  // Update xterm colors smoothly when switching between Dark and Light themes
+  useEffect(() => {
+    if (termRef.current) {
+      termRef.current.options.theme = getXtermTheme(theme);
+    }
+  }, [theme]);
 
   // Refit whenever the tab becomes visible
   useEffect(() => {
@@ -57,7 +120,7 @@ export function TerminalPanel({ sessionId, active }: TerminalPanelProps) {
     return () => window.cancelAnimationFrame(id);
   }, [active, sendResize]);
 
-  // Initialize xterm + WebSocket PTY connection once tab has been opened for this session
+  // Initialize xterm + WebSocket connection once tab has been opened for this session
   useEffect(() => {
     if (!shouldMount || !hostRef.current) return;
 
@@ -66,32 +129,11 @@ export function TerminalPanel({ sessionId, active }: TerminalPanelProps) {
       cursorBlink: true,
       cursorStyle: 'block',
       fontSize: 12.5,
-      lineHeight: 1.25,
-      fontFamily: '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+      lineHeight: 1.3,
+      fontFamily:
+        '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
       scrollback: 5000,
-      theme: {
-        background: '#09090b',
-        foreground: '#e4e4e7',
-        cursor: '#34d399',
-        cursorAccent: '#09090b',
-        selectionBackground: 'rgba(16, 185, 129, 0.25)',
-        black: '#18181b',
-        red: '#fb7185',
-        green: '#34d399',
-        yellow: '#fbbf24',
-        blue: '#60a5fa',
-        magenta: '#c084fc',
-        cyan: '#22d3ee',
-        white: '#e4e4e7',
-        brightBlack: '#52525b',
-        brightRed: '#fda4af',
-        brightGreen: '#6ee7b7',
-        brightYellow: '#fcd34d',
-        brightBlue: '#93c5fd',
-        brightMagenta: '#d8b4fe',
-        brightCyan: '#67e8f9',
-        brightWhite: '#fafafa',
-      },
+      theme: getXtermTheme(themeRef.current),
     });
 
     const fit = new FitAddon();
@@ -110,7 +152,6 @@ export function TerminalPanel({ sessionId, active }: TerminalPanelProps) {
 
     const initialCols = Math.max(40, term.cols || 120);
     const initialRows = Math.max(12, term.rows || 36);
-    setDims({ cols: initialCols, rows: initialRows });
     setStatus('connecting');
 
     const encoder = new TextEncoder();
@@ -143,7 +184,7 @@ export function TerminalPanel({ sessionId, active }: TerminalPanelProps) {
 
     ws.onclose = () => {
       setStatus((prev) => (prev === 'error' ? 'error' : 'disconnected'));
-      term.writeln('\r\n\x1b[90m[terminal desconectado — clique em Reconectar]\x1b[0m');
+      term.writeln('\r\n\x1b[90m[Terminal disconnected — click Reconnect]\x1b[0m');
     };
 
     const dataDisp = term.onData((data) => {
@@ -193,71 +234,60 @@ export function TerminalPanel({ sessionId, active }: TerminalPanelProps) {
     };
   }, [shouldMount, sessionId, reconnectSeq, sendResize]);
 
-  return (
-    <div className="flex h-full min-h-0 flex-col bg-zinc-950">
-      {/* Toolbar */}
-      <div className="flex items-center justify-between gap-2 border-b border-zinc-800/80 bg-[#0c0d10] px-3.5 py-2">
-        <div className="flex items-center gap-2.5">
-          <span
-            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-medium ${
-              status === 'connected'
-                ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
-                : status === 'connecting'
-                  ? 'border-sky-500/35 bg-sky-500/10 text-sky-300'
-                  : status === 'error'
-                    ? 'border-rose-500/35 bg-rose-500/10 text-rose-300'
-                    : 'border-zinc-700 bg-zinc-900 text-zinc-400'
-            }`}
-          >
-            <span
-              className={`h-1.5 w-1.5 rounded-full ${
-                status === 'connected'
-                  ? 'bg-emerald-400'
-                  : status === 'connecting'
-                    ? 'animate-pulse bg-sky-400'
-                    : status === 'error'
-                      ? 'bg-rose-400'
-                      : 'bg-zinc-500'
-              }`}
-            />
-            {status === 'connected'
-              ? 'PTY Conectado'
-              : status === 'connecting'
-                ? 'Conectando PTY…'
-                : status === 'error'
-                  ? 'Erro PTY'
-                  : 'Desconectado'}
-          </span>
+  const statusTone: StatusTone =
+    status === 'connected'
+      ? 'success'
+      : status === 'connecting'
+        ? 'info'
+        : status === 'error'
+          ? 'danger'
+          : 'neutral';
 
-          <span className="hidden items-center gap-1 font-mono text-[10px] text-zinc-500 tabular-nums sm:inline-flex">
-            <TerminalIcon className="h-3 w-3" />
-            {dims.cols}×{dims.rows}
-          </span>
+  const statusLabel =
+    status === 'connected'
+      ? 'Connected'
+      : status === 'connecting'
+        ? 'Reconnecting…'
+        : status === 'error'
+          ? 'Connection error'
+          : 'Disconnected';
+
+  return (
+    <div className="flex h-full min-h-0 flex-col bg-canvas">
+      {/* Minimal Toolbar */}
+      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line-subtle bg-canvas px-3.5">
+        <div className="flex items-center gap-2 text-[12px] text-ink-secondary">
+          <StatusDot tone={statusTone} size="sm" />
+          <span className="font-medium">{statusLabel}</span>
         </div>
 
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
+        <div className="flex items-center gap-1">
+          <Button
+            variant="ghost"
+            size="xs"
             onClick={() => termRef.current?.clear()}
-            className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
-            title="Limpar saída"
+            icon={<Trash2 className="h-3.5 w-3.5" />}
+            title="Clear output"
           >
-            <Trash2 className="h-3 w-3" />
-            Limpar
-          </button>
-          <button
-            type="button"
+            Clear
+          </Button>
+          <Button
+            variant="ghost"
+            size="xs"
             onClick={() => setReconnectSeq((n) => n + 1)}
-            className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
+            icon={
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${status === 'connecting' ? 'animate-spin' : ''}`}
+              />
+            }
           >
-            <RefreshCw className={`h-3 w-3 ${status === 'connecting' ? 'animate-spin' : ''}`} />
-            Reconectar
-          </button>
+            Reconnect
+          </Button>
         </div>
       </div>
 
       {/* Terminal Host */}
-      <div ref={hostRef} className="flex-1 min-h-0 w-full overflow-hidden bg-zinc-950" />
+      <div ref={hostRef} className="min-h-0 w-full flex-1 overflow-hidden bg-canvas" />
     </div>
   );
 }

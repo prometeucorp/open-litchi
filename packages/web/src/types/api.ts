@@ -36,6 +36,13 @@ export interface NodeCapabilities {
   version?: string;
   base_image_ready?: boolean;
   base_image_name?: string;
+  base_image_version?: string;
+  base_image_updating?: boolean;
+  base_image_phase?: string;
+  base_image_progress_pct?: number;
+  base_image_downloaded_bytes?: number;
+  base_image_total_bytes?: number;
+  base_image_error?: string;
   cpu_cores: number;
   memory_total_mb: number;
   memory_free_mb: number;

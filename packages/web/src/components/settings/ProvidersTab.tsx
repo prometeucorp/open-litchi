@@ -1,0 +1,785 @@
+import { useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import {
+  CheckCircle2,
+  Cpu,
+  Eye,
+  EyeOff,
+  Github,
+  Sparkles,
+  Terminal,
+  Trash2,
+} from 'lucide-react';
+import type { CreateSecretRequest, SecretMeta } from '../../types/api';
+import { formatRelativeTime } from '../../lib/format';
+import {
+  Badge,
+  Button,
+  CopyButton,
+  Disclosure,
+  Drawer,
+  Field,
+  Input,
+  StatusDot,
+  Tabs,
+  Textarea,
+  type StatusTone,
+} from '../ui';
+
+export const PROVIDER_SECRET_KEYS = [
+  'CLAUDE_CODE_OAUTH_TOKEN',
+  'ANTHROPIC_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_APPLICATION_CREDENTIALS_JSON',
+  'GOOGLE_CLOUD_QUOTA_PROJECT',
+  'GOOGLE_CLOUD_LOCATION',
+  'OPENAI_API_KEY',
+  'GITHUB_TOKEN',
+] as const;
+
+export const PROVIDER_SECRET_KEY_SET = new Set<string>(PROVIDER_SECRET_KEYS);
+
+export const PROVIDER_KEY_OWNER: Record<string, string> = {
+  CLAUDE_CODE_OAUTH_TOKEN: 'Claude Code',
+  ANTHROPIC_API_KEY: 'Claude Code',
+  GEMINI_API_KEY: 'Google Antigravity',
+  GOOGLE_APPLICATION_CREDENTIALS_JSON: 'Google Antigravity',
+  GOOGLE_CLOUD_QUOTA_PROJECT: 'Google Antigravity',
+  GOOGLE_CLOUD_LOCATION: 'Google Antigravity',
+  OPENAI_API_KEY: 'OpenAI Codex',
+  GITHUB_TOKEN: 'GitHub',
+};
+
+// GOOGLE_APPLICATION_CREDENTIALS_JSON is intentionally excluded so JSON newlines/structure stay intact.
+export const SINGLE_TOKEN_PROVIDER_KEYS = new Set<string>([
+  'CLAUDE_CODE_OAUTH_TOKEN',
+  'ANTHROPIC_API_KEY',
+  'OPENAI_API_KEY',
+  'GEMINI_API_KEY',
+  'GITHUB_TOKEN',
+  'GIT_TOKEN',
+]);
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Normalizes single-token provider credentials copied from terminals:
+ * strips optional leading `export KEY=` / `KEY=`, matching surrounding quotes,
+ * and whitespace or line-wraps.
+ */
+export function sanitizeProviderToken(key: string, raw: string): string {
+  let val = raw.trim();
+  if (!val) return '';
+
+  const assignmentRe = new RegExp(`^(?:export\\s+)?${escapeRegExp(key)}\\s*=\\s*`, 'i');
+  val = val.replace(assignmentRe, '').trim();
+
+  if (
+    val.length >= 2 &&
+    ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))
+  ) {
+    val = val.slice(1, -1);
+  }
+
+  return val.replace(/\s+/g, '');
+}
+
+function validateGoogleAdcJson(
+  raw: string,
+): { ok: true; value: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Paste the Google Cloud ADC JSON before saving.' };
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return {
+        ok: false,
+        error: 'Credentials must be a valid JSON object (for example, authorized_user or service_account).',
+      };
+    }
+    return { ok: true, value: trimmed };
+  } catch {
+    return { ok: false, error: 'Invalid JSON syntax. Check the credentials file and try again.' };
+  }
+}
+
+type ProviderId = 'claude' | 'antigravity' | 'openai' | 'github';
+type ClaudeAuthMode = 'oauth' | 'api_key';
+type AntigravityAuthMode = 'gemini_api_key' | 'cloud_adc';
+
+export interface ProvidersTabProps {
+  secrets: SecretMeta[];
+  nowMs: number;
+  onCreateSecret: (req: CreateSecretRequest) => Promise<void>;
+  onDeleteSecret: (id: string) => Promise<void>;
+}
+
+const CLAUDE_SETUP_CMD = 'claude setup-token';
+
+const DRAWER_META: Record<ProviderId, { title: string; description: string }> = {
+  claude: {
+    title: 'Claude Code',
+    description: 'Choose between your Claude subscription or an Anthropic API key.',
+  },
+  antigravity: {
+    title: 'Google Antigravity',
+    description: 'Optional headless credentials for automated sessions.',
+  },
+  openai: {
+    title: 'OpenAI Codex',
+    description: 'Connect an OpenAI API key for Codex sessions.',
+  },
+  github: {
+    title: 'GitHub',
+    description: 'Connect a personal access token with repo scope.',
+  },
+};
+
+export function ProvidersTab({
+  secrets,
+  nowMs,
+  onCreateSecret,
+  onDeleteSecret,
+}: ProvidersTabProps) {
+  const [activeProvider, setActiveProvider] = useState<ProviderId | null>(null);
+  const [claudeMode, setClaudeMode] = useState<ClaudeAuthMode>('oauth');
+  const [antigravityMode, setAntigravityMode] = useState<AntigravityAuthMode>('gemini_api_key');
+
+  const [tokenInput, setTokenInput] = useState('');
+  const [showToken, setShowToken] = useState(false);
+
+  const [adcJsonInput, setAdcJsonInput] = useState('');
+  const [adcQuotaProjectInput, setAdcQuotaProjectInput] = useState('');
+  const [adcLocationInput, setAdcLocationInput] = useState('');
+
+  const [busyAction, setBusyAction] = useState<'save' | 'remove' | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const providerSecrets = useMemo(() => {
+    const map: Partial<Record<(typeof PROVIDER_SECRET_KEYS)[number], SecretMeta>> = {};
+    for (const sec of secrets) {
+      if (sec.scope === 'global' && PROVIDER_SECRET_KEY_SET.has(sec.key)) {
+        map[sec.key as (typeof PROVIDER_SECRET_KEYS)[number]] = sec;
+      }
+    }
+    return {
+      claudeOAuth: map.CLAUDE_CODE_OAUTH_TOKEN,
+      anthropicApiKey: map.ANTHROPIC_API_KEY,
+      geminiApiKey: map.GEMINI_API_KEY,
+      googleAdcJson: map.GOOGLE_APPLICATION_CREDENTIALS_JSON,
+      googleQuotaProject: map.GOOGLE_CLOUD_QUOTA_PROJECT,
+      googleCloudLocation: map.GOOGLE_CLOUD_LOCATION,
+      openaiApiKey: map.OPENAI_API_KEY,
+      githubToken: map.GITHUB_TOKEN,
+    };
+  }, [secrets]);
+
+  const resetFormFields = () => {
+    setTokenInput('');
+    setShowToken(false);
+    setAdcJsonInput('');
+    setAdcQuotaProjectInput('');
+    setAdcLocationInput('');
+    setError(null);
+    setNotice(null);
+  };
+
+  const openProvider = (id: ProviderId) => {
+    resetFormFields();
+    if (id === 'claude') {
+      setClaudeMode(
+        !providerSecrets.claudeOAuth && providerSecrets.anthropicApiKey ? 'api_key' : 'oauth',
+      );
+    } else if (id === 'antigravity') {
+      setAntigravityMode(
+        !providerSecrets.geminiApiKey && providerSecrets.googleAdcJson
+          ? 'cloud_adc'
+          : 'gemini_api_key',
+      );
+    }
+    setActiveProvider(id);
+  };
+
+  const closeDrawer = () => {
+    if (busyAction !== null) return;
+    setActiveProvider(null);
+    resetFormFields();
+  };
+
+  const clearTransientInputs = () => {
+    setTokenInput('');
+    setShowToken(false);
+    setError(null);
+    setNotice(null);
+  };
+
+  const saveSingleToken = async (key: string, successText: string) => {
+    const clean = sanitizeProviderToken(key, tokenInput);
+    if (!clean) {
+      setError('Enter a valid token or key before saving.');
+      return;
+    }
+    setBusyAction('save');
+    setError(null);
+    setNotice(null);
+    try {
+      await onCreateSecret({ scope: 'global', key, value: clean });
+      setTokenInput('');
+      setShowToken(false);
+      setNotice(successText);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save credential.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const removeSecrets = async (targets: Array<SecretMeta | undefined>, successText: string) => {
+    const existing = targets.filter((s): s is SecretMeta => Boolean(s));
+    if (existing.length === 0) return;
+    setBusyAction('remove');
+    setError(null);
+    setNotice(null);
+    try {
+      for (const sec of existing) {
+        await onDeleteSecret(sec.id);
+      }
+      setNotice(successText);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to remove credential.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSaveAdc = async (e: FormEvent) => {
+    e.preventDefault();
+    const rawJson = adcJsonInput.trim();
+    const quotaProject = adcQuotaProjectInput.trim();
+    const location = adcLocationInput.trim();
+
+    let validatedJson: string | null = null;
+    if (rawJson) {
+      const check = validateGoogleAdcJson(rawJson);
+      if (!check.ok) {
+        setError(check.error);
+        return;
+      }
+      validatedJson = check.value;
+    } else if (!providerSecrets.googleAdcJson) {
+      setError('Paste the Google Cloud ADC JSON before saving.');
+      return;
+    } else if (!quotaProject && !location) {
+      setError('Paste a new JSON file or fill in an optional field to update.');
+      return;
+    }
+
+    setBusyAction('save');
+    setError(null);
+    setNotice(null);
+    try {
+      if (validatedJson) {
+        await onCreateSecret({
+          scope: 'global',
+          key: 'GOOGLE_APPLICATION_CREDENTIALS_JSON',
+          value: validatedJson,
+        });
+      }
+      if (quotaProject) {
+        await onCreateSecret({
+          scope: 'global',
+          key: 'GOOGLE_CLOUD_QUOTA_PROJECT',
+          value: quotaProject,
+        });
+      }
+      if (location) {
+        await onCreateSecret({
+          scope: 'global',
+          key: 'GOOGLE_CLOUD_LOCATION',
+          value: location,
+        });
+      }
+      setAdcJsonInput('');
+      setAdcQuotaProjectInput('');
+      setAdcLocationInput('');
+      setNotice('Google Cloud ADC credentials saved.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save Google Cloud ADC credentials.');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const rows: Array<{
+    id: ProviderId;
+    name: string;
+    description: string;
+    icon: ReactNode;
+    statusTone: StatusTone;
+    statusText: string;
+  }> = [
+    {
+      id: 'claude',
+      name: 'Claude Code',
+      description: 'Anthropic coding agent',
+      icon: <Terminal className="h-4 w-4" />,
+      statusTone:
+        providerSecrets.claudeOAuth || providerSecrets.anthropicApiKey ? 'success' : 'neutral',
+      statusText: providerSecrets.claudeOAuth
+        ? 'Connected · Subscription'
+        : providerSecrets.anthropicApiKey
+          ? 'Connected · API Key'
+          : 'Not configured',
+    },
+    {
+      id: 'antigravity',
+      name: 'Google Antigravity',
+      description: 'Google coding agent',
+      icon: <Sparkles className="h-4 w-4" />,
+      statusTone:
+        providerSecrets.geminiApiKey || providerSecrets.googleAdcJson ? 'success' : 'info',
+      statusText: providerSecrets.geminiApiKey
+        ? 'Connected · Gemini API'
+        : providerSecrets.googleAdcJson
+          ? 'Connected · Cloud ADC'
+          : 'Sign in per session',
+    },
+    {
+      id: 'openai',
+      name: 'OpenAI Codex',
+      description: 'OpenAI coding agent',
+      icon: <Cpu className="h-4 w-4" />,
+      statusTone: providerSecrets.openaiApiKey ? 'success' : 'neutral',
+      statusText: providerSecrets.openaiApiKey ? 'Connected' : 'Not configured',
+    },
+    {
+      id: 'github',
+      name: 'GitHub',
+      description: 'Clone private repositories and open pull requests',
+      icon: <Github className="h-4 w-4" />,
+      statusTone: providerSecrets.githubToken ? 'success' : 'neutral',
+      statusText: providerSecrets.githubToken ? 'Connected' : 'Not configured',
+    },
+  ];
+
+  const hasAdcConfig = Boolean(
+    providerSecrets.googleAdcJson ||
+      providerSecrets.googleQuotaProject ||
+      providerSecrets.googleCloudLocation,
+  );
+
+  const canSaveAdc =
+    busyAction === null &&
+    (Boolean(adcJsonInput.trim()) ||
+      (Boolean(providerSecrets.googleAdcJson) &&
+        (Boolean(adcQuotaProjectInput.trim()) || Boolean(adcLocationInput.trim()))));
+
+  const renderSavedBanner = (meta: SecretMeta | undefined, label: string) =>
+    meta ? (
+      <div className="flex items-center justify-between gap-2 rounded-lg border border-line-subtle bg-rail/60 px-3 py-2 text-[12px]">
+        <span className="inline-flex items-center gap-2 font-medium text-ink">
+          <StatusDot tone="success" size="sm" />
+          {label}
+        </span>
+        <span className="font-mono text-[11px] text-ink-muted tabular-nums">
+          Updated {formatRelativeTime(meta.updated_at, nowMs)}
+        </span>
+      </div>
+    ) : null;
+
+  const renderSingleTokenForm = (opts: {
+    inputId: string;
+    secretKey: string;
+    existing: SecretMeta | undefined;
+    savedLabel: string;
+    fieldLabel: string;
+    placeholder: string;
+    hint?: ReactNode;
+    beforeField?: ReactNode;
+    saveSuccessText: string;
+    removeSuccessText: string;
+    noun: 'token' | 'key';
+  }) => (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        void saveSingleToken(opts.secretKey, opts.saveSuccessText);
+      }}
+      className="space-y-4"
+    >
+      {renderSavedBanner(opts.existing, opts.savedLabel)}
+      {opts.beforeField}
+
+      <Field label={opts.fieldLabel} htmlFor={opts.inputId} hint={opts.hint}>
+        <div className="relative">
+          <Input
+            id={opts.inputId}
+            type={showToken ? 'text' : 'password'}
+            mono
+            value={tokenInput}
+            onChange={(e) => {
+              setTokenInput(e.target.value);
+              if (error) setError(null);
+            }}
+            placeholder={opts.placeholder}
+            autoComplete="off"
+            spellCheck={false}
+            className="pr-9"
+          />
+          <button
+            type="button"
+            onClick={() => setShowToken((v) => !v)}
+            className="absolute inset-y-0 right-1.5 my-auto flex h-7 w-7 items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-elevated hover:text-ink cursor-pointer"
+            aria-label={showToken ? 'Hide value' : 'Show value'}
+          >
+            {showToken ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+          </button>
+        </div>
+      </Field>
+
+      <div className="flex items-center justify-between gap-2 pt-2">
+        {opts.existing ? (
+          <Button
+            variant="danger"
+            size="sm"
+            loading={busyAction === 'remove'}
+            disabled={busyAction !== null}
+            icon={<Trash2 className="h-3.5 w-3.5" />}
+            onClick={() => void removeSecrets([opts.existing], opts.removeSuccessText)}
+          >
+            Remove
+          </Button>
+        ) : (
+          <span />
+        )}
+        <Button
+          type="submit"
+          variant="primary"
+          size="sm"
+          loading={busyAction === 'save'}
+          disabled={busyAction !== null || !tokenInput.trim()}
+        >
+          {opts.existing ? `Update ${opts.noun}` : `Save ${opts.noun}`}
+        </Button>
+      </div>
+    </form>
+  );
+
+  return (
+    <div className="space-y-4">
+      <div>
+        <h2 className="text-[14.5px] font-semibold tracking-tight text-ink">
+          Agents & Providers
+        </h2>
+        <p className="mt-0.5 text-[12.5px] text-ink-secondary">
+          Configure credentials shared across sessions. Stored values are encrypted and never shown again.
+        </p>
+      </div>
+
+      <div className="overflow-hidden rounded-xl border border-line bg-surface divide-y divide-line-subtle">
+        {rows.map((row) => (
+          <div
+            key={row.id}
+            className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5 transition-colors hover:bg-elevated/35"
+          >
+            <div className="flex min-w-0 items-center gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-line bg-rail text-ink-secondary">
+                {row.icon}
+              </div>
+              <div className="min-w-0">
+                <div className="text-[13.5px] font-medium text-ink">{row.name}</div>
+                <div className="truncate text-[12px] text-ink-secondary">{row.description}</div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-4">
+              <div className="flex items-center gap-2 text-[12.5px]">
+                <StatusDot tone={row.statusTone} size="sm" />
+                <span
+                  className={
+                    row.statusTone === 'success' ? 'font-medium text-ink' : 'text-ink-secondary'
+                  }
+                >
+                  {row.statusText}
+                </span>
+              </div>
+              <Button variant="secondary" size="sm" onClick={() => openProvider(row.id)}>
+                Configure
+              </Button>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <Drawer
+        open={activeProvider !== null}
+        onClose={closeDrawer}
+        size="md"
+        title={activeProvider ? DRAWER_META[activeProvider].title : undefined}
+        description={activeProvider ? DRAWER_META[activeProvider].description : undefined}
+      >
+        {activeProvider && (
+          <div className="space-y-4">
+            {error && (
+              <div className="rounded-lg border border-status-danger/30 bg-status-danger-soft px-3 py-2 text-[12.5px] text-status-danger">
+                {error}
+              </div>
+            )}
+
+            {notice && (
+              <div className="flex items-center gap-2 rounded-lg border border-status-success/30 bg-status-success-soft px-3 py-2 text-[12.5px] text-status-success">
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <span>{notice}</span>
+              </div>
+            )}
+
+            {activeProvider === 'claude' && (
+              <div className="space-y-4">
+                <Tabs
+                  variant="segmented"
+                  size="sm"
+                  ariaLabel="Claude Code authentication method"
+                  value={claudeMode}
+                  onChange={(next) => {
+                    setClaudeMode(next);
+                    clearTransientInputs();
+                  }}
+                  items={[
+                    { id: 'oauth', label: 'Subscription (OAuth)' },
+                    { id: 'api_key', label: 'API Key' },
+                  ]}
+                />
+
+                {claudeMode === 'oauth'
+                  ? renderSingleTokenForm({
+                      inputId: 'claude-oauth-token',
+                      secretKey: 'CLAUDE_CODE_OAUTH_TOKEN',
+                      existing: providerSecrets.claudeOAuth,
+                      savedLabel: 'Subscription token saved',
+                      fieldLabel: 'OAuth token',
+                      placeholder: 'sk-ant-oat01-...',
+                      hint: 'Accepts the raw token or a copied export line.',
+                      beforeField: (
+                        <div className="flex items-center justify-between gap-2 rounded-lg border border-line-subtle bg-rail px-3 py-2">
+                          <span className="text-[12px] text-ink-secondary">
+                            Run{' '}
+                            <code className="rounded bg-elevated px-1.5 py-0.5 font-mono text-[11.5px] text-ink">
+                              {CLAUDE_SETUP_CMD}
+                            </code>{' '}
+                            and paste the token below.
+                          </span>
+                          <CopyButton value={CLAUDE_SETUP_CMD} size="xs" variant="ghost" />
+                        </div>
+                      ),
+                      saveSuccessText: 'Claude Code subscription token saved.',
+                      removeSuccessText: 'Subscription token removed.',
+                      noun: 'token',
+                    })
+                  : renderSingleTokenForm({
+                      inputId: 'claude-api-key',
+                      secretKey: 'ANTHROPIC_API_KEY',
+                      existing: providerSecrets.anthropicApiKey,
+                      savedLabel: 'Anthropic API key saved',
+                      fieldLabel: 'Anthropic API key',
+                      placeholder: 'sk-ant-api03-...',
+                      hint: 'Used when no subscription token is configured.',
+                      saveSuccessText: 'Anthropic API key saved.',
+                      removeSuccessText: 'Anthropic API key removed.',
+                      noun: 'key',
+                    })}
+              </div>
+            )}
+
+            {activeProvider === 'antigravity' && (
+              <div className="space-y-4">
+                <p className="rounded-lg border border-line-subtle bg-rail/60 px-3.5 py-2.5 text-[12.5px] leading-relaxed text-ink-secondary">
+                  Personal Google accounts sign in directly inside each session — no key required.
+                </p>
+
+                <Tabs
+                  variant="segmented"
+                  size="sm"
+                  ariaLabel="Google Antigravity headless authentication"
+                  value={antigravityMode}
+                  onChange={(next) => {
+                    setAntigravityMode(next);
+                    clearTransientInputs();
+                  }}
+                  items={[
+                    { id: 'gemini_api_key', label: 'Gemini API Key' },
+                    { id: 'cloud_adc', label: 'Google Cloud ADC' },
+                  ]}
+                />
+
+                {antigravityMode === 'gemini_api_key' ? (
+                  renderSingleTokenForm({
+                    inputId: 'gemini-api-key',
+                    secretKey: 'GEMINI_API_KEY',
+                    existing: providerSecrets.geminiApiKey,
+                    savedLabel: 'Gemini API key saved',
+                    fieldLabel: 'Gemini API key',
+                    placeholder: 'AIza...',
+                    hint: 'Enables headless authentication without interactive sign-in.',
+                    saveSuccessText: 'Gemini API key saved.',
+                    removeSuccessText: 'Gemini API key removed.',
+                    noun: 'key',
+                  })
+                ) : (
+                  <form onSubmit={(e) => void handleSaveAdc(e)} className="space-y-4">
+                    {renderSavedBanner(
+                      providerSecrets.googleAdcJson,
+                      'Google Cloud ADC JSON saved',
+                    )}
+
+                    <Field
+                      label="Application Default Credentials (JSON)"
+                      htmlFor="google-adc-json"
+                      hint="Paste a valid authorized_user or service_account JSON file."
+                    >
+                      <Textarea
+                        id="google-adc-json"
+                        mono
+                        rows={6}
+                        value={adcJsonInput}
+                        onChange={(e) => {
+                          setAdcJsonInput(e.target.value);
+                          if (error) setError(null);
+                        }}
+                        placeholder={'{\n  "type": "authorized_user",\n  "client_id": "..."\n}'}
+                        spellCheck={false}
+                      />
+                    </Field>
+
+                    <Disclosure
+                      title="Project & location overrides"
+                      summary={
+                        providerSecrets.googleQuotaProject || providerSecrets.googleCloudLocation
+                          ? 'Configured'
+                          : 'Optional'
+                      }
+                      defaultOpen={Boolean(
+                        providerSecrets.googleQuotaProject || providerSecrets.googleCloudLocation,
+                      )}
+                      variant="subtle"
+                    >
+                      <div className="space-y-3">
+                        <Field
+                          label="Quota project"
+                          htmlFor="google-quota-project"
+                          labelRight={
+                            providerSecrets.googleQuotaProject ? (
+                              <Badge size="sm" tone="success">
+                                Saved
+                              </Badge>
+                            ) : undefined
+                          }
+                        >
+                          <Input
+                            id="google-quota-project"
+                            mono
+                            value={adcQuotaProjectInput}
+                            onChange={(e) => setAdcQuotaProjectInput(e.target.value)}
+                            placeholder="my-gcp-project"
+                            spellCheck={false}
+                          />
+                        </Field>
+
+                        <Field
+                          label="Cloud location"
+                          htmlFor="google-cloud-location"
+                          labelRight={
+                            providerSecrets.googleCloudLocation ? (
+                              <Badge size="sm" tone="success">
+                                Saved
+                              </Badge>
+                            ) : undefined
+                          }
+                        >
+                          <Input
+                            id="google-cloud-location"
+                            mono
+                            value={adcLocationInput}
+                            onChange={(e) => setAdcLocationInput(e.target.value)}
+                            placeholder="us-central1"
+                            spellCheck={false}
+                          />
+                        </Field>
+                      </div>
+                    </Disclosure>
+
+                    <div className="flex items-center justify-between gap-2 pt-2">
+                      {hasAdcConfig ? (
+                        <Button
+                          variant="danger"
+                          size="sm"
+                          loading={busyAction === 'remove'}
+                          disabled={busyAction !== null}
+                          icon={<Trash2 className="h-3.5 w-3.5" />}
+                          onClick={() =>
+                            void removeSecrets(
+                              [
+                                providerSecrets.googleAdcJson,
+                                providerSecrets.googleQuotaProject,
+                                providerSecrets.googleCloudLocation,
+                              ],
+                              'Google Cloud ADC credentials removed.',
+                            )
+                          }
+                        >
+                          Remove
+                        </Button>
+                      ) : (
+                        <span />
+                      )}
+                      <Button
+                        type="submit"
+                        variant="primary"
+                        size="sm"
+                        loading={busyAction === 'save'}
+                        disabled={!canSaveAdc}
+                      >
+                        {providerSecrets.googleAdcJson ? 'Update credentials' : 'Save credentials'}
+                      </Button>
+                    </div>
+                  </form>
+                )}
+              </div>
+            )}
+
+            {activeProvider === 'openai' &&
+              renderSingleTokenForm({
+                inputId: 'openai-api-key',
+                secretKey: 'OPENAI_API_KEY',
+                existing: providerSecrets.openaiApiKey,
+                savedLabel: 'OpenAI API key saved',
+                fieldLabel: 'OpenAI API key',
+                placeholder: 'sk-proj-...',
+                hint: 'Used for Codex sessions across your workspace.',
+                saveSuccessText: 'OpenAI API key saved.',
+                removeSuccessText: 'OpenAI API key removed.',
+                noun: 'key',
+              })}
+
+            {activeProvider === 'github' &&
+              renderSingleTokenForm({
+                inputId: 'github-token',
+                secretKey: 'GITHUB_TOKEN',
+                existing: providerSecrets.githubToken,
+                savedLabel: 'GitHub token saved',
+                fieldLabel: 'Personal access token',
+                placeholder: 'ghp_... or github_pat_...',
+                hint: 'Requires repo scope to clone private repositories and open pull requests.',
+                saveSuccessText: 'GitHub token saved.',
+                removeSuccessText: 'GitHub token removed.',
+                noun: 'token',
+              })}
+          </div>
+        )}
+      </Drawer>
+    </div>
+  );
+}

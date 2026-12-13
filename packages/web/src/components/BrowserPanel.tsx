@@ -6,7 +6,6 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import {
-  Eye,
   Hand,
   Loader2,
   Maximize2,
@@ -19,23 +18,25 @@ import {
 } from 'lucide-react';
 import type RFB from '@novnc/novnc';
 import { buildVncWsUrl } from '../lib/api';
+import { useTheme } from '../lib/theme';
 import type { SessionState } from '../types/api';
+import { Button, StatusDot, type StatusTone } from './ui';
 
-type VncStatus = 'idle' | 'connecting' | 'connected' | 'disconnected' | 'error';
-type VmPhase = 'booting' | 'live' | 'hibernated' | 'inactive';
+type DisplayStatus = 'idle' | 'connecting' | 'connected' | 'disconnected' | 'error';
+type DisplayPhase = 'booting' | 'live' | 'paused' | 'inactive';
 
 const RETRY_DELAYS_MS = [2000, 3000, 5000, 5000, 5000, 5000, 5000, 5000] as const;
 const MAX_AUTO_RETRIES = RETRY_DELAYS_MS.length;
 
-const VM_BOOTING_STATES = new Set<string>(['queued', 'provisioning']);
-const VM_UNAVAILABLE_STATES = new Set<string>([
+const BOOTING_STATES = new Set<string>(['queued', 'provisioning']);
+const UNAVAILABLE_STATES = new Set<string>([
   'hibernated',
   'stopped',
   'completed',
   'failed',
   'destroyed',
 ]);
-const VM_LIVE_STATES = new Set<string>([
+const LIVE_STATES = new Set<string>([
   'running',
   'needs_human',
   'waiting_human',
@@ -43,12 +44,12 @@ const VM_LIVE_STATES = new Set<string>([
   'ready_for_review',
 ]);
 
-function getVmPhase(state?: SessionState | string): VmPhase {
+function getDisplayPhase(state?: SessionState | string): DisplayPhase {
   if (!state) return 'live';
-  if (state === 'hibernated') return 'hibernated';
-  if (VM_BOOTING_STATES.has(state)) return 'booting';
-  if (VM_UNAVAILABLE_STATES.has(state)) return 'inactive';
-  if (VM_LIVE_STATES.has(state)) return 'live';
+  if (state === 'hibernated') return 'paused';
+  if (BOOTING_STATES.has(state)) return 'booting';
+  if (UNAVAILABLE_STATES.has(state)) return 'inactive';
+  if (LIVE_STATES.has(state)) return 'live';
   return 'live';
 }
 
@@ -73,15 +74,19 @@ export function BrowserPanel({
   onResumeSession,
   resuming = false,
 }: BrowserPanelProps) {
-  const vmPhase = getVmPhase(sessionState);
-  const isVmLive = vmPhase === 'live';
+  const { theme } = useTheme();
+  const themeRef = useRef(theme);
+  themeRef.current = theme;
+
+  const phase = getDisplayPhase(sessionState);
+  const isLive = phase === 'live';
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const rfbRef = useRef<RFB | null>(null);
   const takeoverRef = useRef(takeoverActive);
   const activeRef = useRef(active);
-  const isVmLiveRef = useRef(isVmLive);
-  const statusRef = useRef<VncStatus>('idle');
+  const isLiveRef = useRef(isLive);
+  const statusRef = useRef<DisplayStatus>('idle');
   const togglingTakeoverRef = useRef(false);
   const retryTimerRef = useRef<number | null>(null);
   const retryCountRef = useRef(0);
@@ -91,7 +96,7 @@ export function BrowserPanel({
     sessionState,
   });
 
-  const [status, setStatus] = useState<VncStatus>('idle');
+  const [status, setStatus] = useState<DisplayStatus>('idle');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [autoRetryPending, setAutoRetryPending] = useState(false);
   const [retryAttempt, setRetryAttempt] = useState(0);
@@ -102,10 +107,10 @@ export function BrowserPanel({
 
   takeoverRef.current = takeoverActive;
   activeRef.current = active;
-  isVmLiveRef.current = isVmLive;
+  isLiveRef.current = isLive;
   scaleViewportRef.current = scaleViewport;
 
-  const updateStatus = useCallback((next: VncStatus) => {
+  const updateStatus = useCallback((next: DisplayStatus) => {
     statusRef.current = next;
     setStatus(next);
   }, []);
@@ -118,7 +123,14 @@ export function BrowserPanel({
     setAutoRetryPending(false);
   }, []);
 
-  // Keep viewOnly synchronized dynamically without reconnecting VNC
+  // Sync canvas background with active theme
+  useEffect(() => {
+    if (rfbRef.current) {
+      rfbRef.current.background = theme === 'light' ? '#FAFAFA' : '#0D0E11';
+    }
+  }, [theme]);
+
+  // Keep viewOnly synchronized dynamically without reconnecting
   useEffect(() => {
     const rfb = rfbRef.current;
     if (!rfb) return;
@@ -140,20 +152,19 @@ export function BrowserPanel({
   }, [scaleViewport]);
 
   // Trigger reconnect when sessionState changes between live states while disconnected/errored
-  // (Non-live -> live transitions already trigger the main connection effect via isVmLive.)
   useEffect(() => {
     const prev = prevSessionRef.current;
     prevSessionRef.current = { sessionId, sessionState };
 
     const sameSession = prev.sessionId === sessionId;
     const stateChanged = prev.sessionState !== sessionState;
-    const wasAlreadyLive = getVmPhase(prev.sessionState) === 'live';
+    const wasAlreadyLive = getDisplayPhase(prev.sessionState) === 'live';
 
     if (
       sameSession &&
       stateChanged &&
       wasAlreadyLive &&
-      isVmLive &&
+      isLive &&
       active &&
       statusRef.current !== 'connected' &&
       statusRef.current !== 'connecting'
@@ -163,11 +174,11 @@ export function BrowserPanel({
       setRetryAttempt(0);
       setConnectAttempt((n) => n + 1);
     }
-  }, [sessionId, sessionState, isVmLive, active, clearRetryTimer]);
+  }, [sessionId, sessionState, isLive, active, clearRetryTimer]);
 
-  // Lazy-connect RFB only while Browser tab is active and VM is in a live state
+  // Lazy-connect remote display only while Browser tab is active and session is live
   useEffect(() => {
-    const connectionKey = `${sessionId}:${active ? '1' : '0'}:${isVmLive ? '1' : '0'}`;
+    const connectionKey = `${sessionId}:${active ? '1' : '0'}:${isLive ? '1' : '0'}`;
     if (lastConnectionKeyRef.current !== connectionKey) {
       lastConnectionKeyRef.current = connectionKey;
       retryCountRef.current = 0;
@@ -176,7 +187,7 @@ export function BrowserPanel({
 
     clearRetryTimer();
 
-    if (!active || !isVmLive) {
+    if (!active || !isLive) {
       if (rfbRef.current) {
         try {
           rfbRef.current.disconnect();
@@ -206,7 +217,7 @@ export function BrowserPanel({
       if (cancelled || handledFailureForAttempt) return;
       handledFailureForAttempt = true;
 
-      if (!activeRef.current || !isVmLiveRef.current) {
+      if (!activeRef.current || !isLiveRef.current) {
         updateStatus('idle');
         setErrorMessage(null);
         return;
@@ -228,7 +239,7 @@ export function BrowserPanel({
         }
         retryTimerRef.current = window.setTimeout(() => {
           retryTimerRef.current = null;
-          if (cancelled || !activeRef.current || !isVmLiveRef.current) return;
+          if (cancelled || !activeRef.current || !isLiveRef.current) return;
           setAutoRetryPending(false);
           setConnectAttempt((n) => n + 1);
         }, delayMs);
@@ -239,7 +250,7 @@ export function BrowserPanel({
       }
     };
 
-    const startVnc = async () => {
+    const startDisplay = async () => {
       try {
         const mod = await import('@novnc/novnc');
         const RFBClass = mod.default;
@@ -258,7 +269,7 @@ export function BrowserPanel({
         rfb.resizeSession = false;
         rfb.showDotCursor = true;
         rfb.focusOnClick = true;
-        rfb.background = '#09090b';
+        rfb.background = themeRef.current === 'light' ? '#FAFAFA' : '#0D0E11';
 
         rfb.addEventListener('connect', () => {
           if (cancelled) return;
@@ -280,29 +291,25 @@ export function BrowserPanel({
           } else {
             scheduleAutoRetry(
               'error',
-              'Conexão VNC encerrada (verifique se x11vnc/Xvfb está ativo na VM).',
+              'The browser display disconnected unexpectedly. Click Retry to reconnect.',
             );
           }
         });
 
-        rfb.addEventListener('securityfailure', (ev: Event) => {
+        rfb.addEventListener('securityfailure', () => {
           if (cancelled) return;
-          const custom = ev as CustomEvent<{ reason?: string }>;
-          scheduleAutoRetry('error', custom.detail?.reason || 'Falha de segurança no handshake RFB.');
+          scheduleAutoRetry('error', 'Unable to authenticate with the virtual display.');
         });
 
         instance = rfb;
         rfbRef.current = rfb;
-      } catch (err) {
+      } catch {
         if (cancelled) return;
-        scheduleAutoRetry(
-          'error',
-          err instanceof Error ? err.message : 'Falha ao inicializar noVNC',
-        );
+        scheduleAutoRetry('error', 'Unable to initialize the live browser view.');
       }
     };
 
-    void startVnc();
+    void startDisplay();
 
     return () => {
       cancelled = true;
@@ -318,10 +325,10 @@ export function BrowserPanel({
         rfbRef.current = null;
       }
     };
-  }, [active, sessionId, isVmLive, connectAttempt, clearRetryTimer, updateStatus]);
+  }, [active, sessionId, isLive, connectAttempt, clearRetryTimer, updateStatus]);
 
   const handleReconnect = useCallback(() => {
-    if (!isVmLiveRef.current) return;
+    if (!isLiveRef.current) return;
     clearRetryTimer();
     retryCountRef.current = 0;
     setRetryAttempt(0);
@@ -346,11 +353,10 @@ export function BrowserPanel({
     }
   }, [onToggleTakeover]);
 
-  // Use capture phase because noVNC's canvas mouse handlers call stopPropagation()
-  // and activate an overlay mouse-capture element that suppresses bubble click events.
+  // Capture-phase pointer handler enables click-to-takeover over the canvas
   const handleStagePointerDownCapture = useCallback(
     (e: ReactPointerEvent<HTMLDivElement>) => {
-      if (statusRef.current !== 'connected' || !isVmLiveRef.current) {
+      if (statusRef.current !== 'connected' || !isLiveRef.current) {
         return;
       }
       if (!takeoverRef.current) {
@@ -368,292 +374,262 @@ export function BrowserPanel({
   );
 
   const handleStageClickCapture = useCallback(() => {
-    if (statusRef.current === 'connected' && isVmLiveRef.current && takeoverRef.current) {
+    if (statusRef.current === 'connected' && isLiveRef.current && takeoverRef.current) {
       rfbRef.current?.focus({ preventScroll: true });
     }
   }, []);
 
-  // Derive toolbar connection pill appearance & label cleanly from vmPhase + VNC status
-  const isConnectingOrRetrying = isVmLive && (status === 'connecting' || autoRetryPending);
-  let pillToneClass = 'border-zinc-700 bg-zinc-900 text-zinc-400';
-  let pillDotClass = 'bg-zinc-500';
-  let pillLabel = 'Desconectado';
+  const isConnectingOrRetrying = isLive && (status === 'connecting' || autoRetryPending);
 
-  if (vmPhase === 'booting') {
-    pillToneClass = 'border-indigo-500/35 bg-indigo-500/10 text-indigo-300';
-    pillDotClass = 'animate-pulse bg-indigo-400';
-    pillLabel = 'Provisionando VM…';
-  } else if (vmPhase === 'hibernated') {
-    pillToneClass = 'border-indigo-500/30 bg-indigo-500/10 text-indigo-300';
-    pillDotClass = 'bg-indigo-400';
-    pillLabel = 'VM Hibernada';
-  } else if (vmPhase === 'inactive') {
-    pillToneClass = 'border-zinc-700 bg-zinc-900 text-zinc-400';
-    pillDotClass = 'bg-zinc-500';
-    pillLabel = 'Display Encerrado';
+  let statusTone: StatusTone = 'neutral';
+  let statusLabel = 'Disconnected';
+
+  if (phase === 'booting') {
+    statusTone = 'info';
+    statusLabel = 'Starting';
+  } else if (phase === 'paused') {
+    statusTone = 'paused';
+    statusLabel = 'Paused';
+  } else if (phase === 'inactive') {
+    statusTone = 'neutral';
+    statusLabel = 'Stopped';
   } else if (status === 'connected') {
-    pillToneClass = 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300';
-    pillDotClass = 'bg-emerald-400';
-    pillLabel = 'VNC Conectado';
+    statusTone = 'success';
+    statusLabel = 'Live';
   } else if (isConnectingOrRetrying) {
-    pillToneClass = 'border-sky-500/35 bg-sky-500/10 text-sky-300';
-    pillDotClass = 'animate-pulse bg-sky-400';
-    pillLabel = autoRetryPending
-      ? `Reconectando (${retryAttempt}/${MAX_AUTO_RETRIES})…`
-      : 'Conectando VNC…';
+    statusTone = 'info';
+    statusLabel = 'Connecting';
   } else if (status === 'error') {
-    pillToneClass = 'border-rose-500/35 bg-rose-500/10 text-rose-300';
-    pillDotClass = 'bg-rose-400';
-    pillLabel = 'Erro VNC';
+    statusTone = 'danger';
+    statusLabel = 'Unavailable';
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-zinc-950">
-      {/* Control Toolbar */}
+    <div className="flex h-full min-h-0 flex-col bg-canvas">
+      {/* Calm Control Toolbar */}
       <div
-        className={`flex flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2.5 transition ${
+        className={`flex h-10 shrink-0 items-center justify-between gap-2 border-b px-3.5 transition-colors ${
           takeoverActive
-            ? 'border-amber-500/45 bg-amber-500/10'
-            : 'border-zinc-800/80 bg-[#0c0d10]'
+            ? 'border-status-attention/35 bg-status-attention-soft'
+            : 'border-line-subtle bg-canvas'
         }`}
       >
-        <div className="flex items-center gap-2.5">
-          {/* Connection Status Pill */}
-          <span
-            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-medium ${pillToneClass}`}
-          >
-            <span className={`h-1.5 w-1.5 rounded-full ${pillDotClass}`} />
-            {pillLabel}
-          </span>
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex items-center gap-2 text-[12px]">
+            <StatusDot tone={statusTone} size="sm" />
+            <span className="font-medium text-ink">{statusLabel}</span>
+          </div>
 
-          {/* Mode indicator */}
-          <span
-            className={`hidden items-center gap-1 text-[11px] sm:inline-flex ${
-              takeoverActive ? 'font-medium text-amber-200' : 'text-zinc-400'
-            }`}
-          >
-            {takeoverActive ? (
-              <>
-                <Hand className="h-3.5 w-3.5 text-amber-400" />
-                Você está no controle (agente pausado)
-              </>
-            ) : (
-              <>
-                <Eye className="h-3.5 w-3.5 text-zinc-500" />
-                Somente leitura
-              </>
-            )}
-          </span>
+          {takeoverActive && (
+            <span className="hidden truncate text-[12px] font-medium text-status-attention sm:inline">
+              · You are in control
+            </span>
+          )}
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
+        <div className="flex items-center gap-1.5">
+          <Button
+            variant="ghost"
+            size="xs"
             onClick={() => setScaleViewport((v) => !v)}
-            className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-[11px] font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100"
-            title={scaleViewport ? 'Tamanho real 1:1' : 'Ajustar à janela'}
+            icon={
+              scaleViewport ? (
+                <Minimize2 className="h-3.5 w-3.5" />
+              ) : (
+                <Maximize2 className="h-3.5 w-3.5" />
+              )
+            }
+            title={scaleViewport ? 'Switch to 1:1 scale' : 'Fit to window'}
           >
-            {scaleViewport ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-            <span className="hidden sm:inline">{scaleViewport ? 'Ajustado' : '1:1'}</span>
-          </button>
+            {scaleViewport ? 'Fit' : '1:1'}
+          </Button>
 
-          <button
-            type="button"
+          <Button
+            variant="ghost"
+            size="xs"
             onClick={handleReconnect}
-            disabled={!isVmLive}
-            className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-zinc-100 disabled:cursor-not-allowed disabled:opacity-45"
+            disabled={!isLive}
+            icon={
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${isConnectingOrRetrying ? 'animate-spin' : ''}`}
+              />
+            }
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${isConnectingOrRetrying ? 'animate-spin' : ''}`} />
-            Reconectar
-          </button>
+            Reload
+          </Button>
 
-          {/* Prominent Takeover CTA */}
           <button
             type="button"
             onClick={() => void handleToggleTakeover()}
-            disabled={togglingTakeover || (!isVmLive && !takeoverActive)}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold shadow-sm transition disabled:cursor-not-allowed disabled:opacity-50 ${
+            disabled={togglingTakeover || (!isLive && !takeoverActive)}
+            className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-[11.5px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 disabled:pointer-events-none disabled:opacity-45 ${
               takeoverActive
-                ? 'bg-amber-400 text-zinc-950 hover:bg-amber-300'
-                : 'bg-emerald-500 text-zinc-950 hover:bg-emerald-400'
+                ? 'border-status-attention/45 bg-status-attention/15 text-status-attention hover:bg-status-attention/25'
+                : 'border-line bg-surface text-ink hover:border-line-strong hover:bg-elevated'
             }`}
           >
             {togglingTakeover ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              <Loader2 className="h-3 w-3 animate-spin" />
             ) : (
-              <Hand className="h-3.5 w-3.5" />
+              <Hand className="h-3 w-3" />
             )}
-            {takeoverActive ? 'Devolver Controle' : 'Assumir Controle'}
+            {takeoverActive ? 'Release control' : 'Take control'}
           </button>
         </div>
       </div>
 
-      {/* VNC Stage */}
-      <div className="relative flex-1 min-h-0 overflow-hidden bg-zinc-950">
+      {/* Display Stage */}
+      <div className="group/stage relative min-h-0 flex-1 overflow-hidden bg-canvas">
         <div
           ref={containerRef}
           onPointerDownCapture={handleStagePointerDownCapture}
           onClickCapture={handleStageClickCapture}
           className={`novnc-stage h-full w-full ${
             takeoverActive
-              ? 'ring-2 ring-inset ring-amber-400/50'
-              : status === 'connected' && isVmLive
+              ? 'ring-2 ring-inset ring-status-attention/50'
+              : status === 'connected' && isLive
                 ? 'cursor-pointer'
                 : ''
           }`}
         />
 
-        {/* Floating click-to-takeover hint pill in read-only mode */}
-        {status === 'connected' && !takeoverActive && isVmLive && (
-          <div className="pointer-events-none absolute inset-x-0 bottom-4 z-10 flex justify-center px-4">
-            <button
-              type="button"
-              onClick={() => void handleToggleTakeover()}
-              disabled={togglingTakeover}
-              className="pointer-events-auto inline-flex items-center gap-2 rounded-full border border-zinc-700/80 bg-zinc-900/90 px-3.5 py-1.5 text-xs font-medium text-zinc-200 shadow-lg backdrop-blur-md transition hover:border-emerald-500/60 hover:bg-zinc-900 hover:text-emerald-200 disabled:opacity-70"
-            >
+        {/* Quiet hover hint for click-to-takeover */}
+        {status === 'connected' && !takeoverActive && isLive && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-3.5 z-10 flex justify-center px-4 opacity-0 transition-opacity duration-150 group-hover/stage:opacity-100">
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface/90 px-3 py-1 text-[11.5px] font-medium text-ink-secondary shadow-popover backdrop-blur-sm">
               {togglingTakeover ? (
                 <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
-                  <span>Assumindo controle…</span>
+                  <Loader2 className="h-3 w-3 animate-spin text-ink" />
+                  <span>Taking control…</span>
                 </>
               ) : (
-                <>
-                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                  <span>Somente leitura · Clique na tela para assumir controle</span>
-                </>
+                <span>Click to interact</span>
               )}
-            </button>
+            </span>
           </div>
         )}
 
-        {/* VM Booting Overlay (queued / provisioning) */}
-        {vmPhase === 'booting' && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center bg-zinc-950/90 p-6 text-center backdrop-blur-xs">
-            <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-indigo-500/30 bg-indigo-500/10 text-indigo-300">
-              <Loader2 className="h-6 w-6 animate-spin" />
+        {/* Booting Overlay */}
+        {phase === 'booting' && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center bg-canvas/92 p-6 text-center backdrop-blur-xs">
+            <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-line bg-surface text-status-info">
+              <Loader2 className="h-5 w-5 animate-spin" />
             </div>
-            <h3 className="mt-3 text-sm font-semibold text-zinc-200">
-              Preparando display virtual
-            </h3>
-            <p className="mt-1 max-w-sm text-xs leading-relaxed text-zinc-400">
-              Provisionando VM e display virtual… conectará automaticamente
+            <h3 className="mt-3 text-[14px] font-semibold text-ink">Starting virtual display…</h3>
+            <p className="mt-1 max-w-xs text-[12.5px] leading-relaxed text-ink-secondary">
+              The live browser will connect automatically once the environment is ready.
             </p>
           </div>
         )}
 
-        {/* VM Hibernated Overlay */}
-        {vmPhase === 'hibernated' && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center bg-zinc-950/92 p-6 text-center">
-            <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-indigo-500/30 bg-indigo-500/10 text-indigo-300">
+        {/* Paused Overlay */}
+        {phase === 'paused' && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center bg-canvas/94 p-6 text-center">
+            <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-line bg-surface text-status-paused">
               <Moon className="h-5 w-5" />
             </div>
-            <h3 className="mt-3 text-sm font-semibold text-zinc-200">VM Hibernada</h3>
-            <p className="mt-1 max-w-sm text-xs leading-relaxed text-zinc-400">
-              VM hibernada — clique em Retomar para abrir o browser
+            <h3 className="mt-3 text-[14px] font-semibold text-ink">Session paused</h3>
+            <p className="mt-1 max-w-xs text-[12.5px] leading-relaxed text-ink-secondary">
+              Resume this session to reconnect to the live browser.
             </p>
             {onResumeSession && (
-              <button
-                type="button"
-                onClick={() => void onResumeSession()}
-                disabled={resuming}
-                className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-60"
-              >
-                {resuming ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Play className="h-3.5 w-3.5 fill-current" />
-                )}
-                Retomar
-              </button>
+              <div className="mt-4">
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={resuming}
+                  onClick={() => void onResumeSession()}
+                  icon={<Play className="h-3.5 w-3.5 fill-current" />}
+                >
+                  Resume
+                </Button>
+              </div>
             )}
           </div>
         )}
 
-        {/* VM Inactive / Finalized Overlay (stopped / completed / failed / destroyed) */}
-        {vmPhase === 'inactive' && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center bg-zinc-950/92 p-6 text-center">
-            <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900 text-zinc-400">
+        {/* Inactive / Finished Overlay */}
+        {phase === 'inactive' && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center bg-canvas/94 p-6 text-center">
+            <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-line bg-surface text-ink-secondary">
               <Monitor className="h-5 w-5" />
             </div>
-            <h3 className="mt-3 text-sm font-semibold text-zinc-200">
-              Display Virtual Encerrado
+            <h3 className="mt-3 text-[14px] font-semibold text-ink">
+              {canResume ? 'Session stopped' : 'Session ended'}
             </h3>
-            <p className="mt-1 max-w-sm text-xs leading-relaxed text-zinc-400">
+            <p className="mt-1 max-w-xs text-[12.5px] leading-relaxed text-ink-secondary">
               {canResume
-                ? 'VM encerrada — clique em Retomar VM para religar o display virtual'
-                : 'Sessão finalizada — display virtual encerrado'}
+                ? 'Resume this session to restart the browser environment.'
+                : 'The live browser display is no longer running.'}
             </p>
             {canResume && onResumeSession && (
-              <button
-                type="button"
-                onClick={() => void onResumeSession()}
-                disabled={resuming}
-                className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-60"
-              >
-                {resuming ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Play className="h-3.5 w-3.5 fill-current" />
-                )}
-                {sessionState === 'hibernated' ? 'Acordar' : 'Retomar VM'}
-              </button>
+              <div className="mt-4">
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={resuming}
+                  onClick={() => void onResumeSession()}
+                  icon={<Play className="h-3.5 w-3.5 fill-current" />}
+                >
+                  Resume
+                </Button>
+              </div>
             )}
           </div>
         )}
 
-        {/* Live VM Connecting / Auto-retrying Overlay */}
-        {isVmLive && (status === 'connecting' || autoRetryPending) && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center bg-zinc-950/85 p-6 text-center backdrop-blur-xs">
-            <Loader2 className="h-7 w-7 animate-spin text-emerald-400" />
-            <p className="mt-3 text-xs font-medium text-zinc-200">
+        {/* Connecting / Auto-retrying Overlay */}
+        {isLive && (status === 'connecting' || autoRetryPending) && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center bg-canvas/88 p-6 text-center backdrop-blur-xs">
+            <Loader2 className="h-6 w-6 animate-spin text-ink-secondary" />
+            <p className="mt-3 text-[13px] font-medium text-ink">
               {autoRetryPending
-                ? `Aguardando display virtual da VM… nova tentativa (${retryAttempt}/${MAX_AUTO_RETRIES})`
+                ? `Waiting for virtual display (${retryAttempt}/${MAX_AUTO_RETRIES})…`
                 : retryAttempt > 0
-                  ? `Reconectando ao display virtual da VM (${retryAttempt}/${MAX_AUTO_RETRIES})…`
-                  : 'Conectando ao display virtual da VM (Xvfb / VNC)…'}
-            </p>
-            <p className="mt-1 font-mono text-[10px] text-zinc-500">
-              /ws/sessions/{sessionId.slice(0, 8)}/vnc
+                  ? `Reconnecting to browser (${retryAttempt}/${MAX_AUTO_RETRIES})…`
+                  : 'Starting virtual display…'}
             </p>
             {autoRetryPending && (
-              <button
-                type="button"
-                onClick={handleReconnect}
-                className="mt-4 inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-emerald-500/50 hover:bg-zinc-800"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                Reconectar agora
-              </button>
+              <div className="mt-3.5">
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  onClick={handleReconnect}
+                  icon={<RefreshCw className="h-3 w-3" />}
+                >
+                  Retry now
+                </Button>
+              </div>
             )}
           </div>
         )}
 
-        {/* Live VM Disconnected / Error Overlay (after auto-retries exhausted) */}
-        {isVmLive && !autoRetryPending && (status === 'disconnected' || status === 'error') && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center bg-zinc-950/90 p-6 text-center">
-            <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-zinc-800 bg-zinc-900 text-zinc-400">
+        {/* Disconnected / Error Overlay */}
+        {isLive && !autoRetryPending && (status === 'disconnected' || status === 'error') && (
+          <div className="absolute inset-0 flex flex-col items-center justify-center bg-canvas/94 p-6 text-center">
+            <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-line bg-surface text-ink-secondary">
               {status === 'error' ? (
-                <WifiOff className="h-5 w-5 text-rose-400" />
+                <WifiOff className="h-5 w-5 text-status-danger" />
               ) : (
                 <Monitor className="h-5 w-5" />
               )}
             </div>
-            <h3 className="mt-3 text-sm font-semibold text-zinc-200">
-              {status === 'error' ? 'Stream do Browser Indisponível' : 'Sessão VNC Desconectada'}
+            <h3 className="mt-3 text-[14px] font-semibold text-ink">
+              Unable to connect to browser
             </h3>
-            <p className="mt-1 max-w-sm text-xs leading-relaxed text-zinc-400">
-              {errorMessage ||
-                'O stream noVNC só fica ativo quando a VM possui x11vnc na porta 5900.'}
+            <p className="mt-1 max-w-xs text-[12.5px] leading-relaxed text-ink-secondary">
+              {errorMessage || 'The virtual display is currently unreachable.'}
             </p>
-            <button
-              type="button"
-              onClick={handleReconnect}
-              className="mt-4 inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3.5 py-2 text-xs font-medium text-zinc-100 transition hover:border-emerald-500/50 hover:bg-zinc-800"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-              Tentar Reconectar
-            </button>
+            <div className="mt-4">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={handleReconnect}
+                icon={<RefreshCw className="h-3.5 w-3.5" />}
+              >
+                Retry
+              </Button>
+            </div>
           </div>
         )}
       </div>

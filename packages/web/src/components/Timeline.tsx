@@ -3,30 +3,23 @@ import {
   AlertCircle,
   AlertTriangle,
   ArrowDown,
-  Bot,
   Check,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Copy,
   ExternalLink,
   FileText,
   Globe,
   Hand,
   Image as ImageIcon,
-  Info,
   KeyRound,
   Loader2,
   Lock,
-  MessageSquare,
   Milestone,
   MonitorPlay,
   RefreshCw,
   Send,
-  ShieldCheck,
   Sparkles,
-  Terminal,
-  User,
+  Terminal as TerminalIcon,
   Wrench,
   X,
 } from 'lucide-react';
@@ -36,6 +29,7 @@ import {
   extractLatestHumanRequest,
   formatBytes,
   formatClock,
+  isSessionActive,
   isSessionTerminal,
   parseHumanRequestPayload,
   parsePayloadObject,
@@ -45,7 +39,8 @@ import {
   type HumanRequestInfo,
 } from '../lib/format';
 import type { LightboxImage } from './ArtifactLightbox';
-import { StateBadge } from './StateBadge';
+import { getSessionStateMeta } from './StateBadge';
+import { Badge, Button, CopyButton, StatusDot } from './ui';
 
 interface TimelineProps {
   session: Session;
@@ -55,6 +50,21 @@ interface TimelineProps {
   onOpenBrowserAndTakeover: () => Promise<void>;
   onOpenImage: (image: LightboxImage) => void;
 }
+
+const LOW_LEVEL_TYPES = new Set<string>([
+  'tool_call',
+  'tool_result',
+  'log',
+  'state_change',
+  'plan',
+  'progress',
+]);
+
+const DEFAULT_AUTH_LOGIN_STEPS = [
+  'Open the Google sign-in link below.',
+  'Complete sign-in and copy the authorization code or full callback URL.',
+  'Paste it below and click Complete sign-in.',
+];
 
 function stringifyCompact(value: unknown): string {
   if (typeof value === 'string') return value;
@@ -68,221 +78,61 @@ function stringifyCompact(value: unknown): string {
 function summarizeInput(value: unknown): string {
   if (value === null || value === undefined) return '';
   if (typeof value === 'string') {
-    return value.length > 90 ? `${value.slice(0, 90)}…` : value;
+    const clean = value.replace(/\s+/g, ' ').trim();
+    return clean.length > 84 ? `${clean.slice(0, 84)}…` : clean;
   }
   if (typeof value === 'object' && !Array.isArray(value)) {
     const obj = value as Record<string, unknown>;
-    for (const k of ['command', 'url', 'path', 'file_path', 'pattern', 'query', 'selector', 'label', 'question', 'summary']) {
+    for (const k of [
+      'command',
+      'url',
+      'path',
+      'file_path',
+      'pattern',
+      'query',
+      'selector',
+      'label',
+      'question',
+      'summary',
+    ]) {
       const v = obj[k];
       if (typeof v === 'string' && v.trim()) {
-        const s = v.trim();
-        return s.length > 90 ? `${s.slice(0, 90)}…` : s;
+        const s = v.replace(/\s+/g, ' ').trim();
+        return s.length > 84 ? `${s.slice(0, 84)}…` : s;
       }
     }
   }
   try {
     const raw = JSON.stringify(value);
-    return raw.length > 90 ? `${raw.slice(0, 90)}…` : raw;
+    return raw.length > 84 ? `${raw.slice(0, 84)}…` : raw;
   } catch {
     return '';
   }
 }
 
-function CollapsibleToolRow({
-  event,
-  kind,
-}: {
-  event: SessionEvent;
-  kind: 'tool_call' | 'tool_result';
-}) {
-  const [expanded, setExpanded] = useState(false);
-  const obj = parsePayloadObject(event.payload);
-
-  if (kind === 'tool_call') {
-    const toolName = pickString(obj, ['name', 'tool', 'method']) || 'tool';
-    const summary = summarizeInput(obj.input ?? obj.args ?? obj.arguments);
-    const fullBody = stringifyCompact(obj.input ?? obj.args ?? obj.arguments ?? obj);
-
-    return (
-      <div className="rounded-lg border border-zinc-800/80 bg-[#0d0e12]">
-        <button
-          type="button"
-          onClick={() => setExpanded((v) => !v)}
-          className="flex w-full items-center gap-2 px-3 py-2 text-left transition hover:bg-zinc-900/70"
-        >
-          {expanded ? (
-            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
-          ) : (
-            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
-          )}
-          <Wrench className="h-3.5 w-3.5 shrink-0 text-sky-400" />
-          <span className="font-mono text-xs font-medium text-sky-300">{toolName}</span>
-          {summary && (
-            <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-zinc-400">
-              {summary}
-            </span>
-          )}
-          <span className="shrink-0 font-mono text-[10px] text-zinc-600 tabular-nums">
-            {formatClock(event.created_at)}
-          </span>
-        </button>
-        {expanded && (
-          <div className="border-t border-zinc-800/70 bg-zinc-950/90 p-3">
-            <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-zinc-300">
-              {fullBody}
-            </pre>
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  const isError = Boolean(obj.is_error ?? obj.isError);
-  const content = obj.content ?? obj.output ?? obj.result ?? obj;
-  const summary = summarizeInput(content);
-  const fullBody = stringifyCompact(content);
-
-  return (
-    <div
-      className={`rounded-lg border ${
-        isError
-          ? 'border-rose-500/35 bg-rose-500/[0.04]'
-          : 'border-zinc-800/60 bg-zinc-950/60'
-      }`}
-    >
-      <button
-        type="button"
-        onClick={() => setExpanded((v) => !v)}
-        className="flex w-full items-center gap-2 px-3 py-1.5 text-left transition hover:bg-zinc-900/50"
-      >
-        {expanded ? (
-          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
-        ) : (
-          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
-        )}
-        <CheckCircle2
-          className={`h-3.5 w-3.5 shrink-0 ${isError ? 'text-rose-400' : 'text-zinc-500'}`}
-        />
-        <span
-          className={`font-mono text-[11px] font-medium ${
-            isError ? 'text-rose-300' : 'text-zinc-400'
-          }`}
-        >
-          {isError ? 'tool_error' : 'tool_result'}
-        </span>
-        {summary && (
-          <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-zinc-500">
-            {summary}
-          </span>
-        )}
-        <span className="shrink-0 font-mono text-[10px] text-zinc-600 tabular-nums">
-          {formatClock(event.created_at)}
-        </span>
-      </button>
-      {expanded && (
-        <div className="border-t border-zinc-800/60 bg-zinc-950 p-3">
-          <pre
-            className={`max-h-72 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed ${
-              isError ? 'text-rose-200' : 'text-zinc-300'
-            }`}
-          >
-            {fullBody}
-          </pre>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function CollapsiblePlanRow({ event }: { event: SessionEvent }) {
-  const [expanded, setExpanded] = useState(false);
-  const obj = parsePayloadObject(event.payload);
-  const text = pickString(obj, ['text', 'plan', 'thinking', 'summary']) || stringifyCompact(obj);
-
-  return (
-    <div className="rounded-lg border border-indigo-500/20 bg-indigo-500/[0.04]">
-      <button
-        type="button"
-        onClick={() => setExpanded((v) => !v)}
-        className="flex w-full items-center gap-2 px-3 py-2 text-left transition hover:bg-indigo-500/[0.07]"
-      >
-        {expanded ? (
-          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
-        ) : (
-          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
-        )}
-        <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
-        <span className="text-xs font-medium text-indigo-300">Raciocínio / Plano</span>
-        {!expanded && (
-          <span className="min-w-0 flex-1 truncate text-[11px] text-zinc-400">{text}</span>
-        )}
-        <span className="shrink-0 font-mono text-[10px] text-zinc-600 tabular-nums">
-          {formatClock(event.created_at)}
-        </span>
-      </button>
-      {expanded && (
-        <div className="border-t border-indigo-500/15 px-3.5 py-2.5 text-xs leading-relaxed text-zinc-300 whitespace-pre-wrap">
-          {text}
-        </div>
-      )}
-    </div>
-  );
-}
-
-const DEFAULT_AUTH_LOGIN_STEPS = [
-  'Abra o link do Google acima.',
-  'Conclua o login e copie o código de autorização (ou a URL completa de callback).',
-  'Cole abaixo e clique em Concluir login.',
-];
-
-async function copyTextWithFallback(text: string): Promise<boolean> {
-  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fall through to execCommand fallback for non-HTTPS or restricted origins
-    }
-  }
-  try {
-    const el = document.createElement('textarea');
-    el.value = text;
-    el.setAttribute('readonly', '');
-    el.style.position = 'fixed';
-    el.style.left = '-9999px';
-    el.style.opacity = '0';
-    document.body.appendChild(el);
-    el.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(el);
-    return ok;
-  } catch {
-    return false;
-  }
+function formatDurationShort(startIso?: string, endIso?: string): string {
+  if (!startIso || !endIso) return '';
+  const start = Date.parse(startIso);
+  const end = Date.parse(endIso);
+  if (Number.isNaN(start) || Number.isNaN(end)) return '';
+  const sec = Math.max(0, Math.round((end - start) / 1000));
+  if (sec < 1) return '';
+  if (sec < 60) return `${sec}s`;
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
 }
 
 function extractAuthLoginSteps(reason: string): string[] {
+  // Always display crisp English steps (guard against legacy localized backend text)
+  if (!reason || /\b(abra|conclua|cole|código|autenticar)\b/i.test(reason)) {
+    return DEFAULT_AUTH_LOGIN_STEPS;
+  }
   const lines = reason
     .split(/\r?\n/)
-    .map((line) => line.trim())
+    .map((line) => line.replace(/^\d+[.)]\s*/, '').trim())
     .filter(Boolean);
-  if (lines.length >= 2) {
-    return lines.map((line) => line.replace(/^\d+[.)]\s*/, '').trim()).filter(Boolean);
-  }
-  return DEFAULT_AUTH_LOGIN_STEPS;
-}
-
-function renderAuthStepText(step: string) {
-  const marker = 'Concluir login';
-  const idx = step.indexOf(marker);
-  if (idx === -1) return step;
-  return (
-    <>
-      {step.slice(0, idx)}
-      <strong className="font-semibold text-zinc-100">{marker}</strong>
-      {step.slice(idx + marker.length)}
-    </>
-  );
+  return lines.length >= 2 ? lines : DEFAULT_AUTH_LOGIN_STEPS;
 }
 
 function TextWithHttpsLinks({ text }: { text: string }) {
@@ -296,7 +146,7 @@ function TextWithHttpsLinks({ text }: { text: string }) {
             href={seg.href}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-baseline gap-0.5 break-all font-medium text-emerald-300 underline decoration-emerald-400/50 underline-offset-2 transition hover:text-emerald-200"
+            className="inline-flex items-baseline gap-0.5 break-all font-medium text-accent underline decoration-accent/45 underline-offset-2 transition hover:text-accent-hover"
           >
             <span>{seg.text}</span>
             <ExternalLink className="inline h-2.5 w-2.5 shrink-0 translate-y-[1px]" />
@@ -309,12 +159,488 @@ function TextWithHttpsLinks({ text }: { text: string }) {
   );
 }
 
+// ============================================================================
+// Activity Group & Tool Call / Result Pairing
+// ============================================================================
+
+type ActivityStep =
+  | {
+      kind: 'tool';
+      key: string;
+      callId: string;
+      name: string;
+      inputSummary: string;
+      inputBody: string;
+      resultEvent?: SessionEvent;
+      resultSummary?: string;
+      resultBody?: string;
+      isError: boolean;
+      createdAt: string;
+    }
+  | {
+      kind: 'orphan_result';
+      key: string;
+      summary: string;
+      body: string;
+      isError: boolean;
+      createdAt: string;
+    }
+  | {
+      kind: 'plan';
+      key: string;
+      text: string;
+      createdAt: string;
+    }
+  | {
+      kind: 'progress';
+      key: string;
+      phase: string;
+      summary: string;
+      createdAt: string;
+    }
+  | {
+      kind: 'state_change';
+      key: string;
+      state: SessionState;
+      reason: string;
+      createdAt: string;
+    }
+  | {
+      kind: 'log';
+      key: string;
+      stream: string;
+      text: string;
+      createdAt: string;
+    };
+
+type TimelineItem =
+  | { kind: 'event'; key: string; event: SessionEvent }
+  | { kind: 'activity'; key: string; events: SessionEvent[]; steps: ActivityStep[] };
+
+function pairActivitySteps(groupEvents: SessionEvent[]): ActivityStep[] {
+  const steps: ActivityStep[] = [];
+  const callById = new Map<string, Extract<ActivityStep, { kind: 'tool' }>>();
+  let lastUnmatchedCall: Extract<ActivityStep, { kind: 'tool' }> | null = null;
+
+  for (const ev of groupEvents) {
+    const obj = parsePayloadObject(ev.payload);
+    const key = `${ev.seq}-${ev.id}`;
+
+    if (ev.type === 'tool_call') {
+      const callId = pickString(obj, ['id', 'tool_use_id', 'tool_call_id', 'call_id']);
+      const name = pickString(obj, ['name', 'tool', 'method']) || 'tool';
+      const inputRaw = obj.input ?? obj.args ?? obj.arguments;
+      const step: Extract<ActivityStep, { kind: 'tool' }> = {
+        kind: 'tool',
+        key,
+        callId,
+        name,
+        inputSummary: summarizeInput(inputRaw),
+        inputBody: stringifyCompact(inputRaw ?? obj),
+        isError: false,
+        createdAt: ev.created_at,
+      };
+      steps.push(step);
+      if (callId) {
+        callById.set(callId, step);
+      }
+      lastUnmatchedCall = step;
+      continue;
+    }
+
+    if (ev.type === 'tool_result') {
+      const refId = pickString(obj, ['tool_use_id', 'tool_call_id', 'call_id', 'id']);
+      const isError = Boolean(obj.is_error ?? obj.isError);
+      const content = obj.content ?? obj.output ?? obj.result ?? obj;
+      const summary = summarizeInput(content);
+      const body = stringifyCompact(content);
+
+      const matched: Extract<ActivityStep, { kind: 'tool' }> | undefined =
+        (refId ? callById.get(refId) : undefined) ||
+        (lastUnmatchedCall && !lastUnmatchedCall.resultEvent ? lastUnmatchedCall : undefined);
+
+      if (matched) {
+        matched.resultEvent = ev;
+        matched.resultSummary = summary;
+        matched.resultBody = body;
+        matched.isError = isError;
+        if (lastUnmatchedCall === matched) {
+          lastUnmatchedCall = null;
+        }
+      } else {
+        steps.push({
+          kind: 'orphan_result',
+          key,
+          summary,
+          body,
+          isError,
+          createdAt: ev.created_at,
+        });
+      }
+      continue;
+    }
+
+    if (ev.type === 'plan') {
+      const text = pickString(obj, ['text', 'plan', 'thinking', 'summary']) || stringifyCompact(obj);
+      steps.push({ kind: 'plan', key, text, createdAt: ev.created_at });
+      continue;
+    }
+
+    if (ev.type === 'progress') {
+      const phase = pickString(obj, ['phase', 'stage']) || 'step';
+      const summary = pickString(obj, ['summary', 'message', 'text']);
+      steps.push({ kind: 'progress', key, phase, summary, createdAt: ev.created_at });
+      continue;
+    }
+
+    if (ev.type === 'state_change') {
+      const state = pickString(obj, ['state']) as SessionState;
+      const reason = pickString(obj, ['reason']);
+      steps.push({ kind: 'state_change', key, state, reason, createdAt: ev.created_at });
+      continue;
+    }
+
+    // log / fallback
+    const text =
+      pickString(obj, ['text', 'message']) ||
+      (obj.subtype
+        ? `[${String(obj.subtype)}]${obj.model ? ` ${String(obj.model)}` : ''}`
+        : stringifyCompact(obj));
+    const stream = pickString(obj, ['stream']);
+    steps.push({ kind: 'log', key, stream, text, createdAt: ev.created_at });
+  }
+
+  return steps;
+}
+
+function buildTimelineItems(events: SessionEvent[]): TimelineItem[] {
+  const items: TimelineItem[] = [];
+  let buffer: SessionEvent[] = [];
+
+  const flush = () => {
+    if (buffer.length === 0) return;
+    items.push({
+      kind: 'activity',
+      key: `act-${buffer[0].seq}-${buffer[buffer.length - 1].seq}`,
+      events: buffer,
+      steps: pairActivitySteps(buffer),
+    });
+    buffer = [];
+  };
+
+  for (const ev of events) {
+    if (LOW_LEVEL_TYPES.has(ev.type)) {
+      buffer.push(ev);
+    } else {
+      flush();
+      items.push({ kind: 'event', key: `${ev.seq}-${ev.id}`, event: ev });
+    }
+  }
+  flush();
+  return items;
+}
+
+function PairedToolStepRow({
+  step,
+  isGroupActive,
+}: {
+  step: Extract<ActivityStep, { kind: 'tool' }>;
+  isGroupActive: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const isPending = !step.resultEvent && isGroupActive;
+
+  return (
+    <div className="overflow-hidden rounded-lg border border-line-subtle bg-surface/65">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left transition-colors cursor-pointer hover:bg-elevated/55"
+      >
+        {open ? (
+          <ChevronDown className="h-3 w-3 shrink-0 text-ink-muted" />
+        ) : (
+          <ChevronRight className="h-3 w-3 shrink-0 text-ink-muted" />
+        )}
+        {step.isError ? (
+          <AlertCircle className="h-3.5 w-3.5 shrink-0 text-status-danger" />
+        ) : isPending ? (
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-ink-secondary" />
+        ) : step.resultEvent ? (
+          <Check className="h-3.5 w-3.5 shrink-0 text-status-success" />
+        ) : (
+          <Wrench className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+        )}
+        <span className="shrink-0 font-mono text-[11.5px] font-medium text-ink">{step.name}</span>
+        {step.inputSummary && (
+          <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-muted">
+            {step.inputSummary}
+          </span>
+        )}
+        <span className="shrink-0 font-mono text-[10px] text-ink-muted tabular-nums">
+          {formatClock(step.createdAt)}
+        </span>
+      </button>
+
+      {open && (
+        <div className="space-y-2 border-t border-line-subtle bg-canvas/80 p-2.5">
+          <div>
+            <div className="mb-1 font-mono text-[10px] font-medium uppercase tracking-wider text-ink-muted">
+              Input
+            </div>
+            <pre className="max-h-52 overflow-auto whitespace-pre-wrap break-words rounded-md border border-line-subtle bg-surface p-2 font-mono text-[11px] leading-relaxed text-ink-secondary">
+              {step.inputBody}
+            </pre>
+          </div>
+
+          {step.resultBody !== undefined && (
+            <div>
+              <div
+                className={`mb-1 font-mono text-[10px] font-medium uppercase tracking-wider ${
+                  step.isError ? 'text-status-danger' : 'text-ink-muted'
+                }`}
+              >
+                {step.isError ? 'Error' : 'Output'}
+              </div>
+              <pre
+                className={`max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-md border p-2 font-mono text-[11px] leading-relaxed ${
+                  step.isError
+                    ? 'border-status-danger/30 bg-status-danger-soft text-status-danger'
+                    : 'border-line-subtle bg-surface text-ink-secondary'
+                }`}
+              >
+                {step.resultBody}
+              </pre>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PlanStepRow({ step }: { step: Extract<ActivityStep, { kind: 'plan' }> }) {
+  const [open, setOpen] = useState(false);
+
+  return (
+    <div className="overflow-hidden rounded-lg border border-line-subtle bg-surface/50">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left transition-colors cursor-pointer hover:bg-elevated/50"
+      >
+        {open ? (
+          <ChevronDown className="h-3 w-3 shrink-0 text-ink-muted" />
+        ) : (
+          <ChevronRight className="h-3 w-3 shrink-0 text-ink-muted" />
+        )}
+        <Sparkles className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+        <span className="shrink-0 text-[11.5px] font-medium text-ink-secondary">Reasoning</span>
+        {!open && (
+          <span className="min-w-0 flex-1 truncate text-[11.5px] text-ink-muted">{step.text}</span>
+        )}
+        <span className="shrink-0 font-mono text-[10px] text-ink-muted tabular-nums">
+          {formatClock(step.createdAt)}
+        </span>
+      </button>
+      {open && (
+        <div className="border-t border-line-subtle px-3 py-2 text-[12px] leading-relaxed text-ink-secondary whitespace-pre-wrap">
+          {step.text}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ActivityGroupBlock({
+  events,
+  steps,
+  isLatestActive,
+}: {
+  events: SessionEvent[];
+  steps: ActivityStep[];
+  isLatestActive: boolean;
+}) {
+  const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
+  const expanded = userExpanded ?? isLatestActive;
+
+  const duration = formatDurationShort(events[0]?.created_at, events[events.length - 1]?.created_at);
+  const stepCount = steps.length;
+  const errorCount = steps.filter(
+    (s) => (s.kind === 'tool' || s.kind === 'orphan_result') && s.isError,
+  ).length;
+
+  const activeSummary = useMemo(() => {
+    const last = steps[steps.length - 1];
+    if (!last) return 'Working…';
+    if (last.kind === 'tool') {
+      return `Running ${last.name}${last.inputSummary ? ` · ${last.inputSummary}` : '…'}`;
+    }
+    if (last.kind === 'plan') return 'Thinking…';
+    if (last.kind === 'progress') return last.summary || `Working (${last.phase})…`;
+    if (last.kind === 'state_change' && last.state) {
+      return `${getSessionStateMeta(last.state).label}…`;
+    }
+    return 'Working…';
+  }, [steps]);
+
+  const completedLabel = useMemo(() => {
+    const countLabel = `${stepCount} ${stepCount === 1 ? 'step' : 'steps'}`;
+    return duration ? `${countLabel} · ${duration}` : countLabel;
+  }, [stepCount, duration]);
+
+  const toolNamesPreview = useMemo(() => {
+    const names: string[] = [];
+    for (const s of steps) {
+      if (s.kind === 'tool' && !names.includes(s.name)) {
+        names.push(s.name);
+        if (names.length >= 3) break;
+      }
+    }
+    return names.join(', ');
+  }, [steps]);
+
+  return (
+    <div className="py-0.5">
+      <button
+        type="button"
+        onClick={() => setUserExpanded((prev) => !(prev ?? isLatestActive))}
+        className="group inline-flex max-w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-[12px] text-ink-secondary transition-colors cursor-pointer hover:bg-elevated/60 hover:text-ink"
+      >
+        {expanded ? (
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+        ) : (
+          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+        )}
+
+        {isLatestActive ? (
+          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-ink-secondary" />
+        ) : errorCount > 0 ? (
+          <StatusDot tone="danger" size="sm" />
+        ) : (
+          <StatusDot tone="neutral" size="sm" />
+        )}
+
+        <span className="truncate font-medium">
+          {isLatestActive ? activeSummary : completedLabel}
+        </span>
+
+        {!isLatestActive && toolNamesPreview && (
+          <span className="hidden truncate font-mono text-[11px] text-ink-muted sm:inline">
+            · {toolNamesPreview}
+          </span>
+        )}
+      </button>
+
+      {expanded && (
+        <div className="ml-3 mt-1.5 space-y-1.5 border-l border-line pl-3">
+          {steps.map((step) => {
+            if (step.kind === 'tool') {
+              return (
+                <PairedToolStepRow
+                  key={step.key}
+                  step={step}
+                  isGroupActive={isLatestActive}
+                />
+              );
+            }
+
+            if (step.kind === 'orphan_result') {
+              return (
+                <div
+                  key={step.key}
+                  className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 font-mono text-[11px] ${
+                    step.isError
+                      ? 'border-status-danger/30 bg-status-danger-soft text-status-danger'
+                      : 'border-line-subtle bg-surface/50 text-ink-secondary'
+                  }`}
+                >
+                  {step.isError ? (
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <Check className="h-3.5 w-3.5 shrink-0 text-status-success" />
+                  )}
+                  <span className="min-w-0 flex-1 truncate">{step.summary || step.body}</span>
+                  <span className="shrink-0 text-[10px] text-ink-muted tabular-nums">
+                    {formatClock(step.createdAt)}
+                  </span>
+                </div>
+              );
+            }
+
+            if (step.kind === 'plan') {
+              return <PlanStepRow key={step.key} step={step} />;
+            }
+
+            if (step.kind === 'progress') {
+              return (
+                <div
+                  key={step.key}
+                  className="flex items-start gap-2 px-1 py-0.5 text-[12px] text-ink-secondary"
+                >
+                  <Milestone className="mt-0.5 h-3.5 w-3.5 shrink-0 text-status-info" />
+                  <span className="min-w-0 flex-1">
+                    <span className="font-mono text-[11px] font-medium text-ink">
+                      {step.phase}
+                    </span>
+                    {step.summary && <span className="text-ink-secondary"> — {step.summary}</span>}
+                  </span>
+                  <span className="shrink-0 font-mono text-[10px] text-ink-muted tabular-nums">
+                    {formatClock(step.createdAt)}
+                  </span>
+                </div>
+              );
+            }
+
+            if (step.kind === 'state_change') {
+              const meta = step.state ? getSessionStateMeta(step.state) : null;
+              return (
+                <div
+                  key={step.key}
+                  className="flex items-center gap-2 px-1 py-0.5 text-[11.5px] text-ink-muted"
+                >
+                  <StatusDot tone={meta?.tone ?? 'neutral'} size="sm" />
+                  <span className="truncate">
+                    {meta ? meta.label : 'Status updated'}
+                    {step.reason ? ` — ${step.reason}` : ''}
+                  </span>
+                  <span className="ml-auto shrink-0 font-mono text-[10px] tabular-nums">
+                    {formatClock(step.createdAt)}
+                  </span>
+                </div>
+              );
+            }
+
+            // log
+            return (
+              <div
+                key={step.key}
+                className="flex items-start gap-2 rounded-md bg-rail/60 px-2.5 py-1 font-mono text-[11px] text-ink-muted"
+              >
+                <TerminalIcon className="mt-0.5 h-3 w-3 shrink-0 opacity-70" />
+                <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">
+                  {step.stream ? `[${step.stream}] ` : ''}
+                  {step.text}
+                </span>
+                <span className="shrink-0 text-[10px] tabular-nums">
+                  {formatClock(step.createdAt)}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ============================================================================
+// Single Action Card for Needs Human / Auth Login
+// ============================================================================
+
 interface AuthLoginCardProps {
   request: HumanRequestInfo;
   authUrl: string;
-  isActivePending: boolean;
-  variant: 'banner' | 'event';
-  createdAt?: string;
   busyAction: 'retry' | 'cancel' | null;
   disabledActions: boolean;
   onRetry: (requestId: string) => void;
@@ -324,213 +650,116 @@ interface AuthLoginCardProps {
 function AuthLoginCard({
   request,
   authUrl,
-  isActivePending,
-  variant,
-  createdAt,
   busyAction,
   disabledActions,
   onRetry,
   onCancel,
 }: AuthLoginCardProps) {
-  const [copied, setCopied] = useState(false);
-  const copyTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    setCopied(false);
-  }, [authUrl]);
-
-  useEffect(() => {
-    return () => {
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-    };
-  }, []);
-
-  const handleCopy = async () => {
-    const ok = await copyTextWithFallback(authUrl);
-    if (!ok) return;
-    setCopied(true);
-    if (copyTimerRef.current !== null) {
-      window.clearTimeout(copyTimerRef.current);
-    }
-    copyTimerRef.current = window.setTimeout(() => {
-      setCopied(false);
-      copyTimerRef.current = null;
-    }, 2000);
-  };
-
   const steps = useMemo(() => extractAuthLoginSteps(request.reason), [request.reason]);
   const isAntigravity = !request.provider || request.provider === 'antigravity';
   const showAttemptBadge = Boolean(request.attempt && request.attempt > 1);
 
-  const containerClass =
-    variant === 'banner'
-      ? 'max-h-[45vh] overflow-y-auto border-b border-amber-500/45 bg-gradient-to-b from-amber-500/[0.11] via-[#12110e] to-[#0c0d10] px-4 py-3'
-      : isActivePending
-        ? 'rounded-xl border border-amber-500/45 bg-[#12110e] p-3.5 shadow-[0_0_0_1px_rgba(245,158,11,0.08)]'
-        : 'rounded-xl border border-zinc-800/90 bg-[#0e1015] p-3.5';
-
   return (
-    <div className={containerClass}>
-      <div className="flex items-start gap-3">
-        <div
-          className={`mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${
-            isActivePending
-              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-              : 'border-zinc-700/80 bg-zinc-900 text-zinc-400'
-          }`}
-        >
-          <KeyRound className="h-3.5 w-3.5" />
-        </div>
+    <div className="border-t border-status-attention/35 bg-surface px-4 py-3.5">
+      <div className="mx-auto max-w-[68ch]">
+        <div className="flex items-start gap-3">
+          <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-status-attention/30 bg-status-attention-soft text-status-attention">
+            <KeyRound className="h-4 w-4" />
+          </div>
 
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-semibold text-zinc-100">
-                {isAntigravity ? (
-                  <>
-                    Login no Google Antigravity (
-                    <code className="font-mono text-emerald-300">agy</code>)
-                  </>
-                ) : (
-                  `Login (${request.provider})`
-                )}
+              <span className="text-[13px] font-semibold text-ink">
+                {isAntigravity ? 'Sign in with Google' : `Sign in (${request.provider})`}
               </span>
-              {isActivePending ? (
-                <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-200">
-                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400" />
-                  Aguardando código
-                </span>
-              ) : (
-                <span className="rounded-full border border-zinc-700/80 bg-zinc-900 px-2 py-0.5 text-[10px] font-medium text-zinc-400">
-                  Link anterior
-                </span>
-              )}
+              <Badge tone="attention" dot pulse size="sm">
+                Awaiting code
+              </Badge>
               {showAttemptBadge && (
-                <span className="rounded-full border border-zinc-700/80 bg-zinc-900/90 px-2 py-0.5 font-mono text-[10px] text-zinc-300">
-                  Tentativa #{request.attempt}
-                </span>
+                <Badge tone="neutral" mono size="sm">
+                  Attempt #{request.attempt}
+                </Badge>
               )}
             </div>
 
-            {variant === 'event' && createdAt && (
-              <span className="shrink-0 font-mono text-[10px] text-zinc-500 tabular-nums">
-                {formatClock(createdAt)}
-              </span>
-            )}
-          </div>
-
-          {request.question && (
-            <p className="mt-1 text-xs leading-relaxed text-zinc-300">{request.question}</p>
-          )}
-
-          {request.previousError && (
-            <div className="mt-2 flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-2 text-[11px] leading-snug text-rose-100">
-              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
-              <div className="min-w-0 flex-1">
-                <span className="font-semibold text-rose-200">
-                  {request.attempt && request.attempt > 1
-                    ? `Tentativa #${request.attempt} — `
-                    : 'Tentativa anterior — '}
-                </span>
-                <span>{request.previousError}</span>
-                <span className="mt-0.5 block text-[10.5px] text-rose-200/75">
-                  Um novo link de login foi gerado abaixo.
-                </span>
+            {request.previousError && (
+              <div className="mt-2 flex items-start gap-2 rounded-lg border border-status-danger/35 bg-status-danger-soft px-3 py-2 text-[12px] leading-snug text-status-danger">
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <div className="min-w-0 flex-1">
+                  <span className="font-semibold">
+                    {request.attempt && request.attempt > 1
+                      ? `Attempt #${request.attempt} — `
+                      : 'Previous attempt — '}
+                  </span>
+                  <span>{request.previousError}</span>
+                </div>
               </div>
-            </div>
-          )}
-
-          {/* Action Buttons */}
-          <div className="mt-2.5 flex flex-wrap items-center gap-2">
-            <a
-              href={authUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className={
-                isActivePending
-                  ? 'inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 shadow-sm transition hover:bg-emerald-400'
-                  : 'inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/20'
-              }
-            >
-              <ExternalLink className="h-3.5 w-3.5" />
-              Abrir link de login no Google
-            </a>
-
-            <button
-              type="button"
-              onClick={() => void handleCopy()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700/80 bg-zinc-900/90 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-600 hover:bg-zinc-800"
-            >
-              {copied ? (
-                <>
-                  <Check className="h-3.5 w-3.5 text-emerald-400" />
-                  <span className="text-emerald-300">Copiado!</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="h-3.5 w-3.5 text-zinc-400" />
-                  Copiar link
-                </>
-              )}
-            </button>
-
-            {isActivePending && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => onRetry(request.requestId)}
-                  disabled={disabledActions}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700/80 bg-zinc-900/90 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-amber-500/45 hover:text-amber-200 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {busyAction === 'retry' ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-300" />
-                  ) : (
-                    <RefreshCw className="h-3.5 w-3.5 text-zinc-400" />
-                  )}
-                  Gerar novo link
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => onCancel(request.requestId)}
-                  disabled={disabledActions}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-200 transition hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
-                >
-                  {busyAction === 'cancel' ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <X className="h-3.5 w-3.5" />
-                  )}
-                  Cancelar
-                </button>
-              </>
             )}
-          </div>
 
-          {/* Verified HTTPS URL preview */}
-          <div className="mt-2 flex items-center gap-1.5 rounded-md border border-zinc-800/80 bg-zinc-950/85 px-2.5 py-1 font-mono text-[10px] text-zinc-400">
-            <Lock className="h-2.5 w-2.5 shrink-0 text-emerald-400/80" />
-            <span className="min-w-0 flex-1 truncate">{authUrl}</span>
-          </div>
+            <ol className="mt-2 space-y-1 text-[12px] leading-snug text-ink-secondary">
+              {steps.map((step, idx) => (
+                <li key={idx} className="flex items-start gap-2">
+                  <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-elevated font-mono text-[10px] font-medium text-ink-secondary">
+                    {idx + 1}
+                  </span>
+                  <span className="min-w-0 flex-1">{step}</span>
+                </li>
+              ))}
+            </ol>
 
-          {/* Numbered PT-BR instructions */}
-          <ol className="mt-2.5 space-y-1 text-[11px] leading-snug text-zinc-300">
-            {steps.map((step, idx) => (
-              <li key={idx} className="flex items-start gap-2">
-                <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-emerald-500/35 bg-emerald-500/10 font-mono text-[10px] font-semibold text-emerald-300">
-                  {idx + 1}
-                </span>
-                <span className="min-w-0 flex-1">{renderAuthStepText(step)}</span>
-              </li>
-            ))}
-          </ol>
+            {/* Actions */}
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <a
+                href={authUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-accent px-3 text-[12.5px] font-medium text-accent-fg shadow-xs transition-colors hover:bg-accent-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                Open Google sign-in
+              </a>
+
+              <CopyButton
+                value={authUrl}
+                label="Copy link"
+                copiedLabel="Copied"
+                variant="secondary"
+                size="sm"
+              />
+
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={busyAction === 'retry'}
+                disabled={disabledActions}
+                onClick={() => onRetry(request.requestId)}
+                icon={<RefreshCw className="h-3.5 w-3.5" />}
+              >
+                New link
+              </Button>
+
+              <Button
+                variant="ghost"
+                size="sm"
+                loading={busyAction === 'cancel'}
+                disabled={disabledActions}
+                onClick={() => onCancel(request.requestId)}
+                icon={<X className="h-3.5 w-3.5" />}
+                className="text-status-danger hover:bg-status-danger-soft hover:text-status-danger"
+              >
+                Cancel
+              </Button>
+            </div>
+          </div>
         </div>
       </div>
     </div>
   );
 }
+
+// ============================================================================
+// Main Timeline Component
+// ============================================================================
 
 export function Timeline({
   session,
@@ -552,13 +781,18 @@ export function Timeline({
 
   const isNeedsHuman = session.state === 'needs_human';
   const isTerminal = isSessionTerminal(session.state);
+  const isRunning = isSessionActive(session.state) && !isNeedsHuman;
 
   const activeHumanRequest = useMemo(() => {
     if (!isNeedsHuman && !session.pending_human_request_id) return null;
     return extractLatestHumanRequest(events, session.pending_human_request_id);
   }, [events, isNeedsHuman, session.pending_human_request_id]);
 
-  const isActiveAuthLogin = Boolean(isNeedsHuman && activeHumanRequest?.kind === 'auth_login');
+  const isActiveAuthLogin = Boolean(
+    isNeedsHuman && activeHumanRequest?.kind === 'auth_login' && activeHumanRequest.authUrl,
+  );
+
+  const timelineItems = useMemo(() => buildTimelineItems(events), [events]);
 
   // Auto-scroll when new events arrive if user is near bottom
   useEffect(() => {
@@ -618,8 +852,8 @@ export function Timeline({
         err instanceof Error
           ? err.message
           : action === 'retry'
-            ? 'Falha ao gerar novo link de login'
-            : 'Falha ao cancelar login',
+            ? 'Failed to generate a new sign-in link.'
+            : 'Failed to cancel sign-in.',
       );
     } finally {
       setAuthActionBusy(null);
@@ -642,535 +876,335 @@ export function Timeline({
       setDraft('');
       setStickToBottom(true);
     } catch (err) {
-      setSendError(err instanceof Error ? err.message : 'Falha ao enviar mensagem');
+      setSendError(err instanceof Error ? err.message : 'Failed to send message.');
     } finally {
       setSending(false);
     }
   };
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-zinc-950">
-      {/* Sub-header */}
-      <div className="flex items-center justify-between border-b border-zinc-800/80 bg-[#0c0d10] px-4 py-2">
-        <div className="flex items-center gap-2">
-          <MessageSquare className="h-3.5 w-3.5 text-zinc-400" />
-          <span className="text-xs font-semibold text-zinc-200">Timeline ao Vivo</span>
-          <span className="rounded bg-zinc-900 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400 tabular-nums">
-            {events.length}
-          </span>
+    <div className="flex h-full min-h-0 flex-col bg-canvas">
+      {/* Subtle connection indicator ONLY when disconnected/connecting */}
+      {wsStatus !== 'connected' && (
+        <div className="flex shrink-0 items-center justify-center gap-2 border-b border-line-subtle bg-rail/70 px-3 py-1 text-[11.5px] text-ink-secondary">
+          <StatusDot tone="attention" size="sm" />
+          <span>{wsStatus === 'connecting' ? 'Connecting…' : 'Reconnecting…'}</span>
         </div>
+      )}
 
-        <div className="flex items-center gap-1.5 font-mono text-[10px]">
-          <span
-            className={`h-1.5 w-1.5 rounded-full ${
-              wsStatus === 'connected'
-                ? 'bg-emerald-400'
-                : wsStatus === 'connecting'
-                  ? 'animate-pulse bg-amber-400'
-                  : 'bg-zinc-600'
-            }`}
-          />
-          <span className="text-zinc-400">
-            {wsStatus === 'connected'
-              ? 'stream ativo'
-              : wsStatus === 'connecting'
-                ? 'conectando…'
-                : 'reconectando…'}
-          </span>
-        </div>
-      </div>
-
-      {/* Prominent Sticky Needs Human Banner */}
-      {isNeedsHuman &&
-        activeHumanRequest &&
-        (activeHumanRequest.kind === 'auth_login' && activeHumanRequest.authUrl ? (
-          <AuthLoginCard
-            request={activeHumanRequest}
-            authUrl={activeHumanRequest.authUrl}
-            isActivePending={true}
-            variant="banner"
-            busyAction={authActionBusy}
-            disabledActions={sending || authActionBusy !== null}
-            onRetry={(reqId) => void handleAuthAction('retry', reqId)}
-            onCancel={(reqId) => void handleAuthAction('cancel', reqId)}
-          />
-        ) : (
-          <div className="border-b border-amber-500/45 bg-amber-500/10 px-4 py-3">
-            <div className="flex items-start gap-3">
-              <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-amber-400/40 bg-amber-400/15 text-amber-300">
-                <AlertTriangle className="h-4 w-4 animate-pulse" />
-              </div>
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs font-semibold uppercase tracking-wide text-amber-300">
-                    Ação Humana Necessária
-                  </span>
-                  {activeHumanRequest.needsBrowserTakeover && (
-                    <span className="rounded-full border border-amber-400/35 bg-amber-500/20 px-2 py-0.5 text-[10px] font-medium text-amber-200">
-                      Requer Browser Takeover
-                    </span>
-                  )}
-                </div>
-                <p className="mt-1 whitespace-pre-wrap break-words text-xs font-medium leading-relaxed text-amber-50">
-                  <TextWithHttpsLinks text={activeHumanRequest.question} />
-                </p>
-                {activeHumanRequest.reason && (
-                  <p className="mt-0.5 whitespace-pre-wrap break-words text-[11px] text-amber-200/80">
-                    <TextWithHttpsLinks text={activeHumanRequest.reason} />
-                  </p>
-                )}
-
-                <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                  {activeHumanRequest.needsBrowserTakeover && (
-                    <button
-                      type="button"
-                      onClick={handleTakeoverClick}
-                      disabled={takingOver}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 shadow-sm transition hover:bg-amber-300 disabled:opacity-60"
-                    >
-                      {takingOver ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <MonitorPlay className="h-3.5 w-3.5" />
-                      )}
-                      Abrir Browser e Assumir Controle
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => inputRef.current?.focus()}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/40 bg-zinc-950/60 px-2.5 py-1.5 text-xs font-medium text-amber-200 transition hover:bg-amber-500/15"
-                  >
-                    Responder abaixo
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-        ))}
-
-      {/* Event Stream */}
-      <div className="relative flex-1 min-h-0">
+      {/* Conversation Stream */}
+      <div className="relative min-h-0 flex-1">
         <div
           ref={scrollRef}
           onScroll={handleScroll}
-          className="h-full overflow-y-auto px-4 py-4 space-y-3"
+          className="h-full overflow-y-auto px-5 py-5"
         >
-          {/* Initial Task Prompt Card */}
-          <div className="rounded-xl border border-zinc-800/90 bg-[#0e1015] p-3.5">
-            <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
-              <span className="inline-flex items-center gap-1.5 font-medium text-zinc-300">
-                <User className="h-3.5 w-3.5 text-emerald-400" />
-                Prompt Inicial
-              </span>
-              <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
-                {formatClock(session.created_at)}
-              </span>
-            </div>
-            <p className="mt-2 whitespace-pre-wrap text-xs leading-relaxed text-zinc-100">
-              {session.prompt}
-            </p>
-            {session.repo_url && (
-              <div className="mt-2.5 flex items-center gap-2 border-t border-zinc-800/70 pt-2 font-mono text-[10px] text-zinc-500">
-                <span className="truncate">{session.repo_url}</span>
-                {session.branch_name && (
-                  <span className="shrink-0 rounded bg-zinc-900 px-1.5 py-0.5 text-emerald-400">
-                    {session.branch_name}
+          <div className="mx-auto max-w-[68ch] space-y-5">
+            {/* Initial Task Prompt */}
+            {session.prompt && (
+              <div className="rounded-2xl border border-line-subtle bg-surface px-4 py-3.5">
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <span className="text-[11.5px] font-medium text-ink-secondary">You</span>
+                  <span className="font-mono text-[10.5px] text-ink-muted tabular-nums">
+                    {formatClock(session.created_at)}
                   </span>
-                )}
+                </div>
+                <p className="whitespace-pre-wrap break-words text-[13.5px] leading-[1.58] text-ink">
+                  {session.prompt}
+                </p>
               </div>
             )}
-          </div>
 
-          {/* Events */}
-          {events.map((ev) => {
-            const obj = parsePayloadObject(ev.payload);
-
-            switch (ev.type) {
-              case 'assistant_message': {
-                const text = pickString(obj, ['text', 'message', 'content']) || stringifyCompact(obj);
+            {/* Grouped Timeline Items */}
+            {timelineItems.map((item, itemIdx) => {
+              if (item.kind === 'activity') {
+                const isLatestActive = isRunning && itemIdx === timelineItems.length - 1;
                 return (
-                  <div
-                    key={`${ev.seq}-${ev.id}`}
-                    className="rounded-xl border border-zinc-800/80 bg-[#0f1117] p-3.5"
-                  >
-                    <div className="mb-1.5 flex items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-emerald-300">
-                        <Bot className="h-3.5 w-3.5" />
-                        Agente
-                      </span>
-                      <span className="font-mono text-[10px] text-zinc-600 tabular-nums">
-                        #{ev.seq} • {formatClock(ev.created_at)}
-                      </span>
-                    </div>
-                    <div className="whitespace-pre-wrap break-words text-xs leading-relaxed text-zinc-100">
-                      {text}
-                    </div>
-                  </div>
+                  <ActivityGroupBlock
+                    key={item.key}
+                    events={item.events}
+                    steps={item.steps}
+                    isLatestActive={isLatestActive}
+                  />
                 );
               }
 
-              case 'user_message':
-              case 'human_reply': {
-                const rawText = pickString(obj, ['message', 'reply', 'text']);
-                const isReply = ev.type === 'human_reply';
-                const isRedacted = isReply && obj.redacted === true;
-                const text =
-                  rawText ||
-                  (isRedacted
-                    ? 'Código de autorização enviado (ocultado por segurança)'
-                    : stringifyCompact(obj));
-                return (
-                  <div
-                    key={`${ev.seq}-${ev.id}`}
-                    className={`rounded-xl border p-3.5 ${
-                      isReply
-                        ? 'border-amber-500/35 bg-amber-500/[0.08]'
-                        : 'border-emerald-500/30 bg-emerald-500/[0.06]'
-                    }`}
-                  >
-                    <div className="mb-1.5 flex items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span
-                          className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${
-                            isReply ? 'text-amber-300' : 'text-emerald-300'
-                          }`}
-                        >
-                          <User className="h-3.5 w-3.5" />
-                          {isReply ? 'Resposta do Operador' : 'Operador'}
-                        </span>
-                        {isRedacted && (
-                          <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
-                            <ShieldCheck className="h-3 w-3" />
-                            Ocultado por segurança
-                          </span>
-                        )}
-                      </div>
-                      <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
-                        {formatClock(ev.created_at)}
-                      </span>
-                    </div>
-                    {isRedacted ? (
-                      <div className="flex items-center gap-2 text-xs leading-relaxed text-zinc-200">
-                        <Lock className="h-3.5 w-3.5 shrink-0 text-emerald-400/90" />
-                        <span className="whitespace-pre-wrap break-words">{text}</span>
-                      </div>
-                    ) : (
-                      <div className="whitespace-pre-wrap break-words text-xs leading-relaxed text-zinc-100">
-                        {text}
-                      </div>
-                    )}
-                  </div>
-                );
-              }
+              const ev = item.event;
+              const obj = parsePayloadObject(ev.payload);
 
-              case 'tool_call':
-                return <CollapsibleToolRow key={`${ev.seq}-${ev.id}`} event={ev} kind="tool_call" />;
-
-              case 'tool_result':
-                return <CollapsibleToolRow key={`${ev.seq}-${ev.id}`} event={ev} kind="tool_result" />;
-
-              case 'plan':
-                return <CollapsiblePlanRow key={`${ev.seq}-${ev.id}`} event={ev} />;
-
-              case 'progress': {
-                const phase = pickString(obj, ['phase', 'stage']) || 'progresso';
-                const summary = pickString(obj, ['summary', 'message', 'text']);
-                return (
-                  <div
-                    key={`${ev.seq}-${ev.id}`}
-                    className="flex items-start gap-2.5 rounded-lg border border-cyan-500/25 bg-cyan-500/[0.06] px-3 py-2.5"
-                  >
-                    <Milestone className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cyan-400" />
-                    <div className="min-w-0 flex-1">
+              switch (ev.type) {
+                case 'assistant_message': {
+                  const text =
+                    pickString(obj, ['text', 'message', 'content']) || stringifyCompact(obj);
+                  return (
+                    <div key={item.key} className="space-y-1">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide text-cyan-300">
-                          {phase}
-                        </span>
-                        <span className="font-mono text-[10px] text-zinc-500 tabular-nums">
+                        <span className="text-[11.5px] font-medium text-ink-secondary">Agent</span>
+                        <span className="font-mono text-[10.5px] text-ink-muted tabular-nums">
                           {formatClock(ev.created_at)}
                         </span>
                       </div>
-                      {summary && (
-                        <p className="mt-1 text-xs leading-snug text-zinc-200">{summary}</p>
-                      )}
-                    </div>
-                  </div>
-                );
-              }
-
-              case 'artifact': {
-                const artId = pickString(obj, ['artifact_id', 'id']);
-                const name = pickString(obj, ['name']) || 'artefato';
-                const mime = pickString(obj, ['mime_type', 'mimeType']);
-                const url = artifactUrl(artId, pickString(obj, ['url']));
-                const sizeBytes = typeof obj.size_bytes === 'number' ? obj.size_bytes : undefined;
-                const isImage = mime.startsWith('image/');
-
-                return (
-                  <div
-                    key={`${ev.seq}-${ev.id}`}
-                    className="rounded-xl border border-zinc-800 bg-[#0d0e12] p-3"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 min-w-0">
-                        {isImage ? (
-                          <ImageIcon className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                        ) : (
-                          <FileText className="h-3.5 w-3.5 shrink-0 text-sky-400" />
-                        )}
-                        <span className="truncate font-mono text-xs font-medium text-zinc-200">
-                          {name}
-                        </span>
-                        {sizeBytes && (
-                          <span className="shrink-0 font-mono text-[10px] text-zinc-500 tabular-nums">
-                            {formatBytes(sizeBytes)}
-                          </span>
-                        )}
-                      </div>
-                      <span className="shrink-0 font-mono text-[10px] text-zinc-600 tabular-nums">
-                        {formatClock(ev.created_at)}
-                      </span>
-                    </div>
-
-                    {isImage ? (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onOpenImage({
-                            url,
-                            name,
-                            mimeType: mime,
-                            sizeBytes,
-                            createdAt: ev.created_at,
-                          })
-                        }
-                        className="group relative mt-2.5 block w-full overflow-hidden rounded-lg border border-zinc-800 bg-zinc-950 text-left transition hover:border-emerald-500/50"
-                      >
-                        <img
-                          src={url}
-                          alt={name}
-                          loading="lazy"
-                          className="max-h-56 w-full object-contain bg-zinc-950 transition group-hover:scale-[1.01]"
-                        />
-                        <div className="absolute bottom-2 right-2 rounded-md border border-zinc-700/80 bg-zinc-950/90 px-2 py-1 text-[10px] font-medium text-zinc-200 opacity-90 group-hover:opacity-100">
-                          Ampliar screenshot
-                        </div>
-                      </button>
-                    ) : (
-                      <div className="mt-2">
-                        <a
-                          href={url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:border-zinc-700 hover:bg-zinc-800"
-                        >
-                          <ExternalLink className="h-3 w-3" />
-                          Abrir artefato
-                        </a>
-                      </div>
-                    )}
-                  </div>
-                );
-              }
-
-              case 'preview_registered': {
-                const name = pickString(obj, ['name']) || 'preview';
-                const port = Number(obj.vm_port ?? obj.port ?? 0);
-                const href = previewUrl(session.id, port, pickString(obj, ['path']));
-                return (
-                  <div
-                    key={`${ev.seq}-${ev.id}`}
-                    className="flex items-center justify-between gap-3 rounded-lg border border-emerald-500/30 bg-emerald-500/[0.06] px-3 py-2.5"
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <Globe className="h-4 w-4 shrink-0 text-emerald-400" />
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 text-xs font-medium text-emerald-200">
-                          <span className="truncate">Preview registrado: {name}</span>
-                          {port > 0 && (
-                            <span className="rounded bg-emerald-500/15 px-1.5 py-0.2 font-mono text-[10px] text-emerald-300">
-                              :{port}
-                            </span>
-                          )}
-                        </div>
-                        <div className="truncate font-mono text-[10px] text-zinc-400">{href}</div>
+                      <div className="whitespace-pre-wrap break-words text-[13.5px] leading-[1.58] text-ink">
+                        <TextWithHttpsLinks text={text} />
                       </div>
                     </div>
-                    <a
-                      href={href}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-500/25"
-                    >
-                      Abrir
-                      <ExternalLink className="h-3 w-3" />
-                    </a>
-                  </div>
-                );
-              }
-
-              case 'human_request': {
-                const req = parseHumanRequestPayload(obj, undefined, ev.seq);
-                const isEventActivePending =
-                  isNeedsHuman &&
-                  activeHumanRequest !== null &&
-                  (activeHumanRequest.seq > 0
-                    ? ev.seq === activeHumanRequest.seq
-                    : Boolean(req.requestId && req.requestId === activeHumanRequest.requestId));
-
-                if (req.kind === 'auth_login' && req.authUrl) {
-                  return (
-                    <AuthLoginCard
-                      key={`${ev.seq}-${ev.id}`}
-                      request={req}
-                      authUrl={req.authUrl}
-                      isActivePending={isEventActivePending}
-                      variant="event"
-                      createdAt={ev.created_at}
-                      busyAction={authActionBusy}
-                      disabledActions={sending || authActionBusy !== null}
-                      onRetry={(reqId) => void handleAuthAction('retry', reqId)}
-                      onCancel={(reqId) => void handleAuthAction('cancel', reqId)}
-                    />
                   );
                 }
 
-                return (
-                  <div
-                    key={`${ev.seq}-${ev.id}`}
-                    className="rounded-xl border border-amber-500/40 bg-amber-500/[0.08] p-3.5"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-300">
-                        <AlertTriangle className="h-3.5 w-3.5" />
-                        Pedido de Ajuda (Needs Human)
-                      </span>
-                      <span className="font-mono text-[10px] text-amber-200/60 tabular-nums">
-                        {formatClock(ev.created_at)}
-                      </span>
+                case 'user_message':
+                case 'human_reply': {
+                  const rawText = pickString(obj, ['message', 'reply', 'text']);
+                  const isReply = ev.type === 'human_reply';
+                  const isRedacted = isReply && obj.redacted === true;
+
+                  if (isRedacted) {
+                    return (
+                      <div
+                        key={item.key}
+                        className="flex items-center justify-between gap-3 rounded-xl border border-line-subtle bg-surface/70 px-3.5 py-2.5 text-[12.5px] text-ink-secondary"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <Lock className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+                          <span>Authorization code submitted (redacted)</span>
+                        </span>
+                        <span className="shrink-0 font-mono text-[10.5px] text-ink-muted tabular-nums">
+                          {formatClock(ev.created_at)}
+                        </span>
+                      </div>
+                    );
+                  }
+
+                  const text = rawText || stringifyCompact(obj);
+                  return (
+                    <div
+                      key={item.key}
+                      className="rounded-2xl border border-line-subtle bg-surface px-4 py-3"
+                    >
+                      <div className="mb-1 flex items-center justify-between gap-2">
+                        <span className="text-[11.5px] font-medium text-ink-secondary">You</span>
+                        <span className="font-mono text-[10.5px] text-ink-muted tabular-nums">
+                          {formatClock(ev.created_at)}
+                        </span>
+                      </div>
+                      <div className="whitespace-pre-wrap break-words text-[13.5px] leading-[1.58] text-ink">
+                        {text}
+                      </div>
                     </div>
-                    <p className="mt-1.5 whitespace-pre-wrap break-words text-xs leading-relaxed text-amber-50">
-                      <TextWithHttpsLinks text={req.question} />
-                    </p>
-                    {req.reason && (
-                      <p className="mt-1 whitespace-pre-wrap break-words text-[11px] text-amber-200/75">
-                        <TextWithHttpsLinks text={req.reason} />
-                      </p>
-                    )}
-                    {req.needsBrowserTakeover && (
-                      <div className="mt-2.5">
+                  );
+                }
+
+                case 'human_request': {
+                  const req = parseHumanRequestPayload(obj, undefined, ev.seq);
+                  const isEventActivePending =
+                    isNeedsHuman &&
+                    activeHumanRequest !== null &&
+                    (activeHumanRequest.seq > 0
+                      ? ev.seq === activeHumanRequest.seq
+                      : Boolean(req.requestId && req.requestId === activeHumanRequest.requestId));
+
+                  // Do not duplicate the currently active request — it renders cleanly once above the composer
+                  if (isEventActivePending) {
+                    return null;
+                  }
+
+                  return (
+                    <div
+                      key={item.key}
+                      className="rounded-xl border border-line-subtle bg-surface/60 px-3.5 py-2.5 text-[12.5px] text-ink-secondary"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 font-medium text-ink-secondary">
+                          {req.kind === 'auth_login' ? (
+                            <KeyRound className="h-3.5 w-3.5 text-ink-muted" />
+                          ) : (
+                            <AlertTriangle className="h-3.5 w-3.5 text-ink-muted" />
+                          )}
+                          {req.kind === 'auth_login' ? 'Sign-in requested' : 'Input requested'}
+                        </span>
+                        <span className="font-mono text-[10.5px] text-ink-muted tabular-nums">
+                          {formatClock(ev.created_at)}
+                        </span>
+                      </div>
+                      {req.question && req.kind !== 'auth_login' && (
+                        <p className="mt-1 whitespace-pre-wrap break-words text-[12.5px] leading-relaxed text-ink-secondary">
+                          <TextWithHttpsLinks text={req.question} />
+                        </p>
+                      )}
+                    </div>
+                  );
+                }
+
+                case 'artifact': {
+                  const artId = pickString(obj, ['artifact_id', 'id']);
+                  const name = pickString(obj, ['name']) || 'artifact';
+                  const mime = pickString(obj, ['mime_type', 'mimeType']);
+                  const url = artifactUrl(artId, pickString(obj, ['url']));
+                  const sizeBytes = typeof obj.size_bytes === 'number' ? obj.size_bytes : undefined;
+                  const isImage = mime.startsWith('image/');
+
+                  return (
+                    <div
+                      key={item.key}
+                      className="overflow-hidden rounded-xl border border-line bg-surface p-3"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-2">
+                          {isImage ? (
+                            <ImageIcon className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+                          ) : (
+                            <FileText className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+                          )}
+                          <span className="truncate font-mono text-[12px] font-medium text-ink">
+                            {name}
+                          </span>
+                          {sizeBytes && (
+                            <span className="shrink-0 font-mono text-[10.5px] text-ink-muted tabular-nums">
+                              {formatBytes(sizeBytes)}
+                            </span>
+                          )}
+                        </div>
+                        <span className="shrink-0 font-mono text-[10.5px] text-ink-muted tabular-nums">
+                          {formatClock(ev.created_at)}
+                        </span>
+                      </div>
+
+                      {isImage ? (
                         <button
                           type="button"
-                          onClick={handleTakeoverClick}
-                          disabled={takingOver}
-                          className="inline-flex items-center gap-1.5 rounded-md bg-amber-400 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 transition hover:bg-amber-300"
+                          onClick={() =>
+                            onOpenImage({
+                              url,
+                              name,
+                              mimeType: mime,
+                              sizeBytes,
+                              createdAt: ev.created_at,
+                            })
+                          }
+                          className="group relative mt-2.5 block w-full overflow-hidden rounded-lg border border-line-subtle bg-rail text-left transition cursor-pointer hover:border-line-strong"
                         >
-                          <MonitorPlay className="h-3.5 w-3.5" />
-                          Abrir Browser e Assumir Controle
+                          <img
+                            src={url}
+                            alt={name}
+                            loading="lazy"
+                            className="max-h-60 w-full bg-rail object-contain transition group-hover:scale-[1.01]"
+                          />
                         </button>
+                      ) : (
+                        <div className="mt-2">
+                          <a
+                            href={url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 rounded-md border border-line bg-canvas px-2.5 py-1 text-[12px] font-medium text-ink transition-colors hover:bg-elevated"
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            Open file
+                          </a>
+                        </div>
+                      )}
+                    </div>
+                  );
+                }
+
+                case 'preview_registered': {
+                  const name = pickString(obj, ['name']) || 'Web preview';
+                  const port = Number(obj.vm_port ?? obj.port ?? 0);
+                  const href = previewUrl(session.id, port, pickString(obj, ['path']));
+                  return (
+                    <div
+                      key={item.key}
+                      className="flex items-center justify-between gap-3 rounded-xl border border-line bg-surface px-3.5 py-2.5"
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <Globe className="h-4 w-4 shrink-0 text-status-success" />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-ink">
+                            <span className="truncate">{name}</span>
+                            {port > 0 && (
+                              <span className="rounded bg-elevated px-1.5 py-0.5 font-mono text-[10.5px] text-ink-secondary tabular-nums">
+                                :{port}
+                              </span>
+                            )}
+                          </div>
+                          <div className="truncate font-mono text-[10.5px] text-ink-muted">
+                            {href}
+                          </div>
+                        </div>
                       </div>
-                    )}
-                  </div>
-                );
-              }
+                      <a
+                        href={href}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line bg-canvas px-2.5 py-1 text-[12px] font-medium text-ink transition-colors hover:bg-elevated"
+                      >
+                        Open
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    </div>
+                  );
+                }
 
-              case 'takeover_change': {
-                const active = Boolean(obj.active);
-                return (
-                  <div
-                    key={`${ev.seq}-${ev.id}`}
-                    className="flex items-center gap-2 px-1 py-0.5 text-[11px] text-zinc-400"
-                  >
-                    <Hand className={`h-3 w-3 ${active ? 'text-amber-400' : 'text-emerald-400'}`} />
-                    <span>
-                      {active
-                        ? 'Operador assumiu o controle do browser (agente pausado)'
-                        : 'Controle do browser devolvido ao agente'}
-                    </span>
-                    <span className="ml-auto font-mono text-[10px] text-zinc-600 tabular-nums">
-                      {formatClock(ev.created_at)}
-                    </span>
-                  </div>
-                );
-              }
-
-              case 'state_change': {
-                const state = pickString(obj, ['state']) as SessionState;
-                const reason = pickString(obj, ['reason']);
-                return (
-                  <div
-                    key={`${ev.seq}-${ev.id}`}
-                    className="flex flex-wrap items-center gap-2 px-1 py-0.5 text-[11px] text-zinc-500"
-                  >
-                    <Info className="h-3 w-3 shrink-0 text-zinc-600" />
-                    <span>Estado</span>
-                    {state && <StateBadge state={state} compact />}
-                    {reason && <span className="truncate text-zinc-400">— {reason}</span>}
-                    <span className="ml-auto font-mono text-[10px] text-zinc-600 tabular-nums">
-                      {formatClock(ev.created_at)}
-                    </span>
-                  </div>
-                );
-              }
-
-              case 'error': {
-                const msg = pickString(obj, ['message', 'error', 'text']) || stringifyCompact(obj);
-                const phase = pickString(obj, ['phase', 'subtype']);
-                return (
-                  <div
-                    key={`${ev.seq}-${ev.id}`}
-                    className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-rose-300">
-                        <AlertCircle className="h-3.5 w-3.5" />
-                        Erro{phase ? ` (${phase})` : ''}
+                case 'takeover_change': {
+                  const active = Boolean(obj.active);
+                  return (
+                    <div
+                      key={item.key}
+                      className="flex items-center gap-2 py-0.5 text-[11.5px] text-ink-muted"
+                    >
+                      <Hand
+                        className={`h-3.5 w-3.5 shrink-0 ${
+                          active ? 'text-status-attention' : 'text-ink-muted'
+                        }`}
+                      />
+                      <span>
+                        {active
+                          ? 'You took control of the browser (agent paused)'
+                          : 'Browser control returned to agent'}
                       </span>
-                      <span className="font-mono text-[10px] text-rose-300/60 tabular-nums">
+                      <span className="ml-auto shrink-0 font-mono text-[10px] tabular-nums">
                         {formatClock(ev.created_at)}
                       </span>
                     </div>
-                    <pre className="mt-1.5 whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-rose-100">
-                      {msg}
-                    </pre>
-                  </div>
-                );
-              }
+                  );
+                }
 
-              case 'log':
-              default: {
-                const text =
-                  pickString(obj, ['text', 'message']) ||
-                  (obj.subtype
-                    ? `[${String(obj.subtype)}]${obj.model ? ` model=${String(obj.model)}` : ''}`
-                    : stringifyCompact(obj));
-                const stream = pickString(obj, ['stream']);
-                return (
-                  <div
-                    key={`${ev.seq}-${ev.id}`}
-                    className="flex items-start gap-2 rounded-md bg-zinc-900/40 px-2.5 py-1.5 font-mono text-[11px] text-zinc-400"
-                  >
-                    <Terminal className="mt-0.5 h-3 w-3 shrink-0 text-zinc-600" />
-                    <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">
-                      {stream ? `[${stream}] ` : ''}
-                      {text}
-                    </span>
-                    <span className="shrink-0 text-[10px] text-zinc-600 tabular-nums">
-                      {formatClock(ev.created_at)}
-                    </span>
-                  </div>
-                );
-              }
-            }
-          })}
+                case 'error': {
+                  const msg =
+                    pickString(obj, ['message', 'error', 'text']) || stringifyCompact(obj);
+                  const phase = pickString(obj, ['phase', 'subtype']);
+                  return (
+                    <div
+                      key={item.key}
+                      className="rounded-xl border border-status-danger/35 bg-status-danger-soft p-3.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-status-danger">
+                          <AlertCircle className="h-3.5 w-3.5" />
+                          Error{phase ? ` (${phase})` : ''}
+                        </span>
+                        <span className="font-mono text-[10.5px] text-status-danger/70 tabular-nums">
+                          {formatClock(ev.created_at)}
+                        </span>
+                      </div>
+                      <pre className="mt-1.5 whitespace-pre-wrap break-words font-mono text-[11.5px] leading-relaxed text-ink">
+                        {msg}
+                      </pre>
+                    </div>
+                  );
+                }
 
-          {events.length === 0 && (
-            <div className="flex items-center gap-2 rounded-lg border border-zinc-800/70 bg-zinc-900/30 px-3.5 py-3 text-xs text-zinc-400">
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
-              Aguardando eventos do ambiente da VM…
-            </div>
-          )}
+                default:
+                  return null;
+              }
+            })}
+
+            {events.length === 0 && !isTerminal && (
+              <div className="flex items-center gap-2.5 py-2 text-[12.5px] text-ink-secondary">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-ink-muted" />
+                <span>Starting session…</span>
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Floating Jump-to-Bottom Button */}
@@ -1178,111 +1212,140 @@ export function Timeline({
           <button
             type="button"
             onClick={scrollToBottom}
-            className="absolute bottom-3 right-4 inline-flex items-center gap-1 rounded-full border border-zinc-700 bg-zinc-900/95 px-3 py-1 text-[11px] font-medium text-zinc-200 shadow-lg backdrop-blur-xs transition hover:border-emerald-500/50 hover:text-emerald-200"
+            className="absolute bottom-3 right-5 inline-flex items-center gap-1.5 rounded-full border border-line bg-surface px-3 py-1.5 text-[11.5px] font-medium text-ink shadow-popover transition-colors cursor-pointer hover:bg-elevated"
           >
             <ArrowDown className="h-3 w-3" />
-            Mais recentes
+            Latest
           </button>
         )}
       </div>
 
-      {/* Bottom Message Composer */}
-      <form
-        onSubmit={handleSubmit}
-        className={`border-t p-3 ${
-          isActiveAuthLogin
-            ? 'border-emerald-500/40 bg-emerald-500/[0.05]'
-            : isNeedsHuman
-              ? 'border-amber-500/40 bg-amber-500/[0.06]'
-              : 'border-zinc-800/80 bg-[#0b0c0f]'
-        }`}
-      >
-        {sendError && (
-          <div className="mb-2 rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-200">
-            {sendError}
-          </div>
-        )}
-
-        <div className="mb-1.5 flex items-center justify-between gap-2">
-          <label
-            htmlFor="timeline-composer"
-            className={`inline-flex items-center gap-1.5 text-[11px] font-medium ${
-              isActiveAuthLogin
-                ? 'text-emerald-300'
-                : isNeedsHuman
-                  ? 'text-amber-300'
-                  : 'text-zinc-400'
-            }`}
-          >
-            {isActiveAuthLogin && <KeyRound className="h-3 w-3" />}
-            {isActiveAuthLogin
-              ? 'Colar código de autorização do Google'
-              : isNeedsHuman
-                ? 'Responder ao agente...'
-                : 'Enviar mensagem ao agente'}
-          </label>
-          <span className="font-mono text-[10px] text-zinc-500">
-            {isActiveAuthLogin
-              ? 'Enter conclui login • código ocultado na timeline'
-              : 'Enter envia • Shift+Enter quebra linha'}
-          </span>
-        </div>
-
-        <div className="flex items-end gap-2">
-          <textarea
-            id="timeline-composer"
-            ref={inputRef}
-            rows={2}
-            value={draft}
-            disabled={sending || authActionBusy !== null || isTerminal}
-            autoComplete={isActiveAuthLogin ? 'off' : undefined}
-            spellCheck={isActiveAuthLogin ? false : undefined}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                e.currentTarget.form?.requestSubmit();
-              }
-            }}
-            placeholder={
-              isTerminal
-                ? 'Sessão finalizada — não aceita novas mensagens.'
-                : session.state === 'hibernated'
-                  ? 'Sessão hibernada — envie uma mensagem para acordar a VM automaticamente...'
-                  : isActiveAuthLogin
-                    ? 'Cole aqui o código (ou URL de callback) exibido após autenticar...'
-                    : isNeedsHuman
-                      ? 'Responder ao agente... (ex: Login concluído, pode prosseguir!)'
-                      : 'Enviar orientação, ajuste ou novo passo...'
-            }
-            className={`min-h-[42px] flex-1 resize-none rounded-lg border px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none disabled:opacity-50 ${
-              isActiveAuthLogin
-                ? 'border-emerald-500/45 bg-zinc-950/90 font-mono focus:border-emerald-400'
-                : isNeedsHuman
-                  ? 'border-amber-500/45 bg-zinc-950/90 focus:border-amber-400'
-                  : 'border-zinc-800 bg-zinc-900/90 focus:border-emerald-500/60'
-            }`}
+      {/* Single Active Action Card (Needs Human / Auth Login) */}
+      {isNeedsHuman &&
+        activeHumanRequest &&
+        (activeHumanRequest.kind === 'auth_login' && activeHumanRequest.authUrl ? (
+          <AuthLoginCard
+            request={activeHumanRequest}
+            authUrl={activeHumanRequest.authUrl}
+            busyAction={authActionBusy}
+            disabledActions={sending || authActionBusy !== null}
+            onRetry={(reqId) => void handleAuthAction('retry', reqId)}
+            onCancel={(reqId) => void handleAuthAction('cancel', reqId)}
           />
-          <button
-            type="submit"
-            disabled={sending || authActionBusy !== null || isTerminal || !draft.trim()}
-            className={`inline-flex h-[42px] shrink-0 items-center gap-1.5 rounded-lg px-3.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-45 ${
-              isActiveAuthLogin
-                ? 'bg-emerald-500 text-zinc-950 hover:bg-emerald-400'
-                : isNeedsHuman
-                  ? 'bg-amber-400 text-zinc-950 hover:bg-amber-300'
-                  : 'bg-emerald-500 text-zinc-950 hover:bg-emerald-400'
+        ) : (
+          <div className="border-t border-status-attention/35 bg-status-attention-soft/60 px-4 py-3">
+            <div className="mx-auto max-w-[68ch]">
+              <div className="flex items-start gap-3">
+                <div className="mt-1">
+                  <StatusDot tone="attention" pulse size="md" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[12.5px] font-semibold text-ink">Input needed</span>
+                    {activeHumanRequest.needsBrowserTakeover && (
+                      <Badge tone="attention" size="sm">
+                        Browser action
+                      </Badge>
+                    )}
+                  </div>
+                  <p className="mt-1 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-ink">
+                    <TextWithHttpsLinks text={activeHumanRequest.question} />
+                  </p>
+                  {activeHumanRequest.reason && (
+                    <p className="mt-0.5 whitespace-pre-wrap break-words text-[12px] text-ink-secondary">
+                      <TextWithHttpsLinks text={activeHumanRequest.reason} />
+                    </p>
+                  )}
+
+                  {activeHumanRequest.needsBrowserTakeover && (
+                    <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        loading={takingOver}
+                        onClick={() => void handleTakeoverClick()}
+                        icon={<MonitorPlay className="h-3.5 w-3.5" />}
+                      >
+                        Open Browser &amp; Take Control
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        ))}
+
+      {/* Calm Slack-Style Composer */}
+      <form onSubmit={handleSubmit} className="shrink-0 bg-canvas px-4 pb-3.5 pt-2">
+        <div className="mx-auto max-w-[68ch]">
+          {sendError && (
+            <div className="mb-2 rounded-lg border border-status-danger/35 bg-status-danger-soft px-3 py-1.5 text-[12px] text-status-danger">
+              {sendError}
+            </div>
+          )}
+
+          <div
+            className={`overflow-hidden rounded-xl border bg-surface transition-colors focus-within:border-accent ${
+              isNeedsHuman ? 'border-status-attention/50' : 'border-line'
             }`}
           >
-            {sending ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : isActiveAuthLogin ? (
-              <KeyRound className="h-3.5 w-3.5" />
-            ) : (
-              <Send className="h-3.5 w-3.5" />
-            )}
-            {isActiveAuthLogin ? 'Concluir login' : isNeedsHuman ? 'Responder' : 'Enviar'}
-          </button>
+            <textarea
+              id="timeline-composer"
+              ref={inputRef}
+              rows={2}
+              value={draft}
+              disabled={sending || authActionBusy !== null || isTerminal}
+              autoComplete={isActiveAuthLogin ? 'off' : undefined}
+              spellCheck={isActiveAuthLogin ? false : undefined}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  e.currentTarget.form?.requestSubmit();
+                }
+              }}
+              placeholder={
+                isTerminal
+                  ? 'This session has ended.'
+                  : session.state === 'hibernated'
+                    ? 'Session paused — send a message to resume automatically…'
+                    : isActiveAuthLogin
+                      ? 'Paste authorization code or callback URL…'
+                      : isNeedsHuman
+                        ? 'Reply to the agent…'
+                        : 'Message the agent…'
+              }
+              className={`block w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1 text-[13.5px] leading-relaxed text-ink placeholder:text-ink-muted focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 ${
+                isActiveAuthLogin ? 'font-mono text-[12.5px]' : ''
+              }`}
+            />
+
+            <div className="flex items-center justify-between gap-2 px-3 pb-2 pt-1">
+              <span className="text-[11px] text-ink-muted">
+                {isActiveAuthLogin
+                  ? 'Code is redacted from the timeline'
+                  : 'Enter to send · Shift+Enter for new line'}
+              </span>
+
+              <Button
+                type="submit"
+                variant="primary"
+                size="xs"
+                loading={sending}
+                disabled={authActionBusy !== null || isTerminal || !draft.trim()}
+                icon={
+                  isActiveAuthLogin ? (
+                    <KeyRound className="h-3 w-3" />
+                  ) : (
+                    <Send className="h-3 w-3" />
+                  )
+                }
+              >
+                {isActiveAuthLogin ? 'Complete sign-in' : isNeedsHuman ? 'Reply' : 'Send'}
+              </Button>
+            </div>
+          </div>
         </div>
       </form>
     </div>

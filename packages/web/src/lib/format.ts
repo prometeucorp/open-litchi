@@ -10,15 +10,16 @@ export function formatMemMB(mb: number | undefined | null): string {
 }
 
 export function formatBytes(bytes: number | undefined | null): string {
-  if (!bytes || bytes <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB'];
+  if (!bytes || bytes <= 0 || !Number.isFinite(bytes)) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
   let idx = 0;
   let val = bytes;
   while (val >= 1024 && idx < units.length - 1) {
     val /= 1024;
     idx++;
   }
-  return `${val >= 10 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
+  if (idx === 0) return `${Math.round(val)} B`;
+  return `${val >= 100 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
 }
 
 export function formatElapsed(
@@ -44,25 +45,25 @@ export function formatElapsed(
 }
 
 export function formatRelativeTime(iso?: string | null, nowMs: number = Date.now()): string {
-  if (!iso) return 'nunca';
+  if (!iso) return 'never';
   const t = Date.parse(iso);
   if (Number.isNaN(t)) return '—';
   const diffSec = Math.max(0, Math.floor((nowMs - t) / 1000));
-  if (diffSec < 5) return 'agora';
-  if (diffSec < 60) return `há ${diffSec}s`;
+  if (diffSec < 10) return 'just now';
+  if (diffSec < 60) return `${diffSec}s ago`;
   const mins = Math.floor(diffSec / 60);
-  if (mins < 60) return `há ${mins}m`;
+  if (mins < 60) return `${mins}m ago`;
   const hours = Math.floor(mins / 60);
-  if (hours < 24) return `há ${hours}h`;
+  if (hours < 24) return `${hours}h ago`;
   const days = Math.floor(hours / 24);
-  return `há ${days}d`;
+  return `${days}d ago`;
 }
 
 export function formatClock(iso?: string | null): string {
   if (!iso) return '--:--:--';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '--:--:--';
-  return d.toLocaleTimeString('pt-BR', {
+  return d.toLocaleTimeString('en-US', {
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit',
@@ -138,7 +139,7 @@ export function sessionDisplayTitle(session: Session): string {
   if (session.title && session.title.trim()) return session.title.trim();
   const firstLine = (session.prompt || '').split('\n')[0]?.trim() || '';
   if (firstLine.length > 72) return `${firstLine.slice(0, 72)}…`;
-  return firstLine || `Sessão ${session.id.slice(0, 8)}`;
+  return firstLine || `Session ${session.id.slice(0, 8)}`;
 }
 
 export interface HumanRequestInfo {
@@ -198,7 +199,7 @@ export function parseHumanRequestPayload(
     requestId: reqId,
     question:
       pickString(obj, ['question', 'message', 'prompt', 'text']) ||
-      'O agente aguarda sua entrada para continuar.',
+      'The agent is waiting for your input to continue.',
     reason: pickString(obj, ['reason', 'context', 'detail']),
     needsBrowserTakeover: Boolean(obj.needs_browser_takeover ?? obj.needsBrowserTakeover ?? false),
     seq,
@@ -227,7 +228,7 @@ export function extractLatestHumanRequest(
   if (pendingRequestId) {
     return {
       requestId: pendingRequestId,
-      question: 'O agente pausou e aguarda uma resposta ou ação humana para prosseguir.',
+      question: 'The agent paused and needs your input to continue.',
       reason: '',
       needsBrowserTakeover: false,
       seq: 0,
@@ -355,7 +356,7 @@ export function triggerBadgeLabel(triggerType?: string): string {
     case 'webhook':
       return 'Webhook';
     case 'manual_trigger':
-      return 'Automação';
+      return 'Automation';
     default:
       return triggerType || 'UI';
   }

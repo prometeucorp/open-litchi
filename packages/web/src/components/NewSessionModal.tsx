@@ -1,23 +1,5 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
-import {
-  Box,
-  ChevronDown,
-  ChevronRight,
-  Cpu,
-  DollarSign,
-  FolderGit2,
-  HardDrive,
-  Infinity as InfinityIcon,
-  Layers,
-  Loader2,
-  MemoryStick,
-  Plus,
-  Rocket,
-  Server,
-  Shield,
-  Sparkles,
-  X,
-} from 'lucide-react';
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
+import { FolderGit2, Layers, Plus, Sparkles } from 'lucide-react';
 import type {
   CLIAdapter,
   CreateProjectRequest,
@@ -29,17 +11,45 @@ import type {
 } from '../types/api';
 import { api } from '../lib/api';
 import { formatMemMB } from '../lib/format';
+import { Badge, Button, Dialog, Disclosure, Field, Input, Select, Textarea } from './ui';
 
 const DEFAULT_CLI_ADAPTER: CLIAdapter = 'claude-code';
 const DEFAULT_RUNTIME_TYPE: RuntimeType = 'vm';
 const DEFAULT_VCPU = 2;
-const DEFAULT_MEMORY_MB = 4096;
+const DEFAULT_MEMORY_GB = 4;
 const DEFAULT_DISK_GB = 25;
+
+const AGENT_OPTIONS: ReadonlyArray<{ id: CLIAdapter; label: string }> = [
+  { id: 'claude-code', label: 'Claude Code' },
+  { id: 'antigravity', label: 'Antigravity' },
+  { id: 'codex', label: 'Codex' },
+  { id: 'opencode', label: 'OpenCode' },
+];
+
+const SAMPLE_BLUEPRINT_YAML = `version: 1
+runtime:
+  type: vm
+  vcpu: 2
+  memory: 4GiB
+  disk: 25GiB
+  timeout: 60m
+start:
+  commands:
+    - "npm install"
+services:
+  - name: web
+    command: "npm run dev -- --host 0.0.0.0 --port 3000"
+    port: 3000
+    preview: true
+agent:
+  default_cli: claude-code
+  browser: true
+`;
 
 interface ParsedBlueprintDefaults {
   runtimeType?: RuntimeType;
   vcpu?: number;
-  memoryMb?: number;
+  memoryGb?: number;
   diskGb?: number;
   cliAdapter?: CLIAdapter;
 }
@@ -60,14 +70,15 @@ function stripYamlScalar(raw: string): string {
   return withoutComment.trim();
 }
 
-function parseBlueprintMemoryMb(raw: string): number | undefined {
+function parseBlueprintMemoryGb(raw: string): number | undefined {
   const m = raw.trim().match(/^(\d+(?:\.\d+)?)\s*(gib|gb|mib|mb)?$/i);
   if (!m) return undefined;
   const val = Number(m[1]);
   if (!Number.isFinite(val) || val <= 0) return undefined;
   const unit = (m[2] || 'mb').toLowerCase();
-  const mb = unit === 'gib' || unit === 'gb' ? Math.round(val * 1024) : Math.round(val);
-  return mb >= 512 ? mb : undefined;
+  const gb = unit === 'gib' || unit === 'gb' ? val : val / 1024;
+  if (gb < 0.5) return undefined;
+  return Math.round(gb * 10) / 10;
 }
 
 function parseBlueprintDiskGb(raw: string): number | undefined {
@@ -130,8 +141,8 @@ function parseBlueprintDefaults(yaml: string | undefined | null): ParsedBlueprin
           out.vcpu = Math.min(32, n);
         }
       } else if (key === 'memory') {
-        const mb = parseBlueprintMemoryMb(val);
-        if (mb !== undefined) out.memoryMb = mb;
+        const gb = parseBlueprintMemoryGb(val);
+        if (gb !== undefined) out.memoryGb = gb;
       } else if (key === 'disk') {
         const gb = parseBlueprintDiskGb(val);
         if (gb !== undefined) out.diskGb = gb;
@@ -151,28 +162,12 @@ function parseBlueprintDefaults(yaml: string | undefined | null): ParsedBlueprin
   return out;
 }
 
-const SAMPLE_BLUEPRINT_YAML = `version: 1
-runtime:
-  type: vm
-  vcpu: 2
-  memory: 4GiB
-  disk: 25GiB
-  timeout: 60m
-start:
-  commands:
-    - "npm install"
-services:
-  - name: web
-    command: "npm run dev -- --host 0.0.0.0 --port 3000"
-    port: 3000
-    preview: true
-agent:
-  # claude-code | codex | opencode | antigravity
-  default_cli: claude-code
-  browser: true
-`;
+function formatGbLabel(gb: number): string {
+  const safe = Number.isFinite(gb) && gb > 0 ? gb : DEFAULT_MEMORY_GB;
+  return `${Number.isInteger(safe) ? safe : Number(safe.toFixed(1))} GB`;
+}
 
-interface NewSessionModalProps {
+export interface NewSessionModalProps {
   open: boolean;
   nodes: Node[];
   projects: Project[];
@@ -191,7 +186,11 @@ export function NewSessionModal({
   onCreateProject,
   onCreateSession,
 }: NewSessionModalProps) {
+  const formId = useId();
+  const promptRef = useRef<HTMLTextAreaElement>(null);
+
   const [selectedProjectId, setSelectedProjectId] = useState<string>('');
+  const [showCustomRepo, setShowCustomRepo] = useState(false);
   const [creatingProject, setCreatingProject] = useState(false);
   const [newProjName, setNewProjName] = useState('');
   const [newProjRepo, setNewProjRepo] = useState('');
@@ -205,50 +204,73 @@ export function NewSessionModal({
   const [cliAdapter, setCliAdapter] = useState<CLIAdapter>(DEFAULT_CLI_ADAPTER);
   const [runtimeType, setRuntimeType] = useState<RuntimeType>(DEFAULT_RUNTIME_TYPE);
   const [vcpu, setVcpu] = useState(DEFAULT_VCPU);
-  const [memoryMb, setMemoryMb] = useState(DEFAULT_MEMORY_MB);
+  const [memoryGb, setMemoryGb] = useState(DEFAULT_MEMORY_GB);
   const [diskGb, setDiskGb] = useState(DEFAULT_DISK_GB);
   const [nodeId, setNodeId] = useState('');
   const [persistent, setPersistent] = useState(false);
-  const [budgetUsd, setBudgetUsd] = useState<string>('');
-  const [showBlueprint, setShowBlueprint] = useState(false);
+  const [budgetUsd, setBudgetUsd] = useState('');
   const [blueprintYaml, setBlueprintYaml] = useState('');
 
-  // Golden snapshot availability for selected project
+  // Prebuilt environment availability for selected project
   const [projectSnapshots, setProjectSnapshots] = useState<Snapshot[]>([]);
   const [loadingSnapshots, setLoadingSnapshots] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const onlineNodes = nodes.filter((n) => n.status === 'online');
-  const readySnapshots = projectSnapshots.filter((s) => s.status === 'ready');
+  const onlineNodes = useMemo(() => nodes.filter((n) => n.status === 'online'), [nodes]);
+  const readySnapshots = useMemo(
+    () => projectSnapshots.filter((s) => s.status === 'ready'),
+    [projectSnapshots],
+  );
+  const selectedProject = useMemo(
+    () => projects.find((p) => p.id === selectedProjectId) ?? null,
+    [projects, selectedProjectId],
+  );
 
+  // Guard initialization so 4s polling of `projects` / `nodes` never overwrites user drafts
   const initialProjectId = initialProject?.id ?? null;
   const initialProjectRef = useRef(initialProject);
   initialProjectRef.current = initialProject;
+  const prevOpenRef = useRef(false);
 
-  // Pre-fill when opened from ProjectsView
   useEffect(() => {
-    if (!open || !initialProjectId) return;
-    const proj = initialProjectRef.current;
-    if (!proj) return;
-    setSelectedProjectId(proj.id);
-    setRepoUrl(proj.repo_url);
-    setDefaultBranch(proj.default_branch || 'main');
-    const yaml = proj.blueprint_yaml || '';
-    setBlueprintYaml(yaml);
-    const parsed = parseBlueprintDefaults(yaml);
-    setRuntimeType(parsed.runtimeType ?? DEFAULT_RUNTIME_TYPE);
-    setVcpu(parsed.vcpu ?? DEFAULT_VCPU);
-    setMemoryMb(parsed.memoryMb ?? DEFAULT_MEMORY_MB);
-    setDiskGb(parsed.diskGb ?? DEFAULT_DISK_GB);
-    setCliAdapter(parsed.cliAdapter ?? DEFAULT_CLI_ADAPTER);
+    const justOpened = open && !prevOpenRef.current;
+    prevOpenRef.current = open;
+    if (!open) return;
+
+    if (justOpened) {
+      setError(null);
+      window.requestAnimationFrame(() => {
+        promptRef.current?.focus();
+      });
+    }
+
+    if (justOpened && initialProjectId) {
+      const proj = initialProjectRef.current;
+      if (proj) {
+        setSelectedProjectId(proj.id);
+        setShowCustomRepo(false);
+        setCreatingProject(false);
+        setRepoUrl(proj.repo_url);
+        setDefaultBranch(proj.default_branch || 'main');
+        const yaml = proj.blueprint_yaml || '';
+        setBlueprintYaml(yaml);
+        const parsed = parseBlueprintDefaults(yaml);
+        setRuntimeType(parsed.runtimeType ?? DEFAULT_RUNTIME_TYPE);
+        setVcpu(parsed.vcpu ?? DEFAULT_VCPU);
+        setMemoryGb(parsed.memoryGb ?? DEFAULT_MEMORY_GB);
+        setDiskGb(parsed.diskGb ?? DEFAULT_DISK_GB);
+        setCliAdapter(parsed.cliAdapter ?? DEFAULT_CLI_ADAPTER);
+      }
+    }
   }, [open, initialProjectId]);
 
-  // Fetch Golden Snapshots when a project is selected
+  // Fetch prebuilt environments when a project is selected
   useEffect(() => {
     if (!open || !selectedProjectId) {
       setProjectSnapshots([]);
+      setLoadingSnapshots(false);
       return;
     }
     let cancelled = false;
@@ -269,21 +291,31 @@ export function NewSessionModal({
     };
   }, [open, selectedProjectId]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !submitting) onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, submitting, onClose]);
-
-  if (!open) return null;
+  const envSummary = useMemo(() => {
+    const runtimeLabel = runtimeType === 'container' ? 'Container' : 'VM';
+    const selectedNode = nodeId ? onlineNodes.find((n) => n.id === nodeId) : null;
+    const machineLabel = selectedNode ? selectedNode.name : 'Auto machine';
+    const parts = [
+      runtimeLabel,
+      `${vcpu || DEFAULT_VCPU} vCPU`,
+      formatGbLabel(memoryGb),
+      machineLabel,
+    ];
+    const parsedBudget = Number(budgetUsd);
+    if (Number.isFinite(parsedBudget) && parsedBudget > 0) {
+      parts.push(`$${parsedBudget.toFixed(2)} limit`);
+    }
+    if (persistent) {
+      parts.push('Stay awake');
+    }
+    return parts.join(' · ');
+  }, [runtimeType, vcpu, memoryGb, nodeId, onlineNodes, budgetUsd, persistent]);
 
   const handleProjectSelect = (projId: string) => {
     setSelectedProjectId(projId);
     const found = projects.find((p) => p.id === projId);
     if (found) {
+      setShowCustomRepo(false);
       setRepoUrl(found.repo_url);
       setDefaultBranch(found.default_branch || 'main');
       const yaml = found.blueprint_yaml || '';
@@ -291,22 +323,40 @@ export function NewSessionModal({
       const parsed = parseBlueprintDefaults(yaml);
       setRuntimeType(parsed.runtimeType ?? DEFAULT_RUNTIME_TYPE);
       setVcpu(parsed.vcpu ?? DEFAULT_VCPU);
-      setMemoryMb(parsed.memoryMb ?? DEFAULT_MEMORY_MB);
+      setMemoryGb(parsed.memoryGb ?? DEFAULT_MEMORY_GB);
       setDiskGb(parsed.diskGb ?? DEFAULT_DISK_GB);
       setCliAdapter(parsed.cliAdapter ?? DEFAULT_CLI_ADAPTER);
     } else {
+      setRepoUrl('');
+      setDefaultBranch('main');
       setBlueprintYaml('');
       setRuntimeType(DEFAULT_RUNTIME_TYPE);
       setVcpu(DEFAULT_VCPU);
-      setMemoryMb(DEFAULT_MEMORY_MB);
+      setMemoryGb(DEFAULT_MEMORY_GB);
       setDiskGb(DEFAULT_DISK_GB);
       setCliAdapter(DEFAULT_CLI_ADAPTER);
     }
   };
 
+  const handleToggleCustomRepo = () => {
+    setCreatingProject(false);
+    setShowCustomRepo((prev) => {
+      const next = !prev;
+      if (next) {
+        setSelectedProjectId('');
+      }
+      return next;
+    });
+  };
+
+  const handleToggleQuickProject = () => {
+    setShowCustomRepo(false);
+    setCreatingProject((prev) => !prev);
+  };
+
   const handleSaveNewProject = async () => {
     if (!newProjName.trim() || !newProjRepo.trim()) {
-      setError('Informe nome e URL do repositório para criar o projeto.');
+      setError('Enter both a project name and repository URL.');
       return;
     }
     setError(null);
@@ -322,11 +372,12 @@ export function NewSessionModal({
       setRepoUrl(created.repo_url);
       setDefaultBranch(created.default_branch || 'main');
       setCreatingProject(false);
+      setShowCustomRepo(false);
       setNewProjName('');
       setNewProjRepo('');
       setNewProjBranch('main');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Falha ao criar projeto');
+      setError(err instanceof Error ? err.message : 'Failed to create project.');
     } finally {
       setSavingProject(false);
     }
@@ -335,20 +386,21 @@ export function NewSessionModal({
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!prompt.trim()) {
-      setError('Descreva o prompt da tarefa para o agente.');
+      setError('Describe what the agent should work on.');
       return;
     }
     setError(null);
     setSubmitting(true);
     try {
       const parsedBudget = Number(budgetUsd);
+      const memoryMb = Math.max(512, Math.round((Number(memoryGb) || DEFAULT_MEMORY_GB) * 1024));
       const req: CreateSessionRequest = {
         prompt: prompt.trim(),
         cli_adapter: cliAdapter,
         runtime_type: runtimeType,
-        vcpu: Math.max(1, Math.min(32, Number(vcpu) || 2)),
-        memory_mb: Math.max(512, Number(memoryMb) || 4096),
-        disk_gb: Math.max(5, Number(diskGb) || 25),
+        vcpu: Math.max(1, Math.min(32, Math.round(Number(vcpu) || DEFAULT_VCPU))),
+        memory_mb: memoryMb,
+        disk_gb: Math.max(5, Math.round(Number(diskGb) || DEFAULT_DISK_GB)),
         persistent,
       };
       if (Number.isFinite(parsedBudget) && parsedBudget > 0) {
@@ -367,467 +419,418 @@ export function NewSessionModal({
       setError(null);
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Falha ao iniciar sessão');
+      setError(err instanceof Error ? err.message : 'Failed to start session.');
     } finally {
       setSubmitting(false);
     }
   };
 
+  const showRepoInputs = showCustomRepo || (projects.length === 0 && !creatingProject);
+
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm"
-      onClick={() => !submitting && onClose()}
-      role="dialog"
-      aria-modal="true"
-      aria-label="Nova Sessão"
-    >
-      <div
-        className="flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-zinc-800 bg-[#0c0d10] shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* Header */}
-        <div className="flex items-center justify-between border-b border-zinc-800/90 px-5 py-4">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-emerald-500/35 bg-emerald-500/10 text-emerald-400">
-              <Rocket className="h-4 w-4" />
-            </div>
-            <div>
-              <h2 className="text-sm font-semibold text-zinc-100">Nova Sessão Autônoma</h2>
-              <p className="text-xs text-zinc-400">
-                Provisiona um ambiente Linux isolado com browser e CLI do agente.
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            disabled={submitting}
-            className="rounded-md p-1.5 text-zinc-400 transition hover:bg-zinc-900 hover:text-zinc-200 disabled:opacity-40"
-            aria-label="Fechar"
+    <Dialog
+      open={open}
+      onClose={() => {
+        if (!submitting) onClose();
+      }}
+      closeOnBackdrop={!submitting}
+      size="lg"
+      title="New Session"
+      footer={
+        <>
+          <Button variant="secondary" size="md" onClick={onClose} disabled={submitting}>
+            Cancel
+          </Button>
+          <Button
+            variant="primary"
+            size="md"
+            type="submit"
+            form={formId}
+            loading={submitting}
+            disabled={!prompt.trim()}
           >
-            <X className="h-4 w-4" />
-          </button>
+            Start session
+          </Button>
+        </>
+      }
+    >
+      <form id={formId} onSubmit={handleSubmit} className="space-y-5">
+        {error && (
+          <div className="rounded-lg border border-status-danger/30 bg-status-danger-soft px-3.5 py-2.5 text-[12.5px] text-status-danger">
+            {error}
+          </div>
+        )}
+
+        {onlineNodes.length === 0 && (
+          <div className="rounded-lg border border-status-attention/30 bg-status-attention-soft px-3.5 py-2.5 text-[12.5px] text-status-attention">
+            No machines are online right now. Connect a machine in Machines before starting a session.
+          </div>
+        )}
+
+        {/* 1. Task Prompt + Optional Title */}
+        <div className="space-y-2.5">
+          <Field
+            label="Task prompt"
+            htmlFor="new-session-prompt"
+            required
+            labelRight={<span className="font-mono text-[11px] text-ink-muted">⌘/Ctrl + Enter</span>}
+          >
+            <Textarea
+              ref={promptRef}
+              id="new-session-prompt"
+              rows={4}
+              required
+              value={prompt}
+              onChange={(e) => setPrompt(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                  e.preventDefault();
+                  e.currentTarget.form?.requestSubmit();
+                }
+              }}
+              placeholder="What should the agent build, fix, or investigate?"
+              className="min-h-[108px] resize-y text-[13.5px]"
+            />
+          </Field>
+
+          <Input
+            id="new-session-title"
+            type="text"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            placeholder="Optional title (auto-generated if left blank)"
+            aria-label="Optional session title"
+          />
         </div>
 
-        {/* Form Body */}
-        <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col">
-          <div className="flex-1 space-y-4 overflow-y-auto p-5">
-          {error && (
-            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200">
-              {error}
-            </div>
-          )}
-
-          {onlineNodes.length === 0 && (
-            <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
-              Nenhum node online conectado no momento. Conecte um <code className="font-mono">litchi-node</code> antes de criar uma sessão.
-            </div>
-          )}
-
-          {/* Project & Repo + Golden Snapshot Indicator */}
-          <div className="space-y-3 rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-3.5">
-            <div className="flex items-center justify-between gap-2">
-              <label className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
-                <FolderGit2 className="h-3.5 w-3.5 text-zinc-400" />
-                Projeto / Repositório
-              </label>
-              <button
-                type="button"
-                onClick={() => setCreatingProject((v) => !v)}
-                className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium text-emerald-400 transition hover:bg-emerald-500/10"
+        {/* 2. Project / Repository */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <label
+              htmlFor="new-session-project"
+              className="text-[12.5px] font-medium text-ink"
+            >
+              Project / Repository
+            </label>
+            <div className="flex items-center gap-1">
+              {projects.length > 0 && (
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  onClick={handleToggleCustomRepo}
+                  className={showCustomRepo ? 'bg-elevated text-ink' : ''}
+                >
+                  {showCustomRepo ? 'Saved project' : 'Custom repo'}
+                </Button>
+              )}
+              <Button
+                variant="ghost"
+                size="xs"
+                icon={<Plus className="h-3.5 w-3.5" />}
+                onClick={handleToggleQuickProject}
+                className={creatingProject ? 'bg-elevated text-ink' : ''}
               >
-                <Plus className="h-3 w-3" />
-                {creatingProject ? 'Cancelar projeto' : 'Salvar como Projeto'}
-              </button>
+                {creatingProject ? 'Cancel' : 'Quick project'}
+              </Button>
             </div>
+          </div>
 
-            {creatingProject ? (
-              <div className="space-y-2.5 rounded-md border border-emerald-500/30 bg-emerald-500/[0.04] p-3">
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                  <input
+          {creatingProject ? (
+            <div className="space-y-2.5 rounded-lg border border-line bg-rail/60 p-3">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                <div className="sm:col-span-2">
+                  <Input
                     type="text"
                     value={newProjName}
                     onChange={(e) => setNewProjName(e.target.value)}
-                    placeholder="Nome do projeto (ex: example-backend)"
-                    className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
-                  />
-                  <input
-                    type="text"
-                    value={newProjBranch}
-                    onChange={(e) => setNewProjBranch(e.target.value)}
-                    placeholder="Branch padrão (main)"
-                    className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
+                    placeholder="Project name (e.g. web-app)"
+                    aria-label="Project name"
                   />
                 </div>
-                <input
+                <Input
                   type="text"
-                  value={newProjRepo}
-                  onChange={(e) => setNewProjRepo(e.target.value)}
-                  placeholder="https://github.com/org/repo.git"
-                  className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
+                  mono
+                  value={newProjBranch}
+                  onChange={(e) => setNewProjBranch(e.target.value)}
+                  placeholder="main"
+                  aria-label="Default branch"
                 />
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    onClick={handleSaveNewProject}
-                    disabled={savingProject}
-                    className="inline-flex items-center gap-1.5 rounded-md bg-emerald-500 px-3 py-1 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:opacity-50"
-                  >
-                    {savingProject && <Loader2 className="h-3 w-3 animate-spin" />}
-                    Criar Projeto
-                  </button>
-                </div>
               </div>
-            ) : (
-              <div className="space-y-2.5">
-                {projects.length > 0 && (
-                  <select
-                    value={selectedProjectId}
-                    onChange={(e) => handleProjectSelect(e.target.value)}
-                    className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-2 text-xs text-zinc-100 focus:border-emerald-500/60 focus:outline-none"
-                  >
-                    <option value="">Avulso (sem projeto salvo)</option>
-                    {projects.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name} — {p.repo_url}
-                      </option>
-                    ))}
-                  </select>
-                )}
-
-                {selectedProjectId && (
-                  <div className="flex items-center gap-2 rounded-md border border-zinc-800/80 bg-zinc-900/60 px-2.5 py-1.5 text-[11px]">
-                    <Layers
-                      className={`h-3.5 w-3.5 shrink-0 ${
-                        readySnapshots.length > 0 ? 'text-emerald-400' : 'text-zinc-500'
-                      }`}
-                    />
-                    {loadingSnapshots ? (
-                      <span className="text-zinc-400">Verificando Golden Snapshots…</span>
-                    ) : readySnapshots.length > 0 ? (
-                      <span className="text-emerald-300">
-                        Golden Snapshot aquecido disponível em {readySnapshots.length} node(s) — clone CoW instantâneo
-                      </span>
-                    ) : (
-                      <span className="text-zinc-400">
-                        Sem Golden Snapshot pronto — iniciará a partir da imagem base
-                      </span>
-                    )}
-                  </div>
-                )}
-
-                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-                  <input
-                    type="text"
-                    value={repoUrl}
-                    onChange={(e) => setRepoUrl(e.target.value)}
-                    placeholder="URL Git (opcional — ex: https://github.com/org/repo)"
-                    className="sm:col-span-2 rounded-md border border-zinc-800 bg-zinc-900 px-3 py-2 font-mono text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
-                  />
-                  <input
-                    type="text"
-                    value={defaultBranch}
-                    onChange={(e) => setDefaultBranch(e.target.value)}
-                    placeholder="Branch base (main)"
-                    className="rounded-md border border-zinc-800 bg-zinc-900 px-3 py-2 font-mono text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
-                  />
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Title & Prompt */}
-          <div className="space-y-3">
-            <div>
-              <label htmlFor="session-title" className="mb-1 block text-xs font-medium text-zinc-300">
-                Título <span className="text-zinc-500">(opcional)</span>
-              </label>
-              <input
-                id="session-title"
+              <Input
                 type="text"
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                placeholder="Ex: Corrigir checkout e validar fluxo no browser"
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-900/90 px-3 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
+                mono
+                value={newProjRepo}
+                onChange={(e) => setNewProjRepo(e.target.value)}
+                placeholder="https://github.com/org/repo.git"
+                aria-label="Repository URL"
               />
-            </div>
-
-            <div>
-              <div className="mb-1 flex items-center justify-between">
-                <label htmlFor="session-prompt" className="text-xs font-medium text-zinc-300">
-                  Prompt da Tarefa <span className="text-rose-400">*</span>
-                </label>
-                <span className="font-mono text-[10px] text-zinc-500">⌘/Ctrl + Enter</span>
-              </div>
-              <textarea
-                id="session-prompt"
-                rows={4}
-                required
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                onKeyDown={(e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                    e.preventDefault();
-                    e.currentTarget.form?.requestSubmit();
-                  }
-                }}
-                placeholder="Descreva o que o agente deve implementar, testar no browser e validar..."
-                className="w-full resize-y rounded-lg border border-zinc-800 bg-zinc-900/90 px-3 py-2.5 text-xs leading-relaxed text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
-              />
-            </div>
-          </div>
-
-          {/* CLI Adapter Picker (claude-code / codex / opencode / antigravity) */}
-          <div>
-            <label className="mb-1.5 block text-xs font-medium text-zinc-300">CLI do Agente</label>
-            <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 p-1 sm:grid-cols-4">
-              {(
-                [
-                  { id: 'claude-code', label: 'Claude Code' },
-                  { id: 'codex', label: 'Codex' },
-                  { id: 'opencode', label: 'OpenCode' },
-                  { id: 'antigravity', label: 'Antigravity' },
-                ] as const
-              ).map((cli) => (
-                <button
-                  key={cli.id}
-                  type="button"
-                  onClick={() => setCliAdapter(cli.id)}
-                  className={`rounded-md py-1.5 font-mono text-xs font-medium transition ${
-                    cliAdapter === cli.id
-                      ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/40'
-                      : 'text-zinc-400 hover:text-zinc-200'
-                  }`}
+              <div className="flex justify-end gap-2">
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  onClick={() => setCreatingProject(false)}
+                  disabled={savingProject}
                 >
-                  {cli.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Runtime & Node & Budget/Persistence */}
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            {/* Runtime Toggle */}
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-zinc-300">Runtime</label>
-              <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 p-1">
-                <button
-                  type="button"
-                  onClick={() => setRuntimeType('vm')}
-                  className={`flex items-center justify-center gap-1 rounded-md py-1.5 text-xs font-medium transition ${
-                    runtimeType === 'vm'
-                      ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/40'
-                      : 'text-zinc-400 hover:text-zinc-200'
-                  }`}
+                  Cancel
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  loading={savingProject}
+                  onClick={() => void handleSaveNewProject()}
                 >
-                  <Shield className="h-3.5 w-3.5" />
-                  VM
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setRuntimeType('container')}
-                  className={`flex items-center justify-center gap-1 rounded-md py-1.5 text-xs font-medium transition ${
-                    runtimeType === 'container'
-                      ? 'bg-sky-500/15 text-sky-300 ring-1 ring-sky-500/40'
-                      : 'text-zinc-400 hover:text-zinc-200'
-                  }`}
-                >
-                  <Box className="h-3.5 w-3.5" />
-                  Container
-                </button>
+                  Save project
+                </Button>
               </div>
             </div>
-
-            {/* Node Selector */}
-            <div>
-              <label htmlFor="node-selector" className="mb-1.5 flex items-center gap-1 text-xs font-medium text-zinc-300">
-                <Server className="h-3 w-3 text-zinc-400" />
-                Node Alvo
-              </label>
-              <select
-                id="node-selector"
-                value={nodeId}
-                onChange={(e) => setNodeId(e.target.value)}
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-2 text-xs text-zinc-100 focus:border-emerald-500/60 focus:outline-none"
+          ) : showRepoInputs ? (
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <div className="sm:col-span-2">
+                <Input
+                  id="new-session-project"
+                  type="text"
+                  mono
+                  leadingIcon={<FolderGit2 className="h-3.5 w-3.5" />}
+                  value={repoUrl}
+                  onChange={(e) => setRepoUrl(e.target.value)}
+                  placeholder="https://github.com/org/repo (optional)"
+                  aria-label="Repository URL"
+                />
+              </div>
+              <Input
+                type="text"
+                mono
+                value={defaultBranch}
+                onChange={(e) => setDefaultBranch(e.target.value)}
+                placeholder="main"
+                aria-label="Base branch"
+              />
+            </div>
+          ) : (
+            <div className="space-y-2">
+              <Select
+                id="new-session-project"
+                value={selectedProjectId}
+                onChange={(e) => handleProjectSelect(e.target.value)}
               >
-                <option value="">Automático ({onlineNodes.length} online)</option>
-                {onlineNodes.map((n) => (
-                  <option key={n.id} value={n.id}>
-                    {n.name} ({formatMemMB(n.capabilities?.memory_free_mb)} livre)
+                <option value="">No project (blank workspace)</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
                   </option>
                 ))}
-              </select>
-            </div>
+              </Select>
 
-            {/* Budget USD */}
-            <div>
-              <label htmlFor="budget-usd" className="mb-1.5 flex items-center gap-1 text-xs font-medium text-zinc-300">
-                <DollarSign className="h-3 w-3 text-zinc-400" />
-                Budget USD
-              </label>
-              <input
-                id="budget-usd"
-                type="number"
-                min={0}
-                step={0.5}
-                value={budgetUsd}
-                onChange={(e) => setBudgetUsd(e.target.value)}
-                placeholder="Sem limite (ex: 5.00)"
-                className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-2 font-mono text-xs text-zinc-100 tabular-nums placeholder:text-zinc-500 focus:border-emerald-500/60 focus:outline-none"
-              />
+              {selectedProject && (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-0.5 text-[11.5px] text-ink-muted">
+                  <span className="truncate font-mono">
+                    {selectedProject.repo_url} · {selectedProject.default_branch || 'main'}
+                  </span>
+                  {loadingSnapshots ? (
+                    <span className="inline-flex items-center gap-1 text-ink-muted">
+                      <Layers className="h-3 w-3" />
+                      Checking environment…
+                    </span>
+                  ) : readySnapshots.length > 0 ? (
+                    <Badge tone="success" size="sm" dot>
+                      Prebuilt environment ready · fast start
+                    </Badge>
+                  ) : null}
+                </div>
+              )}
             </div>
+          )}
+        </div>
+
+        {/* 3. Agent Selector */}
+        <Field label="Agent">
+          <div
+            role="radiogroup"
+            aria-label="Agent"
+            className="grid grid-cols-2 gap-1 rounded-lg border border-line bg-rail p-1 sm:grid-cols-4"
+          >
+            {AGENT_OPTIONS.map((agent) => {
+              const active = cliAdapter === agent.id;
+              return (
+                <button
+                  key={agent.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  onClick={() => setCliAdapter(agent.id)}
+                  className={`rounded-md px-2.5 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 ${
+                    active
+                      ? 'bg-elevated text-ink shadow-2xs'
+                      : 'text-ink-secondary hover:text-ink'
+                  }`}
+                >
+                  {agent.label}
+                </button>
+              );
+            })}
+          </div>
+        </Field>
+
+        {/* Advanced Environment & Limits Disclosure */}
+        <Disclosure
+          title="Environment & limits"
+          summary={<span className="font-mono tabular-nums">{envSummary}</span>}
+          variant="subtle"
+          contentClassName="space-y-4"
+        >
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label="Machine" htmlFor="new-session-machine">
+              <Select
+                id="new-session-machine"
+                value={nodeId}
+                onChange={(e) => setNodeId(e.target.value)}
+              >
+                <option value="">Auto ({onlineNodes.length} online)</option>
+                {onlineNodes.map((n) => (
+                  <option key={n.id} value={n.id}>
+                    {n.name} ({formatMemMB(n.capabilities?.memory_free_mb)} free)
+                  </option>
+                ))}
+              </Select>
+            </Field>
+
+            <Field label="Runtime">
+              <div className="grid h-9 grid-cols-2 gap-1 rounded-lg border border-line bg-surface p-0.5">
+                {(
+                  [
+                    { id: 'vm', label: 'VM' },
+                    { id: 'container', label: 'Container' },
+                  ] as const
+                ).map((rt) => {
+                  const active = runtimeType === rt.id;
+                  return (
+                    <button
+                      key={rt.id}
+                      type="button"
+                      onClick={() => setRuntimeType(rt.id)}
+                      className={`rounded-md text-[12.5px] font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 ${
+                        active
+                          ? 'bg-elevated text-ink shadow-2xs'
+                          : 'text-ink-secondary hover:text-ink'
+                      }`}
+                    >
+                      {rt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </Field>
           </div>
 
-          {/* Persistent toggle */}
-          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-lg border border-zinc-800/80 bg-zinc-950/60 px-3.5 py-2.5 transition hover:border-zinc-700">
-            <div className="flex items-center gap-2.5">
-              <InfinityIcon className="h-4 w-4 text-violet-400" />
-              <div>
-                <div className="text-xs font-medium text-zinc-200">Ambiente Persistente</div>
-                <div className="text-[11px] text-zinc-500">
-                  Preserva a VM entre ciclos sem auto-hibernação agressiva nem destruição ao concluir.
-                </div>
-              </div>
-            </div>
-            <input
-              type="checkbox"
-              checked={persistent}
-              onChange={(e) => setPersistent(e.target.checked)}
-              className="h-4 w-4 rounded border-zinc-700 bg-zinc-900 accent-emerald-500"
-            />
-          </label>
-
-          {/* Quotas: vCPU / RAM / Disk */}
-          <div className="grid grid-cols-3 gap-3 rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-3">
-            <div>
-              <label htmlFor="quota-vcpu" className="mb-1 flex items-center gap-1 text-[11px] font-medium text-zinc-400">
-                <Cpu className="h-3 w-3" />
-                vCPU
-              </label>
-              <input
-                id="quota-vcpu"
+          <div className="grid grid-cols-3 gap-3">
+            <Field label="vCPU" htmlFor="new-session-vcpu">
+              <Input
+                id="new-session-vcpu"
                 type="number"
+                mono
                 min={1}
                 max={32}
                 value={vcpu}
                 onChange={(e) => setVcpu(Number(e.target.value))}
-                className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 tabular-nums focus:border-emerald-500/60 focus:outline-none"
+                className="tabular-nums"
               />
-            </div>
-            <div>
-              <label htmlFor="quota-ram" className="mb-1 flex items-center gap-1 text-[11px] font-medium text-zinc-400">
-                <MemoryStick className="h-3 w-3" />
-                RAM (MB)
-              </label>
-              <input
-                id="quota-ram"
+            </Field>
+            <Field label="Memory (GB)" htmlFor="new-session-memory">
+              <Input
+                id="new-session-memory"
                 type="number"
-                min={512}
-                step={512}
-                value={memoryMb}
-                onChange={(e) => setMemoryMb(Number(e.target.value))}
-                className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 tabular-nums focus:border-emerald-500/60 focus:outline-none"
+                mono
+                min={0.5}
+                max={256}
+                step={0.5}
+                value={memoryGb}
+                onChange={(e) => setMemoryGb(Number(e.target.value))}
+                className="tabular-nums"
               />
-            </div>
-            <div>
-              <label htmlFor="quota-disk" className="mb-1 flex items-center gap-1 text-[11px] font-medium text-zinc-400">
-                <HardDrive className="h-3 w-3" />
-                Disco (GB)
-              </label>
-              <input
-                id="quota-disk"
+            </Field>
+            <Field label="Disk (GB)" htmlFor="new-session-disk">
+              <Input
+                id="new-session-disk"
                 type="number"
+                mono
                 min={5}
+                max={2000}
                 step={5}
                 value={diskGb}
                 onChange={(e) => setDiskGb(Number(e.target.value))}
-                className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-100 tabular-nums focus:border-emerald-500/60 focus:outline-none"
+                className="tabular-nums"
               />
+            </Field>
+          </div>
+
+          <Field label="Budget limit (USD)" htmlFor="new-session-budget">
+            <Input
+              id="new-session-budget"
+              type="number"
+              mono
+              min={0}
+              step={0.5}
+              value={budgetUsd}
+              onChange={(e) => setBudgetUsd(e.target.value)}
+              placeholder="No limit (e.g. 5.00)"
+              className="tabular-nums"
+            />
+          </Field>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={persistent}
+            onClick={() => setPersistent((v) => !v)}
+            className="flex w-full items-center justify-between gap-3 rounded-lg border border-line bg-surface px-3.5 py-2.5 text-left transition-colors cursor-pointer hover:border-line-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
+          >
+            <div className="min-w-0">
+              <div className="text-[12.5px] font-medium text-ink">Keep machine awake</div>
+              <div className="text-[11.5px] text-ink-muted">Skip automatic idle pause</div>
             </div>
-          </div>
-
-          {/* Optional litchi.yaml override */}
-          <div className="rounded-lg border border-zinc-800/80 bg-zinc-950/50">
-            <button
-              type="button"
-              onClick={() => setShowBlueprint((v) => !v)}
-              className="flex w-full items-center justify-between px-3.5 py-2.5 text-left text-xs font-medium text-zinc-300 transition hover:text-zinc-100"
+            <span
+              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                persistent ? 'bg-ink' : 'bg-elevated border border-line'
+              }`}
             >
-              <span className="flex items-center gap-1.5">
-                {showBlueprint ? (
-                  <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
-                ) : (
-                  <ChevronRight className="h-3.5 w-3.5 text-zinc-400" />
-                )}
-                Override de <code className="font-mono text-emerald-400">litchi.yaml</code>
-                {blueprintYaml.trim() && (
-                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
-                    ativo
-                  </span>
-                )}
+              <span
+                className={`inline-block h-3.5 w-3.5 rounded-full transition-transform ${
+                  persistent ? 'translate-x-5 bg-canvas' : 'translate-x-0.5 bg-ink-muted'
+                }`}
+              />
+            </span>
+          </button>
+
+          <Disclosure
+            variant="inline"
+            title="Custom litchi.yaml"
+            summary={blueprintYaml.trim() ? 'Override active' : 'Optional'}
+            contentClassName="space-y-2"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11.5px] text-ink-muted">
+                Override startup commands, services, or runtime defaults for this session.
               </span>
-              <span className="text-[11px] text-zinc-500">opcional</span>
-            </button>
-
-            {showBlueprint && (
-              <div className="border-t border-zinc-800/80 p-3 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] text-zinc-400">
-                    Substitui ou define hooks <code className="font-mono">start</code> e <code className="font-mono">services</code> na VM.
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setBlueprintYaml(SAMPLE_BLUEPRINT_YAML)}
-                    className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-emerald-400 transition hover:bg-emerald-500/10"
-                  >
-                    <Sparkles className="h-3 w-3" />
-                    Inserir exemplo
-                  </button>
-                </div>
-                <textarea
-                  rows={8}
-                  value={blueprintYaml}
-                  onChange={(e) => setBlueprintYaml(e.target.value)}
-                  spellCheck={false}
-                  placeholder="# Cole um blueprint litchi.yaml customizado..."
-                  className="w-full rounded-md border border-zinc-800 bg-zinc-950 p-2.5 font-mono text-[11px] leading-relaxed text-zinc-200 placeholder:text-zinc-600 focus:border-emerald-500/60 focus:outline-none"
-                />
-              </div>
-            )}
-          </div>
-
-          </div>
-
-          {/* Sticky Footer Actions */}
-          <div className="flex shrink-0 items-center justify-end gap-2.5 border-t border-zinc-800/80 bg-[#0b0c0f] px-5 py-3.5">
-            <button
-              type="button"
-              onClick={onClose}
-              disabled={submitting}
-              className="rounded-lg border border-zinc-800 px-3.5 py-2 text-xs font-medium text-zinc-300 transition hover:bg-zinc-900 disabled:opacity-40"
-            >
-              Cancelar
-            </button>
-            <button
-              type="submit"
-              disabled={submitting || !prompt.trim()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {submitting ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  Iniciando...
-                </>
-              ) : (
-                <>
-                  <Rocket className="h-3.5 w-3.5" />
-                  Lançar Sessão
-                </>
-              )}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
+              <Button
+                variant="ghost"
+                size="xs"
+                icon={<Sparkles className="h-3 w-3" />}
+                onClick={() => setBlueprintYaml(SAMPLE_BLUEPRINT_YAML)}
+              >
+                Insert template
+              </Button>
+            </div>
+            <Textarea
+              rows={7}
+              mono
+              spellCheck={false}
+              value={blueprintYaml}
+              onChange={(e) => setBlueprintYaml(e.target.value)}
+              placeholder="# Paste a custom litchi.yaml override..."
+            />
+          </Disclosure>
+        </Disclosure>
+      </form>
+    </Dialog>
   );
 }

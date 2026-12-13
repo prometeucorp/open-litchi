@@ -2118,22 +2118,24 @@ func TestM3AntigravityAuthHumanReplyRedaction(t *testing.T) {
 	if err := json.Unmarshal(wsEv.Payload, &wsPayload); err != nil {
 		t.Fatalf("unmarshal WS payload: %v", err)
 	}
-	if wsPayload["reply"] != "Código de autorização enviado (ocultado por segurança)" ||
+	if wsPayload["reply"] != "Authorization code submitted (redacted)" ||
 		wsPayload["redacted"] != true ||
 		wsPayload["kind"] != "auth_login" ||
 		wsPayload["request_id"] != reqID1 {
 		t.Fatalf("unexpected redacted WS human_reply payload: %+v", wsPayload)
 	}
 
-	// 2. Send retry and cancel replies with explicit agy-auth-* request IDs.
+	// 2. Send retry and cancel replies with explicit agy-auth-* request IDs (English and legacy aliases).
 	for _, tc := range []struct {
 		reqID    string
 		rawReply string
 		wantText string
 	}{
-		{"agy-auth-req-2", "retry", "Solicitou novo link de login"},
-		{"agy-auth-req-3", "gerar novo link", "Solicitou novo link de login"},
-		{"agy-auth-req-4", "cancelar", "Cancelou login do Antigravity"},
+		{"agy-auth-req-2", "retry", "Requested a new sign-in link"},
+		{"agy-auth-req-2b", "new link", "Requested a new sign-in link"},
+		{"agy-auth-req-3", "gerar novo link", "Requested a new sign-in link"},
+		{"agy-auth-req-4", "cancel", "Cancelled Antigravity sign-in"},
+		{"agy-auth-req-4b", "cancelar", "Cancelled Antigravity sign-in"},
 	} {
 		resp := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
 			"request_id": tc.reqID,
@@ -2185,20 +2187,20 @@ func TestM3AntigravityAuthHumanReplyRedaction(t *testing.T) {
 
 	// Verify RPC node.session.human_reply received EVERY RAW secret verbatim!
 	rpcMu.Lock()
-	if len(humanReplies) != 6 {
-		t.Fatalf("expected 6 node.session.human_reply RPC calls, got %d: %+v", len(humanReplies), humanReplies)
+	if len(humanReplies) != 8 {
+		t.Fatalf("expected 8 node.session.human_reply RPC calls, got %d: %+v", len(humanReplies), humanReplies)
 	}
 	if humanReplies[0].RequestID != reqID1 || humanReplies[0].Reply != rawSecretCallback {
 		t.Fatalf("RPC[0] = %+v, want raw callback URL verbatim", humanReplies[0])
 	}
-	if humanReplies[1].Reply != "retry" || humanReplies[2].Reply != "gerar novo link" || humanReplies[3].Reply != "cancelar" {
-		t.Fatalf("unexpected retry/cancel RPC replies: %+v", humanReplies[1:4])
+	if humanReplies[1].Reply != "retry" || humanReplies[2].Reply != "new link" || humanReplies[3].Reply != "gerar novo link" || humanReplies[4].Reply != "cancel" || humanReplies[5].Reply != "cancelar" {
+		t.Fatalf("unexpected retry/cancel RPC replies: %+v", humanReplies[1:6])
 	}
-	if humanReplies[4].RequestID != "custom-auth-req-9" || humanReplies[4].Reply != "4/0ANonPrefixedSecretCode555" {
-		t.Fatalf("RPC[4] = %+v, want raw secret code verbatim", humanReplies[4])
+	if humanReplies[6].RequestID != "custom-auth-req-9" || humanReplies[6].Reply != "4/0ANonPrefixedSecretCode555" {
+		t.Fatalf("RPC[6] = %+v, want raw secret code verbatim", humanReplies[6])
 	}
-	if humanReplies[5].RequestID != "hr-regular-1" || humanReplies[5].Reply != "Proceed with deploy" {
-		t.Fatalf("RPC[5] = %+v, want normal reply verbatim", humanReplies[5])
+	if humanReplies[7].RequestID != "hr-regular-1" || humanReplies[7].Reply != "Proceed with deploy" {
+		t.Fatalf("RPC[7] = %+v, want normal reply verbatim", humanReplies[7])
 	}
 	rpcMu.Unlock()
 
