@@ -116,7 +116,7 @@ type SessionStartParams struct {
 	DefaultBranch      string                 `json:"default_branch,omitempty"`
 	BranchName         string                 `json:"branch_name,omitempty"`
 	Prompt             string                 `json:"prompt"`
-	CLIAdapter         string                 `json:"cli_adapter"`  // "claude-code" | "codex" | "opencode"
+	CLIAdapter         string                 `json:"cli_adapter"`  // "claude-code" | "codex" | "opencode" | "antigravity"
 	RuntimeType        string                 `json:"runtime_type"` // "vm" | "container"
 	VCPU               int                    `json:"vcpu"`
 	MemoryMB           int                    `json:"memory_mb"`

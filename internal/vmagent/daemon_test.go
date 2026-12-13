@@ -1358,3 +1358,208 @@ agent:
 		t.Fatalf("expected vm.resume to fail with resume command output, got: %v", err)
 	}
 }
+
+func TestDaemonAntigravityAdapterWiringLLMProxyAndSnapshotScrubbing(t *testing.T) {
+	tmp := t.TempDir()
+	workspace := filepath.Join(tmp, "ws")
+	isolatedHome := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(isolatedHome, 0o700); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+	t.Setenv("HOME", isolatedHome)
+	t.Setenv("GEMINI_API_KEY", "host-secret-must-be-scrubbed-in-snapshot")
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS_JSON", `{"type":"service_account","private_key":"must-scrub"}`)
+
+	// Seed auth dirs that MUST be scrubbed by vm.snapshot.build_steps.
+	for _, rel := range []string{
+		filepath.Join(".gemini", "oauth.json"),
+		filepath.Join(".config", "antigravity", "session.json"),
+		filepath.Join(".config", "gcloud", "application_default_credentials.json"),
+	} {
+		p := filepath.Join(isolatedHome, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(p, []byte("secret"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	// Synthetic agy script that calls $GOOGLE_GEMINI_BASE_URL through the VM-local LLM proxy relay
+	// and handles two persistent stream-json turns.
+	argsOut := filepath.Join(tmp, "agy-daemon-args.txt")
+	fakeAgy := filepath.Join(tmp, "fake-agy-daemon.sh")
+	agyScript := `#!/bin/sh
+set -eu
+printf '%s\n' "$@" > "` + argsOut + `"
+TURN=0
+while IFS= read -r _line; do
+  TURN=$((TURN + 1))
+  if [ "$TURN" -eq 1 ]; then
+    RESP=$(curl -fsS -X POST "$GOOGLE_GEMINI_BASE_URL/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse" \
+      -H "x-goog-api-key: $GEMINI_API_KEY" \
+      -H "Content-Type: application/json" \
+      -d '{}')
+    printf '{"event":"init","conversation_id":"conv-daemon-1","model":"gemini-3.1-pro-preview"}\n'
+    printf '{"event":"step_update","step_update":{"step_index":0,"step_type":"agent_response","state":"DONE","text_delta":"Gemini proxy ok: %s"}}\n' "$(printf '%s' "$RESP" | tr '"' "'" | tr '\n' ' ')"
+    printf '{"event":"result","result":{"status":"SUCCESS","response":"done"}}\n'
+  else
+    printf '{"event":"step_update","step_update":{"step_index":1,"step_type":"agent_response","state":"DONE","text_delta":"Turn 2 ok"}}\n'
+    printf '{"event":"result","result":{"status":"SUCCESS","response":"turn 2 done"}}\n'
+    exit 0
+  fi
+done
+`
+	if err := os.WriteFile(fakeAgy, []byte(agyScript), 0o755); err != nil {
+		t.Fatalf("write fake agy: %v", err)
+	}
+
+	sockPath := shortTestSock(t)
+	_, cancel, runDone := startTestDaemon(t, Config{
+		SockPath:      sockPath,
+		InternalAddr:  "127.0.0.1:0",
+		InternalToken: "tok-agy-daemon",
+		LLMProxyAddr:  "127.0.0.1:0",
+		Workspace:     workspace,
+		AgyBin:        fakeAgy,
+	})
+	defer stopTestDaemon(t, cancel, runDone)
+
+	up := newUpstreamMock()
+	sess, rpc := dialDaemonYamux(t, sockPath, up)
+	defer sess.Close()
+	defer rpc.Close()
+
+	// Accept VM-initiated StreamLLMProxy streams on the client side.
+	var (
+		proxyMu     sync.Mutex
+		proxyPaths  []string
+		proxyQuery  []string
+		proxyGoogKs []string
+	)
+	go func() {
+		for {
+			s, err := sess.AcceptStream()
+			if err != nil {
+				return
+			}
+			go func(stream *yamux.Stream) {
+				defer stream.Close()
+				hdr, err := protocol.ReadStreamHeader(stream)
+				if err != nil || hdr.Kind != protocol.StreamLLMProxy {
+					return
+				}
+				ln := newTestSingleConnListener(stream)
+				srv := &http.Server{
+					Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						proxyMu.Lock()
+						proxyPaths = append(proxyPaths, r.URL.Path)
+						proxyQuery = append(proxyQuery, r.URL.RawQuery)
+						proxyGoogKs = append(proxyGoogKs, r.Header.Get("x-goog-api-key"))
+						proxyMu.Unlock()
+						w.Header().Set("Content-Type", "application/json")
+						w.Header().Set("Connection", "close")
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write([]byte(`{"ok":true,"provider":"gemini"}`))
+					}),
+				}
+				_ = srv.Serve(ln)
+			}(s)
+		}
+	}()
+
+	ctx := context.Background()
+
+	// 1. Verify vm.snapshot.build_steps strips Gemini/ADC env vars and scrubs .gemini/.config/antigravity/.config/gcloud.
+	if err := rpc.Call(ctx, "vm.snapshot.build_steps", protocol.VMSnapshotBuildStepsParams{
+		BlueprintYAML: "version: 1\nbuild:\n  commands:\n    - \"printf 'G=%s|ADC=%s' \\\"${GEMINI_API_KEY:-}\\\" \\\"${GOOGLE_APPLICATION_CREDENTIALS_JSON:-}\\\" > .env-check\"\n",
+	}, nil); err != nil {
+		t.Fatalf("vm.snapshot.build_steps: %v", err)
+	}
+	envCheck, err := os.ReadFile(filepath.Join(workspace, ".env-check"))
+	if err != nil {
+		t.Fatalf("read .env-check: %v", err)
+	}
+	if string(envCheck) != "G=|ADC=" {
+		t.Fatalf("snapshot build leaked Gemini/ADC env vars: %q", string(envCheck))
+	}
+	for _, scrubbed := range []string{
+		filepath.Join(isolatedHome, ".gemini"),
+		filepath.Join(isolatedHome, ".config", "antigravity"),
+		filepath.Join(isolatedHome, ".config", "gcloud"),
+	} {
+		if _, err := os.Stat(scrubbed); !os.IsNotExist(err) {
+			t.Fatalf("expected %q to be scrubbed during snapshot build, stat err=%v", scrubbed, err)
+		}
+	}
+
+	// Clear host test env vars before launching agy via LLMProxy so ADC doesn't leak from host process env.
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS_JSON", "")
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
+	t.Setenv("AGY_ADC_AUTH", "")
+
+	// 2. Setup session with LLMProxy enabled.
+	if err := rpc.Call(ctx, "vm.setup", protocol.VMSetupParams{
+		SessionID: "sess-agy-daemon",
+		LLMProxy: &protocol.LLMProxyRuntimeConfig{
+			Enabled: true,
+			Token:   "litchi-llm-ephemeral-agy",
+		},
+	}, nil); err != nil {
+		t.Fatalf("vm.setup: %v", err)
+	}
+
+	// 3. Start agent with "antigravity" adapter -> exercises GOOGLE_GEMINI_BASE_URL + GEMINI_API_KEY relay!
+	if err := rpc.Call(ctx, "vm.agent.start", protocol.VMAgentStartParams{
+		SessionID:  "sess-agy-daemon",
+		CLIAdapter: "antigravity",
+		Prompt:     "Run Antigravity turn 1",
+	}, nil); err != nil {
+		t.Fatalf("vm.agent.start antigravity: %v", err)
+	}
+	up.waitState(t, protocol.StateReadyForReview, 10*time.Second)
+
+	argsBytes, err := os.ReadFile(argsOut)
+	if err != nil {
+		t.Fatalf("read agy args: %v", err)
+	}
+	if !strings.Contains(string(argsBytes), `"modelProvider":"gemini"`) {
+		t.Fatalf("expected Gemini modelProvider in --settings under LLMProxy, got:\n%s", string(argsBytes))
+	}
+
+	proxyMu.Lock()
+	gotPaths := append([]string(nil), proxyPaths...)
+	gotQueries := append([]string(nil), proxyQuery...)
+	gotKeys := append([]string(nil), proxyGoogKs...)
+	proxyMu.Unlock()
+
+	if len(gotPaths) != 1 || gotPaths[0] != "/llm-proxy/gemini/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent" {
+		t.Fatalf("unexpected Gemini relay path: %v", gotPaths)
+	}
+	if len(gotQueries) != 1 || gotQueries[0] != "alt=sse" {
+		t.Fatalf("unexpected Gemini relay query: %v", gotQueries)
+	}
+	if len(gotKeys) != 1 || gotKeys[0] != "litchi-llm-ephemeral-agy" {
+		t.Fatalf("unexpected Gemini relay x-goog-api-key: %v", gotKeys)
+	}
+
+	// 4. Send follow-up message over persistent stream-json stdin.
+	if err := rpc.Call(ctx, "vm.agent.send_message", protocol.SessionMessageParams{
+		SessionID: "sess-agy-daemon",
+		Message:   "Run Antigravity turn 2",
+	}, nil); err != nil {
+		t.Fatalf("vm.agent.send_message: %v", err)
+	}
+	up.waitState(t, protocol.StateReadyForReview, 10*time.Second)
+
+	// 5. Verify "agy" alias also starts AgyAdapter cleanly.
+	if err := rpc.Call(ctx, "vm.agent.start", protocol.VMAgentStartParams{
+		SessionID:  "sess-agy-daemon",
+		CLIAdapter: "agy",
+		Prompt:     "Verify agy alias",
+	}, nil); err != nil {
+		t.Fatalf("vm.agent.start agy alias: %v", err)
+	}
+	up.waitState(t, protocol.StateReadyForReview, 10*time.Second)
+}

@@ -27,7 +27,7 @@ export type EventType =
   | 'error';
 
 export type RuntimeType = 'vm' | 'container';
-export type CLIAdapter = 'claude-code' | 'codex' | 'opencode';
+export type CLIAdapter = 'claude-code' | 'codex' | 'opencode' | 'antigravity';
 
 export interface NodeCapabilities {
   driver: string;

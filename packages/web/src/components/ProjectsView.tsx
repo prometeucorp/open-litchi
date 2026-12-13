@@ -50,6 +50,7 @@ services:
     port: 3000
     preview: true
 agent:
+  # claude-code | codex | opencode | antigravity
   default_cli: claude-code
   browser: true
 `;

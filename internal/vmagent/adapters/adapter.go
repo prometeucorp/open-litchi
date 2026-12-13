@@ -26,6 +26,7 @@ type StartConfig struct {
 	ClaudeBin         string
 	CodexBin          string
 	OpenCodeBin       string
+	AgyBin            string
 	MCPPath           string
 	InternalURL       string
 	InternalToken     string
@@ -72,7 +73,7 @@ func resolveBrowserCDPURL(cfg StartConfig, display string) string {
 	return ""
 }
 
-// Adapter wraps a coding agent CLI (such as Claude Code, Codex, or OpenCode)
+// Adapter wraps a coding agent CLI (such as Claude Code, Codex, OpenCode, or Antigravity)
 // inside the sandbox VM.
 type Adapter interface {
 	Name() string

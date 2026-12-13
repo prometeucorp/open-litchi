@@ -45,6 +45,7 @@ func main() {
 	vmAgentBin := flag.String("vm-agent-bin", os.Getenv("LITCHI_VM_AGENT_BIN"), "Path to litchi-vm-agent binary (mock driver)")
 	mockBaseDir := flag.String("mock-base-dir", os.Getenv("LITCHI_MOCK_BASE_DIR"), "Base temp directory for mock sandboxes")
 	claudeBin := flag.String("claude-bin", os.Getenv("LITCHI_CLAUDE_BIN"), "Override Claude CLI binary path (mock driver)")
+	agyBin := flag.String("agy-bin", os.Getenv("LITCHI_AGY_BIN"), "Override Antigravity CLI (agy) binary path (mock driver)")
 	mcpPath := flag.String("mcp-path", os.Getenv("LITCHI_MCP_PATH"), "Path to litchi-mcp entrypoint (mock driver)")
 	claudeAuthMode := flag.String("claude-auth-mode", envOrDefault("LITCHI_CLAUDE_AUTH_MODE", node.AuthModeNone), "Runtime Claude auth injection mode: none, api_key, or oauth_copy")
 	anthropicKeyFile := flag.String("anthropic-key-file", os.Getenv("LITCHI_ANTHROPIC_KEY_FILE"), "File containing Anthropic API key (for claude-auth-mode=api_key)")
@@ -106,6 +107,7 @@ func main() {
 			VMAgentBin: *vmAgentBin,
 			BaseDir:    *mockBaseDir,
 			ClaudeBin:  *claudeBin,
+			AgyBin:     *agyBin,
 			MCPPath:    *mcpPath,
 		})
 	default:

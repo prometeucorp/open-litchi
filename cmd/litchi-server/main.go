@@ -37,6 +37,7 @@ type serverConfig struct {
 	GitHubWebhookSecret string
 	AnthropicUpstream   string
 	OpenAIUpstream      string
+	GeminiUpstream      string
 	EnableLLMProxy      bool
 	OpenBrowser         bool
 }
@@ -88,6 +89,7 @@ func main() {
 		GitHubWebhookSecret: cfg.GitHubWebhookSecret,
 		AnthropicUpstream:   cfg.AnthropicUpstream,
 		OpenAIUpstream:      cfg.OpenAIUpstream,
+		GeminiUpstream:      cfg.GeminiUpstream,
 		EnableLLMProxy:      cfg.EnableLLMProxy,
 	})
 	defer cp.Close()
@@ -183,6 +185,7 @@ func parseServerConfig(
 	githubWebhookSecret := fs.String("github-webhook-secret", "", "Optional HMAC-SHA256 secret for POST /api/v1/webhooks/github")
 	anthropicUpstream := fs.String("anthropic-upstream", "", "Optional Anthropic API upstream base URL for the LLM proxy")
 	openaiUpstream := fs.String("openai-upstream", "", "Optional OpenAI API upstream base URL for the LLM proxy")
+	geminiUpstream := fs.String("gemini-upstream", "", "Optional Gemini API upstream base URL for the LLM proxy")
 	enableLLMProxy := fs.Bool("enable-llm-proxy", false, "Enable the built-in LLM API proxy for all sessions")
 	openBrowser := fs.Bool("open", false, "Open Control Tower URL in the default browser on startup")
 
@@ -228,6 +231,7 @@ func parseServerConfig(
 		GitHubWebhookSecret: getEnvWith(lookupEnv, "LITCHI_GITHUB_WEBHOOK_SECRET"),
 		AnthropicUpstream:   getEnvWith(lookupEnv, "LITCHI_ANTHROPIC_UPSTREAM"),
 		OpenAIUpstream:      getEnvWith(lookupEnv, "LITCHI_OPENAI_UPSTREAM"),
+		GeminiUpstream:      getEnvWith(lookupEnv, "LITCHI_GEMINI_UPSTREAM"),
 		EnableLLMProxy:      envBoolWith(lookupEnv, "LITCHI_ENABLE_LLM_PROXY"),
 		OpenBrowser:         envBoolWith(lookupEnv, "LITCHI_OPEN"),
 	}
@@ -255,6 +259,9 @@ func parseServerConfig(
 	}
 	if visited["openai-upstream"] {
 		cfg.OpenAIUpstream = *openaiUpstream
+	}
+	if visited["gemini-upstream"] {
+		cfg.GeminiUpstream = *geminiUpstream
 	}
 	if visited["enable-llm-proxy"] {
 		cfg.EnableLLMProxy = *enableLLMProxy

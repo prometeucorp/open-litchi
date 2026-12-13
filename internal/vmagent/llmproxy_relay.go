@@ -71,6 +71,10 @@ func (r *llmProxyRelay) OpenAIBaseURL() string {
 	return "http://" + r.addr + "/llm-proxy/openai"
 }
 
+func (r *llmProxyRelay) GeminiBaseURL() string {
+	return "http://" + r.addr + "/llm-proxy/gemini"
+}
+
 func (r *llmProxyRelay) Close() error {
 	r.mu.Lock()
 	if r.closed {

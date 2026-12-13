@@ -122,9 +122,7 @@ func Parse(data []byte) (Blueprint, error) {
 	if bp.Runtime.Timeout == "" {
 		bp.Runtime.Timeout = "60m"
 	}
-	if bp.Agent.DefaultCLI == "" {
-		bp.Agent.DefaultCLI = "claude-code"
-	}
+	bp.Agent.DefaultCLI = normalizeDefaultCLI(bp.Agent.DefaultCLI)
 	if bp.Agent.Browser == nil {
 		t := true
 		bp.Agent.Browser = &t
@@ -138,6 +136,19 @@ func Parse(data []byte) (Blueprint, error) {
 		return Blueprint{}, err
 	}
 	return bp, nil
+}
+
+func normalizeDefaultCLI(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "claude-code"
+	}
+	switch strings.ToLower(s) {
+	case "agy", "antigravity":
+		return "antigravity"
+	default:
+		return s
+	}
 }
 
 func (b Blueprint) Validate() error {

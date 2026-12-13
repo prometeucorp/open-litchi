@@ -56,6 +56,7 @@ type Config struct {
 	ClaudeBin     string
 	CodexBin      string
 	OpenCodeBin   string
+	AgyBin        string
 }
 
 type queuedNotification struct {
@@ -901,6 +902,9 @@ func (d *Daemon) rpcSnapshotBuildSteps(ctx context.Context, raw json.RawMessage)
 	if home != "" {
 		_ = os.Remove(filepath.Join(home, ".claude", ".credentials.json"))
 		_ = os.Remove(filepath.Join(home, ".claude.json"))
+		_ = os.RemoveAll(filepath.Join(home, ".gemini"))
+		_ = os.RemoveAll(filepath.Join(home, ".config", "antigravity"))
+		_ = os.RemoveAll(filepath.Join(home, ".config", "gcloud"))
 	}
 	if err := verifyCleanGitCredentials(d.cfg.Workspace, home, params.GitToken); err != nil {
 		return nil, err
@@ -929,6 +933,11 @@ func cleanSnapshotBuildEnv(env []string) []string {
 		"ANTHROPIC_API_KEY",
 		"CLAUDE_CODE_OAUTH_TOKEN",
 		"OPENAI_API_KEY",
+		"GEMINI_API_KEY",
+		"GOOGLE_API_KEY",
+		"GOOGLE_APPLICATION_CREDENTIALS",
+		"GOOGLE_APPLICATION_CREDENTIALS_JSON",
+		"AGY_ADC_AUTH",
 		"LITCHI_INTERNAL_TOKEN",
 	)
 }
@@ -1010,9 +1019,11 @@ func (d *Daemon) rpcAgentStart(ctx context.Context, raw json.RawMessage) (any, e
 	if d.llmProxy != nil && d.llmProxy.Enabled && d.llmRelay != nil {
 		envCopy["ANTHROPIC_BASE_URL"] = d.llmRelay.AnthropicBaseURL()
 		envCopy["OPENAI_BASE_URL"] = d.llmRelay.OpenAIBaseURL()
+		envCopy["GOOGLE_GEMINI_BASE_URL"] = d.llmRelay.GeminiBaseURL()
 		if d.llmProxy.Token != "" {
 			envCopy["ANTHROPIC_API_KEY"] = d.llmProxy.Token
 			envCopy["OPENAI_API_KEY"] = d.llmProxy.Token
+			envCopy["GEMINI_API_KEY"] = d.llmProxy.Token
 		}
 		// Never let raw host API key override the ephemeral LLM proxy token.
 		if authCopy != nil {
@@ -1033,6 +1044,8 @@ func (d *Daemon) rpcAgentStart(ctx context.Context, raw json.RawMessage) (any, e
 		adapter = adapters.NewCodexAdapter()
 	case "opencode":
 		adapter = adapters.NewOpenCodeAdapter()
+	case "antigravity", "agy":
+		adapter = adapters.NewAgyAdapter()
 	default:
 		return nil, fmt.Errorf("unsupported cli_adapter %q", params.CLIAdapter)
 	}
@@ -1048,6 +1061,7 @@ func (d *Daemon) rpcAgentStart(ctx context.Context, raw json.RawMessage) (any, e
 		ClaudeBin:         d.cfg.ClaudeBin,
 		CodexBin:          d.cfg.CodexBin,
 		OpenCodeBin:       d.cfg.OpenCodeBin,
+		AgyBin:            d.cfg.AgyBin,
 		MCPPath:           d.cfg.MCPPath,
 		InternalURL:       internalURL,
 		InternalToken:     d.internalToken,
@@ -2246,9 +2260,11 @@ func (d *Daemon) mergedProcessEnv() []string {
 	if d.llmProxy != nil && d.llmProxy.Enabled && d.llmRelay != nil {
 		envMap["ANTHROPIC_BASE_URL"] = d.llmRelay.AnthropicBaseURL()
 		envMap["OPENAI_BASE_URL"] = d.llmRelay.OpenAIBaseURL()
+		envMap["GOOGLE_GEMINI_BASE_URL"] = d.llmRelay.GeminiBaseURL()
 		if d.llmProxy.Token != "" {
 			envMap["ANTHROPIC_API_KEY"] = d.llmProxy.Token
 			envMap["OPENAI_API_KEY"] = d.llmProxy.Token
+			envMap["GEMINI_API_KEY"] = d.llmProxy.Token
 		}
 	}
 	if d.internalURL != "" {

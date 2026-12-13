@@ -31,6 +31,7 @@ type Config struct {
 	ClaudeBin   string
 	CodexBin    string
 	OpenCodeBin string
+	AgyBin      string
 	MCPPath     string
 }
 
@@ -313,6 +314,9 @@ func (d *Driver) Start(ctx context.Context, name string) error {
 	}
 	if d.cfg.OpenCodeBin != "" {
 		args = append(args, "--opencode-bin", d.cfg.OpenCodeBin)
+	}
+	if d.cfg.AgyBin != "" {
+		args = append(args, "--agy-bin", d.cfg.AgyBin)
 	}
 
 	cmd := exec.Command(vmAgentBin, args...)

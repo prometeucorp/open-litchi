@@ -23,7 +23,8 @@ Usage: build-base.sh [OPTIONS]
 
 Build and publish an Open Litchi base image in Incus (Ubuntu 24.04 + Docker CE +
 Node.js 24 + Xvfb/Openbox/x11vnc + Playwright/Chromium + Claude Code CLI +
-litchi-vm-agent + litchi-mcp). Never bakes secrets, API keys, or OAuth tokens.
+Google Antigravity CLI (agy) + litchi-vm-agent + litchi-mcp). Never bakes
+secrets, API keys, or OAuth tokens.
 
 Options:
   --mode vm|container        Instance runtime mode (default: vm)
@@ -203,7 +204,7 @@ done
 [[ "$net_ok" -eq 1 ]] || { echo "Builder has no DNS/WAN connectivity" >&2; exit 1; }
 EOF
 
-log "Installing base tools, Docker CE + Compose, Node.js 24, Xvfb/Openbox/x11vnc, and Claude Code CLI..."
+log "Installing base tools, Docker CE + Compose, Node.js 24, Xvfb/Openbox/x11vnc, Claude Code CLI, and Antigravity CLI (agy)..."
 incus exec "$BUILDER" -- bash -euo pipefail <<'EOF'
 export DEBIAN_FRONTEND=noninteractive
 
@@ -279,6 +280,7 @@ cat >/etc/profile.d/litchi.sh <<'PROFILE'
 export DISPLAY=:99
 export PLAYWRIGHT_BROWSERS_PATH=/opt/litchi/ms-playwright
 export LITCHI_BROWSER_CDP_URL=http://127.0.0.1:9222
+export AGY_CLI_DISABLE_AUTO_UPDATE=true
 export PATH="/home/litchi/.local/bin:$PATH"
 PROFILE
 chmod 0644 /etc/profile.d/litchi.sh
@@ -312,7 +314,7 @@ PY
 fi
 chown -R litchi:litchi /home/litchi/.config
 
-# Claude Code CLI (required) + optional M2 multi-CLI adapters (Codex, OpenCode); zero credentials baked
+# Claude Code CLI (required) + optional multi-CLI adapters (Codex, OpenCode, Antigravity); zero credentials baked
 npm install -g @anthropic-ai/claude-code
 claude --version
 
@@ -326,6 +328,13 @@ if npm install -g opencode-ai; then
   opencode --version || true
 else
   echo "WARN: optional opencode-ai install failed; continuing" >&2
+fi
+
+if curl -fsSL https://antigravity.google/cli/install.sh | AGY_CLI_DISABLE_AUTO_UPDATE=true bash -s -- --dir /usr/local/bin; then
+  chmod 0755 /usr/local/bin/agy
+  AGY_CLI_DISABLE_AUTO_UPDATE=true agy --version || true
+else
+  echo "WARN: optional Google Antigravity CLI (agy) install failed; continuing" >&2
 fi
 EOF
 
@@ -396,6 +405,10 @@ rm -rf \
   /root/.codex /home/litchi/.codex \
   /root/.config/opencode /home/litchi/.config/opencode \
   /root/.local/share/opencode /home/litchi/.local/share/opencode \
+  /root/.gemini /home/litchi/.gemini \
+  /root/.config/antigravity /home/litchi/.config/antigravity \
+  /root/.config/gcloud /home/litchi/.config/gcloud \
+  /root/.cache/antigravity /home/litchi/.cache/antigravity \
   /root/.litchi-chrome-profile /home/litchi/.litchi-chrome-profile \
   /root/.ssh /home/litchi/.ssh /etc/ssh/ssh_host_* \
   /root/.aws /home/litchi/.aws \
@@ -409,6 +422,9 @@ for forbidden in \
   /root/.claude /root/.claude.json \
   /home/litchi/.claude /home/litchi/.claude.json \
   /root/.codex /home/litchi/.codex \
+  /root/.gemini /home/litchi/.gemini \
+  /root/.config/antigravity /home/litchi/.config/antigravity \
+  /root/.config/gcloud /home/litchi/.config/gcloud \
   /home/litchi/.litchi-chrome-profile \
   /root/.netrc /home/litchi/.netrc; do
   if [[ -e "$forbidden" ]]; then
@@ -440,7 +456,7 @@ log "Publishing image as alias '${ALIAS}'..."
 incus publish "$BUILDER" \
   --alias "$ALIAS" \
   --reuse \
-  description="Open Litchi base image (${MODE}, Ubuntu 24.04 + Docker + Node 24 + Playwright/Xvfb + Claude Code + litchi-vm-agent)"
+  description="Open Litchi base image (${MODE}, Ubuntu 24.04 + Docker + Node 24 + Playwright/Xvfb + Claude Code + Antigravity CLI (agy) + litchi-vm-agent)"
 
 BUILD_SUCCEEDED=1
 log "Deleting temporary builder instance '${BUILDER}'..."

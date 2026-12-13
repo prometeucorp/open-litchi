@@ -27,6 +27,7 @@ var singleTokenProviderKeys = map[string]struct{}{
 	"CLAUDE_CODE_OAUTH_TOKEN": {},
 	"ANTHROPIC_API_KEY":       {},
 	"OPENAI_API_KEY":          {},
+	"GEMINI_API_KEY":          {},
 	"GITHUB_TOKEN":            {},
 	"GIT_TOKEN":               {},
 }

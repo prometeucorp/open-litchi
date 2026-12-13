@@ -27,6 +27,7 @@ type Config struct {
 	GitHubAPIBase       string
 	AnthropicUpstream   string
 	OpenAIUpstream      string
+	GeminiUpstream      string
 	EnableLLMProxy      bool
 	CronInterval        time.Duration // 0 => 30s default; <0 disables cron ticker
 	IdleSweepInterval   time.Duration // 0 => 60s default; <0 disables idle sweeper
@@ -82,7 +83,7 @@ func New(cfg Config) *Server {
 		cancel:       cancel,
 	}
 	s.notifier = NewNotifier(s)
-	s.llmProxy = NewLLMProxy(s, cfg.AnthropicUpstream, cfg.OpenAIUpstream)
+	s.llmProxy = NewLLMProxy(s, cfg.AnthropicUpstream, cfg.OpenAIUpstream, cfg.GeminiUpstream)
 	s.sshProv = NewSSHProvisioner(s)
 
 	hub.onLLMProxyConn = s.llmProxy.HandleStream

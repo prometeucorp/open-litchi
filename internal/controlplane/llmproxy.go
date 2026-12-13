@@ -25,6 +25,7 @@ import (
 const (
 	defaultAnthropicUpstream = "https://api.anthropic.com"
 	defaultOpenAIUpstream    = "https://api.openai.com"
+	defaultGeminiUpstream    = "https://generativelanguage.googleapis.com"
 )
 
 type proxyTokenEntry struct {
@@ -32,12 +33,13 @@ type proxyTokenEntry struct {
 	ProjectID string
 }
 
-// LLMProxy forwards Anthropic & OpenAI API requests using ephemeral per-session
+// LLMProxy forwards Anthropic, OpenAI & Gemini API requests using ephemeral per-session
 // tokens, injects real keys from Vault/env, accounts token spend, and enforces budget_usd.
 type LLMProxy struct {
 	server            *Server
 	anthropicUpstream string
 	openaiUpstream    string
+	geminiUpstream    string
 	client            *http.Client
 
 	mu            sync.RWMutex
@@ -46,17 +48,21 @@ type LLMProxy struct {
 	tripped       map[string]bool
 }
 
-func NewLLMProxy(s *Server, anthropicUpstream, openaiUpstream string) *LLMProxy {
+func NewLLMProxy(s *Server, anthropicUpstream, openaiUpstream, geminiUpstream string) *LLMProxy {
 	if strings.TrimSpace(anthropicUpstream) == "" {
 		anthropicUpstream = defaultAnthropicUpstream
 	}
 	if strings.TrimSpace(openaiUpstream) == "" {
 		openaiUpstream = defaultOpenAIUpstream
 	}
+	if strings.TrimSpace(geminiUpstream) == "" {
+		geminiUpstream = defaultGeminiUpstream
+	}
 	return &LLMProxy{
 		server:            s,
 		anthropicUpstream: strings.TrimRight(anthropicUpstream, "/"),
 		openaiUpstream:    strings.TrimRight(openaiUpstream, "/"),
+		geminiUpstream:    strings.TrimRight(geminiUpstream, "/"),
 		client:            &http.Client{Timeout: 0},
 		tokens:            make(map[string]proxyTokenEntry),
 		sessionTokens:     make(map[string]string),
@@ -98,8 +104,14 @@ func (p *LLMProxy) lookupToken(r *http.Request) (proxyTokenEntry, bool) {
 	if k := strings.TrimSpace(r.Header.Get("x-api-key")); k != "" {
 		candidates = append(candidates, k)
 	}
+	if k := strings.TrimSpace(r.Header.Get("x-goog-api-key")); k != "" {
+		candidates = append(candidates, k)
+	}
 	if tok, ok := parseBearerToken(r.Header.Get("Authorization")); ok {
 		candidates = append(candidates, tok)
+	}
+	if k := strings.TrimSpace(r.URL.Query().Get("key")); k != "" {
+		candidates = append(candidates, k)
 	}
 
 	p.mu.RLock()
@@ -124,7 +136,7 @@ func (p *LLMProxy) HandleStream(ctx context.Context, hdr protocol.StreamHeader, 
 	_ = conn.Close()
 }
 
-// ServeHTTP handles /llm-proxy/anthropic/* and /llm-proxy/openai/*.
+// ServeHTTP handles /llm-proxy/anthropic/*, /llm-proxy/openai/*, and /llm-proxy/gemini/*.
 func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var provider, upstreamBase, strippedPath string
 	switch {
@@ -136,6 +148,10 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		provider = "openai"
 		upstreamBase = p.openaiUpstream
 		strippedPath = strings.TrimPrefix(r.URL.Path, "/llm-proxy/openai")
+	case r.URL.Path == "/llm-proxy/gemini" || strings.HasPrefix(r.URL.Path, "/llm-proxy/gemini/"):
+		provider = "gemini"
+		upstreamBase = p.geminiUpstream
+		strippedPath = strings.TrimPrefix(r.URL.Path, "/llm-proxy/gemini")
 	default:
 		writeJSONError(w, http.StatusNotFound, "unknown llm-proxy provider")
 		return
@@ -174,13 +190,24 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	reqModel := extractModelFromJSON(reqBody)
+	if reqModel == "" && provider == "gemini" {
+		reqModel = extractGeminiModelFromPath(strippedPath)
+	}
 
 	targetURL, err := url.Parse(upstreamBase + strippedPath)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, "invalid upstream url")
 		return
 	}
-	targetURL.RawQuery = r.URL.RawQuery
+	if r.URL.RawQuery != "" {
+		q := r.URL.Query()
+		if q.Has("key") {
+			q.Del("key")
+			targetURL.RawQuery = q.Encode()
+		} else {
+			targetURL.RawQuery = r.URL.RawQuery
+		}
+	}
 
 	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), bytes.NewReader(reqBody))
 	if err != nil {
@@ -189,14 +216,22 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	copyHeadersExcludingAuth(upReq.Header, r.Header)
 
-	if provider == "anthropic" {
+	switch provider {
+	case "anthropic":
 		realKey, hasKey := p.server.vault.LookupKey(r.Context(), sess.ProjectID, "ANTHROPIC_API_KEY")
 		if !hasKey {
 			writeJSONError(w, http.StatusBadGateway, "ANTHROPIC_API_KEY not configured in vault or environment")
 			return
 		}
 		upReq.Header.Set("x-api-key", realKey)
-	} else {
+	case "gemini":
+		realKey, hasKey := p.server.vault.LookupKey(r.Context(), sess.ProjectID, "GEMINI_API_KEY")
+		if !hasKey {
+			writeJSONError(w, http.StatusBadGateway, "GEMINI_API_KEY not configured in vault or environment")
+			return
+		}
+		upReq.Header.Set("x-goog-api-key", realKey)
+	default:
 		realKey, hasKey := p.server.vault.LookupKey(r.Context(), sess.ProjectID, "OPENAI_API_KEY")
 		if !hasKey {
 			writeJSONError(w, http.StatusBadGateway, "OPENAI_API_KEY not configured in vault or environment")
@@ -353,14 +388,26 @@ func parseLLMUsage(provider string, isSSE bool, body []byte, fallbackModel strin
 		return u
 	}
 
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		var items []json.RawMessage
+		if json.Unmarshal(trimmed, &items) == nil {
+			for _, item := range items {
+				mergeUsageJSON(&u, item)
+			}
+			return u
+		}
+	}
+
 	mergeUsageJSON(&u, body)
 	return u
 }
 
 func mergeUsageJSON(u *llmUsage, raw []byte) {
 	var doc struct {
-		Model string `json:"model"`
-		Usage *struct {
+		Model        string `json:"model"`
+		ModelVersion string `json:"modelVersion"`
+		Usage        *struct {
 			InputTokens              int64 `json:"input_tokens"`
 			OutputTokens             int64 `json:"output_tokens"`
 			PromptTokens             int64 `json:"prompt_tokens"`
@@ -368,6 +415,12 @@ func mergeUsageJSON(u *llmUsage, raw []byte) {
 			CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
 			CacheCreationInputTokens int64 `json:"cache_creation_input_tokens"`
 		} `json:"usage"`
+		UsageMetadata *struct {
+			PromptTokenCount        int64 `json:"promptTokenCount"`
+			CandidatesTokenCount    int64 `json:"candidatesTokenCount"`
+			ThoughtsTokenCount      int64 `json:"thoughtsTokenCount"`
+			CachedContentTokenCount int64 `json:"cachedContentTokenCount"`
+		} `json:"usageMetadata"`
 		Message *struct {
 			Model string `json:"model"`
 			Usage *struct {
@@ -390,6 +443,39 @@ func mergeUsageJSON(u *llmUsage, raw []byte) {
 	}
 	if doc.Model != "" {
 		u.Model = doc.Model
+	} else if doc.ModelVersion != "" {
+		u.Model = doc.ModelVersion
+	}
+	if doc.UsageMetadata != nil {
+		um := doc.UsageMetadata
+		cached := um.CachedContentTokenCount
+		if cached < 0 {
+			cached = 0
+		}
+		promptTotal := um.PromptTokenCount
+		if promptTotal < 0 {
+			promptTotal = 0
+		}
+		if promptTotal > 0 && promptTotal >= u.InputTokens+u.CacheRead {
+			nonCached := promptTotal - cached
+			if nonCached < 0 {
+				nonCached = 0
+			}
+			u.InputTokens = nonCached
+			if cached > u.CacheRead {
+				u.CacheRead = cached
+			}
+		} else if cached > u.CacheRead {
+			delta := cached - u.CacheRead
+			if u.InputTokens >= delta {
+				u.InputTokens -= delta
+			}
+			u.CacheRead = cached
+		}
+		outTok := um.CandidatesTokenCount + um.ThoughtsTokenCount
+		if outTok > u.OutputTokens {
+			u.OutputTokens = outTok
+		}
 	}
 	if doc.Usage != nil {
 		inTok := doc.Usage.InputTokens
@@ -465,6 +551,15 @@ func estimateCostUSD(provider string, u llmUsage) float64 {
 		inPerM, outPerM = 0.60, 2.40
 	case strings.Contains(m, "gpt-4o"), strings.Contains(m, "codex"), strings.Contains(m, "gpt-5"):
 		inPerM, outPerM = 2.50, 10.0
+	case provider == "gemini" || strings.Contains(m, "gemini"):
+		switch {
+		case strings.Contains(m, "flash-lite"), strings.Contains(m, "hydrogen"):
+			inPerM, outPerM = 0.10, 0.40
+		case strings.Contains(m, "flash"), strings.Contains(m, "carbon"):
+			inPerM, outPerM = 0.50, 3.0
+		default:
+			inPerM, outPerM = 2.0, 12.0
+		}
 	case provider == "openai":
 		inPerM, outPerM = 2.50, 10.0
 	}
@@ -486,6 +581,22 @@ func extractModelFromJSON(raw []byte) string {
 	return ""
 }
 
+func extractGeminiModelFromPath(path string) string {
+	const marker = "/models/"
+	idx := strings.Index(path, marker)
+	if idx < 0 {
+		return ""
+	}
+	rest := path[idx+len(marker):]
+	if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+		rest = rest[:slash]
+	}
+	if colon := strings.IndexByte(rest, ':'); colon >= 0 {
+		rest = rest[:colon]
+	}
+	return strings.TrimSpace(rest)
+}
+
 func writeBudgetExceeded(w http.ResponseWriter, spent, budget float64) {
 	writeJSON(w, http.StatusTooManyRequests, map[string]any{
 		"error": map[string]any{
@@ -500,7 +611,7 @@ func writeBudgetExceeded(w http.ResponseWriter, spent, budget float64) {
 func copyHeadersExcludingAuth(dst, src http.Header) {
 	for k, vals := range src {
 		lk := strings.ToLower(k)
-		if lk == "authorization" || lk == "x-api-key" || isHopByHopHeader(k) {
+		if lk == "authorization" || lk == "x-api-key" || lk == "x-goog-api-key" || isHopByHopHeader(k) {
 			continue
 		}
 		for _, v := range vals {

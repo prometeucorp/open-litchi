@@ -15,6 +15,7 @@ Environment=USER=litchi
 Environment=DISPLAY=:99
 Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/litchi/ms-playwright
 Environment=LITCHI_BROWSER_CDP_URL=http://127.0.0.1:9222
+Environment=AGY_CLI_DISABLE_AUTO_UPDATE=true
 Environment=PATH=/home/litchi/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=/usr/local/bin/litchi-vm-agent daemon --sock /run/litchi/vm-agent.sock --internal-addr 127.0.0.1:9101 --workspace /workspace --mcp-path /opt/litchi/litchi-mcp/dist/index.js
 Restart=always

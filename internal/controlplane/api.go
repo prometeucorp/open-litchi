@@ -272,9 +272,7 @@ func (s *Server) createAndStartSession(ctx context.Context, req createSessionReq
 	if cliAdapter == "" {
 		cliAdapter = bp.Agent.DefaultCLI
 	}
-	if cliAdapter == "" {
-		cliAdapter = "claude-code"
-	}
+	cliAdapter = normalizeCLIAdapter(cliAdapter)
 
 	runtimeType := strings.TrimSpace(req.RuntimeType)
 	if runtimeType == "" {
@@ -406,8 +404,12 @@ func (s *Server) buildRuntimeInjection(ctx context.Context, sess *store.Session,
 	}
 
 	hasClaudeOAuthToken := strings.TrimSpace(env["CLAUDE_CODE_OAUTH_TOKEN"]) != ""
+	hasAgyADCAuth := strings.EqualFold(strings.TrimSpace(env["AGY_ADC_AUTH"]), "true") ||
+		strings.TrimSpace(env["GOOGLE_APPLICATION_CREDENTIALS_JSON"]) != "" ||
+		strings.TrimSpace(env["GOOGLE_APPLICATION_CREDENTIALS"]) != ""
 	hasVaultAnthropicKey := false
 	hasVaultOpenAIKey := false
+	hasVaultGeminiKey := false
 	if s.vault != nil {
 		if _, ok := s.vault.LookupVaultKey(ctx, sess.ProjectID, "ANTHROPIC_API_KEY"); ok {
 			hasVaultAnthropicKey = true
@@ -415,17 +417,25 @@ func (s *Server) buildRuntimeInjection(ctx context.Context, sess *store.Session,
 		if _, ok := s.vault.LookupVaultKey(ctx, sess.ProjectID, "OPENAI_API_KEY"); ok {
 			hasVaultOpenAIKey = true
 		}
+		if _, ok := s.vault.LookupVaultKey(ctx, sess.ProjectID, "GEMINI_API_KEY"); ok {
+			hasVaultGeminiKey = true
+		}
 	}
 
-	cliAdapter := strings.ToLower(strings.TrimSpace(sess.CLIAdapter))
+	cliAdapter := strings.ToLower(normalizeCLIAdapter(sess.CLIAdapter))
 	isClaudeSession := cliAdapter == "" || cliAdapter == "claude-code" || cliAdapter == "claude"
 	isCodexSession := cliAdapter == "codex"
+	isAntigravitySession := cliAdapter == "antigravity"
 
 	// Adapter-aware auto-proxy selection:
 	// - Claude Code with CLAUDE_CODE_OAUTH_TOKEN uses subscription auth (zero per-token
 	//   API cost) unless LLMProxy is explicitly requested or a budget cap is configured.
+	// - Antigravity with ADC (AGY_ADC_AUTH=true or GOOGLE_APPLICATION_CREDENTIALS_JSON)
+	//   bypasses the Gemini Developer API LLMProxy unless explicitly forced or a budget cap
+	//   is configured alongside a Vault GEMINI_API_KEY.
 	// - Otherwise Claude Code activates LLMProxy for ANTHROPIC_API_KEY, Codex for
-	//   OPENAI_API_KEY, and other adapters when either provider key exists in Vault.
+	//   OPENAI_API_KEY, Antigravity for GEMINI_API_KEY, and other adapters when any
+	//   provider key exists in Vault.
 	var hasVaultLLMKey bool
 	switch {
 	case isClaudeSession:
@@ -434,8 +444,12 @@ func (s *Server) buildRuntimeInjection(ctx context.Context, sess *store.Session,
 		}
 	case isCodexSession:
 		hasVaultLLMKey = hasVaultOpenAIKey
+	case isAntigravitySession:
+		if !hasAgyADCAuth {
+			hasVaultLLMKey = hasVaultGeminiKey
+		}
 	default:
-		hasVaultLLMKey = hasVaultAnthropicKey || hasVaultOpenAIKey
+		hasVaultLLMKey = hasVaultAnthropicKey || hasVaultOpenAIKey || hasVaultGeminiKey
 	}
 
 	useProxy := forceLLMProxy ||
@@ -443,7 +457,12 @@ func (s *Server) buildRuntimeInjection(ctx context.Context, sess *store.Session,
 		s.cfg.EnableLLMProxy ||
 		s.cfg.AnthropicUpstream != "" ||
 		s.cfg.OpenAIUpstream != "" ||
+		s.cfg.GeminiUpstream != "" ||
 		hasVaultLLMKey
+
+	if isAntigravitySession && hasAgyADCAuth {
+		useProxy = forceLLMProxy || (sess.BudgetUSD > 0 && hasVaultGeminiKey)
+	}
 
 	var llmCfg *protocol.LLMProxyRuntimeConfig
 	if useProxy && s.llmProxy != nil {
@@ -453,22 +472,47 @@ func (s *Server) buildRuntimeInjection(ctx context.Context, sess *store.Session,
 			Token:                    tok,
 			ProviderBaseURLAnthropic: "http://127.0.0.1:9102/llm-proxy/anthropic",
 			ProviderBaseURLOpenAI:    "http://127.0.0.1:9102/llm-proxy/openai",
+			ProviderBaseURLGemini:    "http://127.0.0.1:9102/llm-proxy/gemini",
 		}
 		// Never expose raw LLM provider keys inside the VM when the LLM proxy is active.
 		delete(env, "ANTHROPIC_API_KEY")
 		delete(env, "OPENAI_API_KEY")
+		delete(env, "GEMINI_API_KEY")
 		// When LLMProxy is active with an Anthropic API key (e.g. budget_usd > 0),
 		// prevent CLAUDE_CODE_OAUTH_TOKEN from conflicting with proxied API key billing.
 		if isClaudeSession && hasVaultAnthropicKey {
 			delete(env, "CLAUDE_CODE_OAUTH_TOKEN")
 		}
+		// When LLMProxy is active for Antigravity with a Vault GEMINI_API_KEY (e.g. budget_usd > 0),
+		// prevent ADC env vars from overriding proxied Gemini Developer API billing.
+		if isAntigravitySession && hasVaultGeminiKey {
+			delete(env, "GOOGLE_APPLICATION_CREDENTIALS_JSON")
+			delete(env, "AGY_ADC_AUTH")
+		}
 	} else if isClaudeSession && hasClaudeOAuthToken {
 		// Subscription OAuth token is active for Claude Code: strip raw ANTHROPIC_API_KEY
 		// so Claude Code cleanly authenticates via subscription without auth conflict.
 		delete(env, "ANTHROPIC_API_KEY")
+	} else if isAntigravitySession && hasAgyADCAuth {
+		// Enterprise/Vertex ADC is active for Antigravity: strip raw GEMINI_API_KEY so
+		// agy cleanly authenticates via ADC without Gemini API key conflict.
+		delete(env, "GEMINI_API_KEY")
 	}
 
 	return env, llmCfg, gitToken
+}
+
+func normalizeCLIAdapter(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "claude-code"
+	}
+	switch strings.ToLower(s) {
+	case "agy", "antigravity":
+		return "antigravity"
+	default:
+		return s
+	}
 }
 
 func (s *Server) startSessionAsync(

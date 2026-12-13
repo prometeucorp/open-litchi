@@ -55,6 +55,7 @@ func runDaemon(ctx context.Context, args []string) error {
 	claudeBin := fs.String("claude-bin", os.Getenv("LITCHI_CLAUDE_BIN"), "Override path to Claude Code CLI binary")
 	codexBin := fs.String("codex-bin", os.Getenv("LITCHI_CODEX_BIN"), "Override path to Codex CLI binary")
 	opencodeBin := fs.String("opencode-bin", os.Getenv("LITCHI_OPENCODE_BIN"), "Override path to OpenCode CLI binary")
+	agyBin := fs.String("agy-bin", os.Getenv("LITCHI_AGY_BIN"), "Override path to Antigravity CLI (agy) binary")
 	internalToken := fs.String("internal-token", os.Getenv("LITCHI_INTERNAL_TOKEN"), "Bearer token for internal loopback HTTP API (auto-generated if empty)")
 
 	if err := fs.Parse(args); err != nil {
@@ -71,6 +72,7 @@ func runDaemon(ctx context.Context, args []string) error {
 		ClaudeBin:     *claudeBin,
 		CodexBin:      *codexBin,
 		OpenCodeBin:   *opencodeBin,
+		AgyBin:        *agyBin,
 	})
 	return d.Run(ctx)
 }
@@ -93,7 +95,7 @@ func envOrDefault(key, fallback string) string {
 
 func printUsage() {
 	fmt.Fprintf(os.Stderr, `Usage:
-  litchi-vm-agent daemon [--sock PATH] [--internal-addr ADDR] [--workspace DIR] [--mcp-path PATH] [--claude-bin BIN]
+  litchi-vm-agent daemon [--sock PATH] [--internal-addr ADDR] [--workspace DIR] [--mcp-path PATH] [--claude-bin BIN] [--agy-bin BIN]
   litchi-vm-agent bridge [--sock PATH]
   litchi-vm-agent --version
 `)

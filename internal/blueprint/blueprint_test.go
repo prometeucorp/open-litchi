@@ -144,3 +144,25 @@ func TestBlueprintValidationRejectsInvalidReadinessFields(t *testing.T) {
 		})
 	}
 }
+
+func TestParseBlueprintAntigravityDefaultCLIAndAlias(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "canonical", raw: "agent:\n  default_cli: antigravity\n", want: "antigravity"},
+		{name: "alias agy", raw: "agent:\n  default_cli: agy\n", want: "antigravity"},
+		{name: "alias AGY uppercase", raw: "agent:\n  default_cli: \"  AGY  \"\n", want: "antigravity"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bp, err := Parse([]byte(tc.raw))
+			if err != nil {
+				t.Fatalf("Parse failed: %v", err)
+			}
+			if bp.Agent.DefaultCLI != tc.want {
+				t.Fatalf("Agent.DefaultCLI = %q, want %q", bp.Agent.DefaultCLI, tc.want)
+			}
+		})
+	}
+}

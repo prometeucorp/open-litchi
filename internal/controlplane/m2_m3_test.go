@@ -1642,3 +1642,263 @@ func TestM3ProviderTokenSanitizationStripsTerminalWrapWhitespace(t *testing.T) {
 		t.Fatal("timed out waiting for node.session.start")
 	}
 }
+
+func TestM3AntigravityGeminiLLMProxySanitizationAndADCBypass(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS_JSON", "")
+	t.Setenv("AGY_ADC_AUTH", "")
+
+	// Fake Gemini Developer API upstream verifying:
+	// - real Vault GEMINI_API_KEY injected via x-goog-api-key
+	// - ?key= stripped from upstream query while preserving ?alt=sse
+	// - SSE response streaming + usageMetadata token accounting
+	var (
+		upMu           sync.Mutex
+		geminiKeysSeen []string
+		geminiQueries  []string
+		geminiPaths    []string
+	)
+	fakeGemini := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upMu.Lock()
+		geminiKeysSeen = append(geminiKeysSeen, r.Header.Get("x-goog-api-key"))
+		geminiQueries = append(geminiQueries, r.URL.RawQuery)
+		geminiPaths = append(geminiPaths, r.URL.Path)
+		upMu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		// Model gemini-3.1-pro-preview ($2/M input, $12/M output, cached 10%):
+		// promptTokenCount=100000 (with cachedContentTokenCount=50000 -> 50k non-cached = $0.10 + 50k cached = $0.01)
+		// candidatesTokenCount=30000 + thoughtsTokenCount=20000 = 50k output ($0.60)
+		// Total per call = $0.71 USD.
+		_, _ = io.WriteString(w, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello\"}]}}],\"usageMetadata\":{\"promptTokenCount\":100000,\"candidatesTokenCount\":10000}}\n\n")
+		_, _ = io.WriteString(w, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\" world\"}]}}],\"usageMetadata\":{\"promptTokenCount\":100000,\"cachedContentTokenCount\":50000,\"candidatesTokenCount\":30000,\"thoughtsTokenCount\":20000}}\n\n")
+	}))
+	defer fakeGemini.Close()
+
+	dataDir := t.TempDir()
+	_, ts, st := newCustomTestServer(t, controlplane.Config{
+		DataDir:        dataDir,
+		NodeToken:      "agy-tok",
+		GeminiUpstream: fakeGemini.URL,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// 1. Store wrapped GEMINI_API_KEY -> sanitized before encryption.
+	rGem := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/secrets", map[string]any{
+		"scope": "global",
+		"key":   "GEMINI_API_KEY",
+		"value": "  export GEMINI_API_KEY='AIzaSyTest\nWrapped  Key123'  ",
+	}, nil, nil)
+	rGem.Body.Close()
+	if rGem.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /secrets GEMINI_API_KEY = %d, want 201", rGem.StatusCode)
+	}
+
+	// 2. Store multi-line GOOGLE_APPLICATION_CREDENTIALS_JSON -> preserved verbatim (NOT whitespace-stripped).
+	const rawADCJSON = "{\n  \"type\": \"service_account\",\n  \"project_id\": \"demo-vertex\",\n  \"private_key\": \"-----BEGIN TEST FIXTURE-----\\nLINE1\\n-----END TEST FIXTURE-----\\n\"\n}\n"
+	rProjADC := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/projects", map[string]any{
+		"name":     "vertex-proj",
+		"repo_url": "https://github.com/org/vertex-proj.git",
+	}, nil, nil)
+	var projADC store.Project
+	_ = json.NewDecoder(rProjADC.Body).Decode(&projADC)
+	rProjADC.Body.Close()
+
+	rADC := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/secrets", map[string]any{
+		"scope":      "project",
+		"project_id": projADC.ID,
+		"key":        "GOOGLE_APPLICATION_CREDENTIALS_JSON",
+		"value":      rawADCJSON,
+	}, nil, nil)
+	rADC.Body.Close()
+	if rADC.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /secrets GOOGLE_APPLICATION_CREDENTIALS_JSON = %d, want 201", rADC.StatusCode)
+	}
+
+	reloadedVault, err := controlplane.NewVault(st, dataDir, "")
+	if err != nil {
+		t.Fatalf("NewVault: %v", err)
+	}
+	envADC, err := reloadedVault.SessionEnv(ctx, projADC.ID)
+	if err != nil {
+		t.Fatalf("SessionEnv: %v", err)
+	}
+	if envADC["GEMINI_API_KEY"] != "AIzaSyTestWrappedKey123" {
+		t.Fatalf("sanitized GEMINI_API_KEY = %q, want AIzaSyTestWrappedKey123", envADC["GEMINI_API_KEY"])
+	}
+	if envADC["GOOGLE_APPLICATION_CREDENTIALS_JSON"] != rawADCJSON {
+		t.Fatalf("GOOGLE_APPLICATION_CREDENTIALS_JSON was mutated!\ngot:  %q\nwant: %q", envADC["GOOGLE_APPLICATION_CREDENTIALS_JSON"], rawADCJSON)
+	}
+
+	// Connect simulated node capturing SessionStartParams.
+	startCh := make(chan protocol.SessionStartParams, 4)
+	node := connectSimNode(t, ts.URL, "agy-tok", nil)
+	defer node.Close()
+	node.rpc.Handle("node.session.start", func(_ context.Context, raw json.RawMessage) (any, error) {
+		var p protocol.SessionStartParams
+		_ = json.Unmarshal(raw, &p)
+		startCh <- p
+		return protocol.SessionStartResult{InstanceName: "litchi-agy"}, nil
+	})
+	if err := node.rpc.Call(ctx, "server.node.register", protocol.NodeRegisterParams{
+		NodeID: "agy-node", Name: "Agy Node",
+	}, nil); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	// 3. Create session with alias cli_adapter="agy" and budget_usd=1.00 (no ADC project):
+	//    Must normalize to "antigravity", activate LLMProxy with ProviderBaseURLGemini, and strip raw GEMINI_API_KEY.
+	rSessGem := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/sessions", map[string]any{
+		"prompt":      "Run Antigravity via Gemini proxy",
+		"cli_adapter": "agy",
+		"budget_usd":  1.00,
+	}, nil, nil)
+	var sessGem store.Session
+	_ = json.NewDecoder(rSessGem.Body).Decode(&sessGem)
+	rSessGem.Body.Close()
+	if rSessGem.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /sessions (agy) = %d, want 201", rSessGem.StatusCode)
+	}
+	if sessGem.CLIAdapter != "antigravity" {
+		t.Fatalf("stored Session.CLIAdapter = %q, want antigravity", sessGem.CLIAdapter)
+	}
+
+	var spGem protocol.SessionStartParams
+	select {
+	case spGem = <-startCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for agy node.session.start")
+	}
+	if spGem.CLIAdapter != "antigravity" {
+		t.Fatalf("SessionStartParams.CLIAdapter = %q, want antigravity", spGem.CLIAdapter)
+	}
+	if spGem.LLMProxy == nil || !spGem.LLMProxy.Enabled || spGem.LLMProxy.Token == "" {
+		t.Fatalf("expected LLMProxy enabled, got %+v", spGem.LLMProxy)
+	}
+	if spGem.LLMProxy.ProviderBaseURLGemini != "http://127.0.0.1:9102/llm-proxy/gemini" {
+		t.Fatalf("ProviderBaseURLGemini = %q, want http://127.0.0.1:9102/llm-proxy/gemini", spGem.LLMProxy.ProviderBaseURLGemini)
+	}
+	if _, leaked := spGem.Env["GEMINI_API_KEY"]; leaked {
+		t.Fatal("raw GEMINI_API_KEY must be stripped from Env when LLMProxy is active")
+	}
+
+	// 4. Send Gemini SSE request THROUGH yamux StreamLLMProxy using x-goog-api-key header ($0.71 spent).
+	llmStream, err := node.ymx.OpenStream()
+	if err != nil {
+		t.Fatalf("OpenStream StreamLLMProxy: %v", err)
+	}
+	if err := protocol.WriteStreamHeader(llmStream, protocol.StreamHeader{
+		Kind:      protocol.StreamLLMProxy,
+		SessionID: sessGem.ID,
+	}); err != nil {
+		t.Fatalf("WriteStreamHeader: %v", err)
+	}
+	rawHTTPReq := fmt.Sprintf("POST /llm-proxy/gemini/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse HTTP/1.1\r\nHost: 127.0.0.1:9102\r\nx-goog-api-key: %s\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", spGem.LLMProxy.Token)
+	if _, err := io.WriteString(llmStream, rawHTTPReq); err != nil {
+		t.Fatalf("write raw HTTP over StreamLLMProxy: %v", err)
+	}
+	streamResp, err := http.ReadResponse(bufio.NewReader(llmStream), nil)
+	if err != nil {
+		t.Fatalf("ReadResponse: %v", err)
+	}
+	streamBody, _ := io.ReadAll(streamResp.Body)
+	streamResp.Body.Close()
+	_ = llmStream.Close()
+	if streamResp.StatusCode != http.StatusOK || !strings.Contains(string(streamBody), "thoughtsTokenCount") {
+		t.Fatalf("unexpected Gemini StreamLLMProxy response: status=%d body=%s", streamResp.StatusCode, string(streamBody))
+	}
+
+	// 5. Send second Gemini request via HTTP using ?key=<ephemeral>&alt=sse -> strips ?key=, adds $0.71 -> total $1.42 > $1.00 budget!
+	rGem2 := doJSONReq(t, http.MethodPost, ts.URL+"/llm-proxy/gemini/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse&key="+spGem.LLMProxy.Token, map[string]any{
+		"contents": []any{},
+	}, nil, nil)
+	gem2Body, _ := io.ReadAll(rGem2.Body)
+	rGem2.Body.Close()
+	if rGem2.StatusCode != http.StatusOK || !strings.Contains(string(gem2Body), "thoughtsTokenCount") {
+		t.Fatalf("second Gemini proxy call = %d body=%s, want 200 SSE", rGem2.StatusCode, string(gem2Body))
+	}
+
+	upMu.Lock()
+	if len(geminiKeysSeen) != 2 || geminiKeysSeen[0] != "AIzaSyTestWrappedKey123" || geminiKeysSeen[1] != "AIzaSyTestWrappedKey123" {
+		t.Fatalf("upstream Gemini x-goog-api-key seen = %v, want real Vault key twice", geminiKeysSeen)
+	}
+	if geminiPaths[0] != "/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent" {
+		t.Fatalf("upstream Gemini path = %q", geminiPaths[0])
+	}
+	if geminiQueries[0] != "alt=sse" || geminiQueries[1] != "alt=sse" {
+		t.Fatalf("expected upstream query 'alt=sse' with ?key= stripped, got %v", geminiQueries)
+	}
+	upMu.Unlock()
+
+	// Verify spend accounting ($1.42) and needs_human budget enforcement.
+	rDet := doJSONReq(t, http.MethodGet, ts.URL+"/api/v1/sessions/"+sessGem.ID, nil, nil, nil)
+	var det struct{ Session store.Session }
+	_ = json.NewDecoder(rDet.Body).Decode(&det)
+	rDet.Body.Close()
+	if det.Session.State != protocol.StateNeedsHuman || det.Session.SpentUSD < 1.40 || det.Session.SpentUSD > 1.45 {
+		t.Fatalf("expected needs_human with spent~$1.42, got state=%s spent=%f", det.Session.State, det.Session.SpentUSD)
+	}
+
+	// Third Gemini request must be blocked with 429 Too Many Requests.
+	rBlocked := doJSONReq(t, http.MethodPost, ts.URL+"/llm-proxy/gemini/v1beta/models/gemini-3.1-pro-preview:generateContent", map[string]any{}, map[string]string{
+		"x-goog-api-key": spGem.LLMProxy.Token,
+	}, nil)
+	rBlocked.Body.Close()
+	if rBlocked.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after Gemini budget exceeded, got %d", rBlocked.StatusCode)
+	}
+
+	// 6. Antigravity session on ADC project (no budget_usd, no forceLLMProxy) MUST bypass Gemini LLMProxy
+	//    even though GeminiUpstream and global GEMINI_API_KEY are configured!
+	rSessADC := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/sessions", map[string]any{
+		"project_id":  projADC.ID,
+		"prompt":      "Run Antigravity via Vertex ADC",
+		"cli_adapter": "antigravity",
+	}, nil, nil)
+	rSessADC.Body.Close()
+	if rSessADC.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /sessions (ADC) = %d, want 201", rSessADC.StatusCode)
+	}
+	select {
+	case spADC := <-startCh:
+		if spADC.LLMProxy != nil && spADC.LLMProxy.Enabled {
+			t.Fatalf("expected ADC session to bypass Gemini API LLMProxy, got %+v", spADC.LLMProxy)
+		}
+		if spADC.Env["GOOGLE_APPLICATION_CREDENTIALS_JSON"] != rawADCJSON {
+			t.Fatalf("expected raw ADC JSON in SessionStartParams.Env, got %q", spADC.Env["GOOGLE_APPLICATION_CREDENTIALS_JSON"])
+		}
+		if _, conflict := spADC.Env["GEMINI_API_KEY"]; conflict {
+			t.Fatal("expected raw GEMINI_API_KEY stripped when ADC auth is active")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for ADC node.session.start")
+	}
+
+	// 7. Antigravity session on ADC project WITH budget_usd > 0 + Vault GEMINI_API_KEY activates Gemini LLMProxy cleanly.
+	rSessADCBudget := doJSONReq(t, http.MethodPost, ts.URL+"/api/v1/sessions", map[string]any{
+		"project_id":  projADC.ID,
+		"prompt":      "Run Antigravity with budget cap",
+		"cli_adapter": "antigravity",
+		"budget_usd":  2.0,
+	}, nil, nil)
+	rSessADCBudget.Body.Close()
+	if rSessADCBudget.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /sessions (ADC + budget) = %d, want 201", rSessADCBudget.StatusCode)
+	}
+	select {
+	case spBudget := <-startCh:
+		if spBudget.LLMProxy == nil || !spBudget.LLMProxy.Enabled || spBudget.LLMProxy.ProviderBaseURLGemini == "" {
+			t.Fatalf("expected Gemini LLMProxy enabled for budgeted session, got %+v", spBudget.LLMProxy)
+		}
+		if _, leaked := spBudget.Env["GEMINI_API_KEY"]; leaked {
+			t.Fatal("GEMINI_API_KEY must be stripped when LLMProxy is active")
+		}
+		if _, conflict := spBudget.Env["GOOGLE_APPLICATION_CREDENTIALS_JSON"]; conflict {
+			t.Fatal("GOOGLE_APPLICATION_CREDENTIALS_JSON must be stripped when budgeted Gemini LLMProxy is active")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for budgeted ADC node.session.start")
+	}
+}

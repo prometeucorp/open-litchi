@@ -13,6 +13,7 @@ type LLMProxyRuntimeConfig struct {
 	Token                    string `json:"token,omitempty"`
 	ProviderBaseURLAnthropic string `json:"provider_base_url_anthropic,omitempty"`
 	ProviderBaseURLOpenAI    string `json:"provider_base_url_openai,omitempty"`
+	ProviderBaseURLGemini    string `json:"provider_base_url_gemini,omitempty"`
 }
 
 // SnapshotBuildParams asks a node to build a Golden Snapshot from a project's blueprint.

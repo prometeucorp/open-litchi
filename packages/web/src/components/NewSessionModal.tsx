@@ -139,7 +139,9 @@ function parseBlueprintDefaults(yaml: string | undefined | null): ParsedBlueprin
     } else if (section === 'agent') {
       if (key === 'default_cli') {
         const lower = val.toLowerCase();
-        if (lower === 'claude-code' || lower === 'codex' || lower === 'opencode') {
+        if (lower === 'agy' || lower === 'antigravity') {
+          out.cliAdapter = 'antigravity';
+        } else if (lower === 'claude-code' || lower === 'codex' || lower === 'opencode') {
           out.cliAdapter = lower;
         }
       }
@@ -165,6 +167,7 @@ services:
     port: 3000
     preview: true
 agent:
+  # claude-code | codex | opencode | antigravity
   default_cli: claude-code
   browser: true
 `;
@@ -574,15 +577,16 @@ export function NewSessionModal({
             </div>
           </div>
 
-          {/* CLI Adapter Picker (claude-code / codex / opencode) */}
+          {/* CLI Adapter Picker (claude-code / codex / opencode / antigravity) */}
           <div>
             <label className="mb-1.5 block text-xs font-medium text-zinc-300">CLI do Agente</label>
-            <div className="grid grid-cols-3 gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 p-1">
+            <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 p-1 sm:grid-cols-4">
               {(
                 [
                   { id: 'claude-code', label: 'Claude Code' },
                   { id: 'codex', label: 'Codex' },
                   { id: 'opencode', label: 'OpenCode' },
+                  { id: 'antigravity', label: 'Antigravity' },
                 ] as const
               ).map((cli) => (
                 <button
