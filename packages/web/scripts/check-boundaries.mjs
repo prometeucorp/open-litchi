@@ -81,23 +81,33 @@ for (const file of walkFiles(srcDir)) {
       if (target.external === '@novnc/novnc') {
         errors.push(`[boundary] ${relFile} (${kind}) must not import @novnc/novnc`);
       }
-      if (target.zone && ['hub', 'autonomous', 'app'].includes(target.zone)) {
+      if (target.zone && ['hub', 'autonomous', 'brain', 'app'].includes(target.zone)) {
         errors.push(`[boundary] shared file ${relFile} (${kind}) imports forbidden zone "${target.zone}" (${spec})`);
       }
     } else if (zone === 'hub') {
       if (target.external === '@novnc/novnc') {
         errors.push(`[boundary] hub file ${relFile} (${kind}) must not import @novnc/novnc`);
       }
-      if (target.zone && ['autonomous', 'app'].includes(target.zone)) {
+      if (target.zone && ['autonomous', 'brain', 'app'].includes(target.zone)) {
         errors.push(`[boundary] hub file ${relFile} (${kind}) imports forbidden zone "${target.zone}" (${spec})`);
       }
     } else if (zone === 'autonomous') {
-      if (target.zone === 'app') {
-        errors.push(`[boundary] autonomous file ${relFile} (${kind}) imports forbidden zone "app" (${spec})`);
+      if (target.zone && ['brain', 'app'].includes(target.zone)) {
+        errors.push(`[boundary] autonomous file ${relFile} (${kind}) imports forbidden zone "${target.zone}" (${spec})`);
+      }
+    } else if (zone === 'brain') {
+      if (target.external === '@novnc/novnc') {
+        errors.push(`[boundary] brain file ${relFile} (${kind}) must not import @novnc/novnc`);
+      }
+      if (target.zone && ['autonomous', 'app'].includes(target.zone)) {
+        errors.push(`[boundary] brain file ${relFile} (${kind}) imports forbidden zone "${target.zone}" (${spec})`);
       }
     } else if (zone === 'app' || relFile === 'App.tsx') {
-      if (kind === 'static' && (target.zone === 'autonomous' || target.external === '@novnc/novnc')) {
-        errors.push(`[lazy-gate] ${relFile} must NOT statically import autonomous or @novnc/novnc (${spec}); use dynamic import()`);
+      if (
+        kind === 'static' &&
+        (target.zone === 'autonomous' || target.zone === 'brain' || target.external === '@novnc/novnc')
+      ) {
+        errors.push(`[lazy-gate] ${relFile} must NOT statically import autonomous, brain, or @novnc/novnc (${spec}); use dynamic import()`);
       }
     }
   };
@@ -113,8 +123,8 @@ if (checkDist || fs.existsSync(indexHtmlPath)) {
     errors.push('[dist] dist/index.html missing — run npm run build first');
   } else {
     const html = fs.readFileSync(indexHtmlPath, 'utf8');
-    if (/AutonomousModule|autonomous|novnc|rfb-/i.test(html)) {
-      errors.push('[dist] dist/index.html eagerly loads or preloads autonomous/novnc chunk');
+    if (/AutonomousModule|BrainModule|autonomous|novnc|rfb-/i.test(html)) {
+      errors.push('[dist] dist/index.html eagerly loads or preloads autonomous/brain/novnc chunk');
     }
 
     const assetsDir = path.join(distDir, 'assets');
@@ -123,6 +133,13 @@ if (checkDist || fs.existsSync(indexHtmlPath)) {
     if (!hasAutoChunk) {
       errors.push(
         `[dist] Expected separate async AutonomousModule*.js chunk in dist/assets (found: ${assetFiles.join(', ')})`,
+      );
+    }
+
+    const hasBrainChunk = assetFiles.some((f) => /BrainModule/i.test(f) && f.endsWith('.js'));
+    if (!hasBrainChunk) {
+      errors.push(
+        `[dist] Expected separate async BrainModule*.js chunk in dist/assets (found: ${assetFiles.join(', ')})`,
       );
     }
 
@@ -137,8 +154,13 @@ if (checkDist || fs.existsSync(indexHtmlPath)) {
     const scriptMatches = [...html.matchAll(/src="\/assets\/([^"]+\.js)"/g)].map((m) => m[1]);
     for (const entryJs of scriptMatches) {
       const entryContent = fs.readFileSync(path.join(assetsDir, entryJs), 'utf8');
-      if (entryContent.includes('/ws/v1/runs/') || entryContent.includes('/api/v1/automations')) {
-        errors.push(`[dist] Entry chunk ${entryJs} inlined Layer 2 autonomous endpoints!`);
+      if (
+        entryContent.includes('/ws/v1/runs/') ||
+        entryContent.includes('/api/v1/automations') ||
+        entryContent.includes('/api/v1/brain/') ||
+        entryContent.includes('/ws/v1/brain/')
+      ) {
+        errors.push(`[dist] Entry chunk ${entryJs} inlined Layer 2/3 autonomous or brain endpoints!`);
       }
       if (entryContent.includes('RFB') && entryContent.includes('TightPNG')) {
         errors.push(`[dist] Entry chunk ${entryJs} inlined @novnc/novnc!`);

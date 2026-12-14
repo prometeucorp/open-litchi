@@ -1,5 +1,5 @@
 {
   "extends": "./tsconfig.json",
   "include": ["src/shared", "src/hub"],
-  "exclude": ["src/autonomous", "src/app", "src/App.tsx", "src/main.tsx"]
+  "exclude": ["src/autonomous", "src/brain", "src/app", "src/App.tsx", "src/main.tsx"]
 }

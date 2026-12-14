@@ -12,6 +12,7 @@ import {
   getPreviewWildcardDomain,
   getSupportedDrivers,
   isAutonomousEnabled,
+  isBrainEnabled,
   isSshTunnelEnabled,
   type ServerInfo,
 } from '../shared/types/server';
@@ -20,6 +21,7 @@ export interface CapabilityContextValue {
   serverInfo: ServerInfo | null;
   loaded: boolean;
   autonomousEnabled: boolean;
+  brainEnabled: boolean;
   sshTunnelEnabled: boolean;
   llmProxyEnabled: boolean;
   previewWildcardDomain: string;
@@ -72,8 +74,9 @@ export function CapabilityProvider({
     () => ({
       serverInfo,
       loaded,
-      // Fail-closed: false until serverInfo explicitly reports autonomous_enabled === true
+      // Fail-closed: false until serverInfo explicitly reports autonomous_enabled / brain_enabled === true
       autonomousEnabled: isAutonomousEnabled(serverInfo),
+      brainEnabled: isBrainEnabled(serverInfo),
       sshTunnelEnabled: isSshTunnelEnabled(serverInfo),
       llmProxyEnabled: Boolean(serverInfo?.capabilities?.llm_proxy_enabled),
       previewWildcardDomain: getPreviewWildcardDomain(serverInfo),

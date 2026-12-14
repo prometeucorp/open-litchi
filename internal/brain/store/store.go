@@ -1,0 +1,221 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	l1store "github.com/prometeucorp/open-litchi/internal/store"
+)
+
+// Store is the Layer 3 Brain Core repository wrapping the shared Layer 1 SQLite
+// *store.Store. Layer 1 and Layer 2 never import this package.
+type Store struct {
+	base *l1store.Store
+}
+
+// New constructs a Layer 3 Brain Store backed by base and applies idempotent
+// Brain Core SQLite schema migrations.
+func New(base *l1store.Store) (*Store, error) {
+	if base == nil {
+		return nil, errors.New("brain store requires non-nil base store")
+	}
+	s := &Store{base: base}
+	if err := s.migrate(context.Background()); err != nil {
+		return nil, fmt.Errorf("migrate brain schema: %w", err)
+	}
+	return s, nil
+}
+
+// Base returns the underlying Layer 1 *store.Store.
+func (s *Store) Base() *l1store.Store {
+	return s.base
+}
+
+const brainSchemaSQL = `
+CREATE TABLE IF NOT EXISTS brain_slack_workspaces (
+	profile TEXT PRIMARY KEY,
+	workspace_id TEXT NOT NULL DEFAULT '',
+	workspace_name TEXT NOT NULL DEFAULT '',
+	workspace_url TEXT NOT NULL DEFAULT '',
+	enabled INTEGER NOT NULL DEFAULT 0,
+	realtime_enabled INTEGER NOT NULL DEFAULT 1,
+	capture_all_dms INTEGER NOT NULL DEFAULT 1,
+	capture_mentions INTEGER NOT NULL DEFAULT 1,
+	ignore_bot_dms INTEGER NOT NULL DEFAULT 1,
+	debounce_ms INTEGER NOT NULL DEFAULT 4000,
+	max_wait_ms INTEGER NOT NULL DEFAULT 20000,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS brain_slack_channels (
+	profile TEXT NOT NULL,
+	channel_id TEXT NOT NULL,
+	workspace_id TEXT NOT NULL DEFAULT '',
+	name TEXT NOT NULL DEFAULT '',
+	display_name TEXT NOT NULL DEFAULT '',
+	kind TEXT NOT NULL DEFAULT 'public_channel',
+	is_private INTEGER NOT NULL DEFAULT 0,
+	is_member INTEGER NOT NULL DEFAULT 1,
+	is_bot INTEGER NOT NULL DEFAULT 0,
+	is_muted INTEGER NOT NULL DEFAULT 0,
+	num_members INTEGER NOT NULL DEFAULT 0,
+	topic TEXT NOT NULL DEFAULT '',
+	purpose TEXT NOT NULL DEFAULT '',
+	user_id TEXT NOT NULL DEFAULT '',
+	followed INTEGER,
+	last_activity_at REAL NOT NULL DEFAULT 0,
+	synced_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	PRIMARY KEY (profile, channel_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_brain_slack_channels_profile
+	ON brain_slack_channels(profile, last_activity_at DESC);
+
+CREATE TABLE IF NOT EXISTS brain_slack_users (
+	profile TEXT NOT NULL,
+	user_id TEXT NOT NULL,
+	name TEXT NOT NULL DEFAULT '',
+	real_name TEXT NOT NULL DEFAULT '',
+	display_name TEXT NOT NULL DEFAULT '',
+	email TEXT NOT NULL DEFAULT '',
+	is_bot INTEGER NOT NULL DEFAULT 0,
+	is_deleted INTEGER NOT NULL DEFAULT 0,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	PRIMARY KEY (profile, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS brain_slack_threads (
+	id TEXT PRIMARY KEY,
+	profile TEXT NOT NULL,
+	workspace_id TEXT NOT NULL DEFAULT '',
+	workspace_name TEXT NOT NULL DEFAULT '',
+	channel_id TEXT NOT NULL,
+	channel_name TEXT NOT NULL DEFAULT '',
+	channel_kind TEXT NOT NULL DEFAULT 'public_channel',
+	thread_ts TEXT NOT NULL,
+	is_actual_thread INTEGER NOT NULL DEFAULT 0,
+	capture_reason TEXT NOT NULL DEFAULT '',
+	mentions_self INTEGER NOT NULL DEFAULT 0,
+	participant_names_json TEXT NOT NULL DEFAULT '[]',
+	last_author_id TEXT NOT NULL DEFAULT '',
+	last_author_name TEXT NOT NULL DEFAULT '',
+	first_message_ts TEXT NOT NULL DEFAULT '',
+	last_message_ts TEXT NOT NULL DEFAULT '',
+	preview_text TEXT NOT NULL DEFAULT '',
+	message_count INTEGER NOT NULL DEFAULT 0,
+	unread_count INTEGER NOT NULL DEFAULT 0,
+	permalink TEXT NOT NULL DEFAULT '',
+	first_seen_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	last_event_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	hydrated_at DATETIME,
+	UNIQUE(profile, channel_id, thread_ts)
+);
+
+CREATE INDEX IF NOT EXISTS idx_brain_slack_threads_last_event
+	ON brain_slack_threads(last_event_at DESC);
+CREATE INDEX IF NOT EXISTS idx_brain_slack_threads_profile
+	ON brain_slack_threads(profile, last_event_at DESC);
+
+CREATE TABLE IF NOT EXISTS brain_slack_messages (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	thread_id TEXT NOT NULL REFERENCES brain_slack_threads(id) ON DELETE CASCADE,
+	profile TEXT NOT NULL,
+	channel_id TEXT NOT NULL,
+	message_ts TEXT NOT NULL,
+	thread_ts TEXT NOT NULL DEFAULT '',
+	author_id TEXT NOT NULL DEFAULT '',
+	author_name TEXT NOT NULL DEFAULT '',
+	is_self INTEGER NOT NULL DEFAULT 0,
+	is_bot INTEGER NOT NULL DEFAULT 0,
+	raw_text TEXT NOT NULL DEFAULT '',
+	rendered_text TEXT NOT NULL DEFAULT '',
+	files_json TEXT NOT NULL DEFAULT '[]',
+	attachments_json TEXT NOT NULL DEFAULT '[]',
+	reactions_json TEXT NOT NULL DEFAULT '[]',
+	source TEXT NOT NULL DEFAULT 'ws',
+	message_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	UNIQUE(thread_id, message_ts)
+);
+
+CREATE INDEX IF NOT EXISTS idx_brain_slack_messages_thread
+	ON brain_slack_messages(thread_id, message_ts);
+`
+
+func (s *Store) migrate(ctx context.Context) error {
+	return s.base.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, brainSchemaSQL)
+		return err
+	})
+}
+
+// ParseSlackTS parses a Slack timestamp ("1734123456.789012") into exact seconds and nanoseconds.
+func ParseSlackTS(ts string) (sec int64, nsec int64, ok bool) {
+	ts = strings.TrimSpace(ts)
+	if ts == "" {
+		return 0, 0, false
+	}
+	secPart, fracPart, hasDot := strings.Cut(ts, ".")
+	sVal, err := strconv.ParseInt(secPart, 10, 64)
+	if err != nil || sVal < 0 {
+		return 0, 0, false
+	}
+	if !hasDot || fracPart == "" {
+		return sVal, 0, true
+	}
+	if len(fracPart) > 9 {
+		fracPart = fracPart[:9]
+	} else if len(fracPart) < 9 {
+		fracPart += strings.Repeat("0", 9-len(fracPart))
+	}
+	nVal, err := strconv.ParseInt(fracPart, 10, 64)
+	if err != nil || nVal < 0 {
+		return sVal, 0, true
+	}
+	return sVal, nVal, true
+}
+
+// SlackTSToTime converts a Slack message timestamp into a UTC time.Time, falling
+// back to fallback when ts is empty or unparseable.
+func SlackTSToTime(ts string, fallback time.Time) time.Time {
+	sec, nsec, ok := ParseSlackTS(ts)
+	if !ok || sec <= 0 {
+		return fallback
+	}
+	return time.Unix(sec, nsec).UTC()
+}
+
+// CompareSlackTS compares two Slack message timestamps without float64 precision loss.
+func CompareSlackTS(a, b string) int {
+	aSec, aNsec, aOK := ParseSlackTS(a)
+	bSec, bNsec, bOK := ParseSlackTS(b)
+	if aOK && bOK {
+		if aSec != bSec {
+			if aSec < bSec {
+				return -1
+			}
+			return 1
+		}
+		if aNsec != bNsec {
+			if aNsec < bNsec {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	}
+	return strings.Compare(strings.TrimSpace(a), strings.TrimSpace(b))
+}
+
+func boolToInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}

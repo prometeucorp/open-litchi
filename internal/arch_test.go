@@ -14,6 +14,7 @@ import (
 const (
 	modulePrefix     = "github.com/prometeucorp/open-litchi/"
 	autonomousPrefix = modulePrefix + "internal/autonomous"
+	brainPrefix      = modulePrefix + "internal/brain"
 	e2ePkgPath       = modulePrefix + "internal/e2e"
 )
 
@@ -65,15 +66,17 @@ func runGoList(t *testing.T, root string, extraArgs ...string) []goListPackage {
 	return pkgs
 }
 
-func findAutonomousDeps(p goListPackage) []string {
+func findPrefixDeps(p goListPackage, prefixes ...string) []string {
 	var hits []string
 	seen := make(map[string]struct{})
 	check := func(list []string) {
 		for _, dep := range list {
-			if dep == autonomousPrefix || strings.HasPrefix(dep, autonomousPrefix+"/") {
-				if _, dup := seen[dep]; !dup {
-					seen[dep] = struct{}{}
-					hits = append(hits, dep)
+			for _, prefix := range prefixes {
+				if dep == prefix || strings.HasPrefix(dep, prefix+"/") {
+					if _, dup := seen[dep]; !dup {
+						seen[dep] = struct{}{}
+						hits = append(hits, dep)
+					}
 				}
 			}
 		}
@@ -81,6 +84,10 @@ func findAutonomousDeps(p goListPackage) []string {
 	check(p.Imports)
 	check(p.Deps)
 	return hits
+}
+
+func findAutonomousDeps(p goListPackage) []string {
+	return findPrefixDeps(p, autonomousPrefix, brainPrefix)
 }
 
 // TestLayer1HasZeroAutonomousImports enforces the strict two-layer boundary:
@@ -94,6 +101,15 @@ func TestLayer1HasZeroAutonomousImports(t *testing.T) {
 	checked := 0
 	for _, p := range pkgs {
 		if p.ImportPath == autonomousPrefix || strings.HasPrefix(p.ImportPath, autonomousPrefix+"/") {
+			if bad := findPrefixDeps(p, brainPrefix); len(bad) > 0 {
+				t.Errorf("Layer 2 autonomous package %s must NOT depend on internal/brain, found: %v", p.ImportPath, bad)
+			}
+			continue
+		}
+		if p.ImportPath == brainPrefix || strings.HasPrefix(p.ImportPath, brainPrefix+"/") {
+			if bad := findPrefixDeps(p, autonomousPrefix); len(bad) > 0 {
+				t.Errorf("Layer 3 brain package %s must NOT depend on internal/autonomous, found: %v", p.ImportPath, bad)
+			}
 			continue
 		}
 		if p.ImportPath == e2ePkgPath || strings.HasPrefix(p.ImportPath, e2ePkgPath+"/") {
@@ -105,7 +121,7 @@ func TestLayer1HasZeroAutonomousImports(t *testing.T) {
 		}
 		checked++
 		if bad := findAutonomousDeps(p); len(bad) > 0 {
-			t.Errorf("Layer 1 package %s must NOT depend on internal/autonomous, found: %v", p.ImportPath, bad)
+			t.Errorf("Layer 1 package %s must NOT depend on internal/autonomous or internal/brain, found: %v", p.ImportPath, bad)
 		}
 	}
 	if checked == 0 {

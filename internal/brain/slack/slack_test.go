@@ -1,0 +1,173 @@
+package slack_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	brainslack "github.com/prometeucorp/open-litchi/internal/brain/slack"
+)
+
+func TestRedactSecretsAndSanitizeWSURL(t *testing.T) {
+	dirty := "failed with token=xoxc-12345-abcdef; Cookie: d=xoxd-99999-secret; dbd=abc at wss://wss-primary.slack.com/websocket/superSecretPath?token=xoxc-123"
+	clean := brainslack.RedactSecrets(dirty)
+	if strings.Contains(clean, "xoxc-12345") || strings.Contains(clean, "xoxd-99999") || strings.Contains(clean, "superSecretPath") {
+		t.Fatalf("expected all tokens/cookies/paths redacted, got: %s", clean)
+	}
+
+	safeURL := brainslack.SanitizeWSURL("wss://wss-primary.slack.com/websocket/secret123?token=xoxc-abc")
+	if strings.Contains(safeURL, "secret123") || strings.Contains(safeURL, "xoxc-abc") {
+		t.Fatalf("expected sanitized WS URL, got: %s", safeURL)
+	}
+}
+
+func TestFormatSlackTextAndMentions(t *testing.T) {
+	raw := "Hey <@U_GUS> &amp; <@U_UNKNOWN|luiza>, check <#C123|eng-backend> and <!here> at <https://example.com/pr/42|PR #42>!"
+	formatted := brainslack.FormatSlackText(raw, func(uid string) string {
+		if uid == "U_GUS" {
+			return "Gustavo"
+		}
+		return uid
+	})
+	want := "Hey @Gustavo & @luiza, check #eng-backend and @here at PR #42 (https://example.com/pr/42)!"
+	if formatted != want {
+		t.Fatalf("FormatSlackText:\n got: %q\nwant: %q", formatted, want)
+	}
+	if !brainslack.MentionsUser(raw, "U_GUS") {
+		t.Fatalf("expected MentionsUser(U_GUS)=true")
+	}
+	if brainslack.MentionsUser(raw, "U_OTHER") {
+		t.Fatalf("expected MentionsUser(U_OTHER)=false")
+	}
+}
+
+func TestLoadBrowserCredsStrictWorkspaceIsolation(t *testing.T) {
+	dir := t.TempDir()
+	wsFile := filepath.Join(dir, "workspaces.json")
+	content := `{
+  "default_workspace": "T_CAPIM",
+  "workspaces": {
+    "T_CAPIM": {
+      "workspace_id": "T_CAPIM",
+      "workspace_name": "Capim",
+      "workspace_url": "https://capim.slack.com",
+      "xoxc_token": "xoxc-capim",
+      "xoxd_token": "xoxd-capim"
+    },
+    "T_PROM": {
+      "workspace_id": "T_PROM",
+      "workspace_name": "Prometeu",
+      "workspace_url": "https://prometeu.slack.com",
+      "xoxc_token": "xoxc-prom",
+      "xoxd_token": "xoxd-prom"
+    }
+  }
+}`
+	if err := os.WriteFile(wsFile, []byte(content), 0o600); err != nil {
+		t.Fatalf("write workspaces.json: %v", err)
+	}
+
+	cli := brainslack.NewClient()
+	cli.WorkspacesPath = wsFile
+
+	prom, err := cli.LoadBrowserCreds("T_PROM")
+	if err != nil {
+		t.Fatalf("load T_PROM: %v", err)
+	}
+	if prom.WorkspaceName != "Prometeu" || prom.XoxcToken != "xoxc-prom" {
+		t.Fatalf("unexpected T_PROM creds: %+v", prom)
+	}
+
+	// Asking for a nonexistent profile must NOT silently fall back to default_workspace (T_CAPIM).
+	if _, err := cli.LoadBrowserCreds("T_MISSING"); err == nil {
+		t.Fatalf("expected error loading nonexistent profile T_MISSING")
+	}
+
+	link := brainslack.BuildSlackDeepLink("T_PROM", "C_ARCH", "1734123.001", "1734123.005")
+	if link != "slack://channel?team=T_PROM&id=C_ARCH&message=1734123.005&thread_ts=1734123.001" {
+		t.Fatalf("unexpected deep link: %s", link)
+	}
+}
+
+func TestRefreshSessionHeadlessSingleAttemptPerExpiredToken(t *testing.T) {
+	dir := t.TempDir()
+	wsFile := filepath.Join(dir, "workspaces.json")
+	counterFile := filepath.Join(dir, "calls.log")
+	binFile := filepath.Join(dir, "fake-slackcli")
+
+	writeWS := func(xoxc string) {
+		t.Helper()
+		raw := `{
+  "default_workspace": "T_CAPIM",
+  "workspaces": {
+    "T_CAPIM": {
+      "workspace_id": "T_CAPIM",
+      "workspace_name": "Capim",
+      "workspace_url": "https://capim.slack.com",
+      "xoxc_token": "` + xoxc + `",
+      "xoxd_token": "xoxd-cookie-1"
+    }
+  }
+}`
+		if err := os.WriteFile(wsFile, []byte(raw), 0o600); err != nil {
+			t.Fatalf("write workspaces.json: %v", err)
+		}
+	}
+	writeWS("xoxc-expired-1")
+
+	// Fake slackcli: exits 0 without changing workspaces.json (simulating stale localStorage
+	// when the browser profile is no longer signed in), recording every invocation.
+	script := "#!/bin/sh\necho \"$@\" >> \"" + counterFile + "\"\nexit 0\n"
+	if err := os.WriteFile(binFile, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-slackcli: %v", err)
+	}
+
+	cli := brainslack.NewClient()
+	cli.BinaryPath = binFile
+	cli.WorkspacesPath = wsFile
+
+	// First refresh attempt runs fake-slackcli once and detects unchanged expired token.
+	err := cli.RefreshSessionHeadlessForProfile(context.Background(), "T_CAPIM")
+	if !errors.Is(err, brainslack.ErrAuthExpired) {
+		t.Fatalf("expected ErrAuthExpired when token is unchanged, got: %v", err)
+	}
+
+	// Second attempt with the exact same expired token must NOT spawn headless browser again.
+	err2 := cli.RefreshSessionHeadlessForProfile(context.Background(), "T_CAPIM")
+	if !errors.Is(err2, brainslack.ErrAuthExpired) {
+		t.Fatalf("expected ErrAuthExpired on circuit-broken retry, got: %v", err2)
+	}
+
+	callsRaw, err := os.ReadFile(counterFile)
+	if err != nil {
+		t.Fatalf("read calls.log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(callsRaw)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected fake-slackcli to be invoked once, got %d (%q)", len(lines), string(callsRaw))
+	}
+	if !strings.Contains(lines[0], "--headless") || !strings.Contains(lines[0], "--timeout 20") {
+		t.Fatalf("expected --headless --timeout 20 args, got: %s", lines[0])
+	}
+
+	// Now update fake-slackcli to actually rotate the token when re-invoked after new creds / reset.
+	rotateScript := "#!/bin/sh\necho \"$@\" >> \"" + counterFile + "\"\n" +
+		"cat <<'EOF' > \"" + wsFile + "\"\n" +
+		`{"default_workspace":"T_CAPIM","workspaces":{"T_CAPIM":{"workspace_id":"T_CAPIM","workspace_name":"Capim","workspace_url":"https://capim.slack.com","xoxc_token":"xoxc-fresh-2","xoxd_token":"xoxd-cookie-2"}}}` +
+		"\nEOF\nexit 0\n"
+	if err := os.WriteFile(binFile, []byte(rotateScript), 0o755); err != nil {
+		t.Fatalf("write rotating fake-slackcli: %v", err)
+	}
+
+	cli.ResetRefreshFailures("T_CAPIM")
+	if err := cli.RefreshSessionHeadlessForProfile(context.Background(), "T_CAPIM"); err != nil {
+		t.Fatalf("expected refresh to succeed after reset + token rotation, got: %v", err)
+	}
+	refreshed, err := cli.LoadBrowserCreds("T_CAPIM")
+	if err != nil || refreshed.XoxcToken != "xoxc-fresh-2" {
+		t.Fatalf("expected rotated xoxc-fresh-2, got %+v (err=%v)", refreshed, err)
+	}
+}

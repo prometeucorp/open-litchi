@@ -1,0 +1,904 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"os/exec"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/coder/websocket"
+	brainslack "github.com/prometeucorp/open-litchi/internal/brain/slack"
+	brainstore "github.com/prometeucorp/open-litchi/internal/brain/store"
+	"github.com/prometeucorp/open-litchi/internal/hub"
+	l1store "github.com/prometeucorp/open-litchi/internal/store"
+)
+
+// WorkspaceStatusItem combines stored `slackcli` profile metadata, Open Litchi's
+// per-workspace follow configuration, and live WebSocket runtime telemetry.
+type WorkspaceStatusItem struct {
+	Profile               string                            `json:"profile"`
+	WorkspaceID           string                            `json:"workspace_id"`
+	WorkspaceName         string                            `json:"workspace_name"`
+	WorkspaceURL          string                            `json:"workspace_url,omitempty"`
+	UserID                string                            `json:"user_id,omitempty"`
+	AuthType              string                            `json:"auth_type"`
+	SecretBackend         string                            `json:"secret_backend,omitempty"`
+	IsDefaultInCLI        bool                              `json:"is_default_in_cli"`
+	StoredInCLI           bool                              `json:"stored_in_cli"`
+	WSCapable             bool                              `json:"ws_capable"`
+	Enabled               bool                              `json:"enabled"`
+	RealtimeEnabled       bool                              `json:"realtime_enabled"`
+	CaptureAllDMs         bool                              `json:"capture_all_dms"`
+	CaptureMentions       bool                              `json:"capture_mentions"`
+	IgnoreBotDMs          bool                              `json:"ignore_bot_dms"`
+	DebounceMs            int                               `json:"debounce_ms"`
+	MaxWaitMs             int                               `json:"max_wait_ms"`
+	FollowedChannelsCount int                               `json:"followed_channels_count"`
+	CatalogChannelsCount  int                               `json:"catalog_channels_count"`
+	Runtime               brainslack.WorkspaceRuntimeStatus `json:"runtime"`
+}
+
+// SlackStatusResponse is returned by GET /api/v1/brain/slack/status.
+type SlackStatusResponse struct {
+	CLI            brainslack.CLIInfo    `json:"cli"`
+	DefaultProfile string                `json:"default_profile,omitempty"`
+	LoginJob       LoginJobStatus        `json:"login_job"`
+	Workspaces     []WorkspaceStatusItem `json:"workspaces"`
+	UnreadTotal    int                   `json:"unread_total"`
+}
+
+func (m *Module) collectSlackStatus(ctx context.Context) (*SlackStatusResponse, error) {
+	cli := m.slackMgr.Client()
+	cliInfo := cli.DetectCLI(ctx)
+	defaultProf, storedProfiles, _ := cli.ListProfiles(ctx)
+
+	configs, err := m.store.ListWorkspaceConfigs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cfgByProfile := make(map[string]brainstore.WorkspaceConfig, len(configs))
+	for _, c := range configs {
+		cfgByProfile[c.Profile] = c
+	}
+
+	itemsByProfile := make(map[string]*WorkspaceStatusItem)
+	for _, sp := range storedProfiles {
+		cfg, hasCfg := cfgByProfile[sp.Profile]
+		if !hasCfg {
+			cfg = brainstore.DefaultWorkspaceConfig(sp.Profile, sp.WorkspaceID, sp.WorkspaceName, sp.WorkspaceURL)
+		}
+		wsID := firstNonEmpty(sp.WorkspaceID, cfg.WorkspaceID)
+		wsName := firstNonEmpty(sp.WorkspaceName, cfg.WorkspaceName, sp.Profile)
+		wsURL := firstNonEmpty(sp.WorkspaceURL, cfg.WorkspaceURL)
+
+		// Persist discovered workspace name/ID/URL if config existed with blank metadata.
+		if hasCfg && ((cfg.WorkspaceID == "" && wsID != "") || (cfg.WorkspaceName == "" && wsName != "") || (cfg.WorkspaceURL == "" && wsURL != "")) {
+			cfg.WorkspaceID = wsID
+			cfg.WorkspaceName = wsName
+			cfg.WorkspaceURL = wsURL
+			_, _ = m.store.UpsertWorkspaceConfig(ctx, cfg)
+		}
+
+		itemsByProfile[sp.Profile] = &WorkspaceStatusItem{
+			Profile:         sp.Profile,
+			WorkspaceID:     wsID,
+			WorkspaceName:   wsName,
+			WorkspaceURL:    wsURL,
+			UserID:          sp.UserID,
+			AuthType:        firstNonEmpty(sp.AuthType, "unknown"),
+			SecretBackend:   sp.SecretBackend,
+			IsDefaultInCLI:  sp.IsDefault,
+			StoredInCLI:     true,
+			WSCapable:       sp.WSCapable,
+			Enabled:         cfg.Enabled,
+			RealtimeEnabled: cfg.RealtimeEnabled,
+			CaptureAllDMs:   cfg.CaptureAllDMs,
+			CaptureMentions: cfg.CaptureMentions,
+			IgnoreBotDMs:    cfg.IgnoreBotDMs,
+			DebounceMs:      cfg.DebounceMs,
+			MaxWaitMs:       cfg.MaxWaitMs,
+			Runtime:         m.slackMgr.RuntimeStatus(sp.Profile),
+		}
+	}
+
+	// Include any configured workspace in SQLite whose slackcli profile was removed externally.
+	for _, cfg := range configs {
+		if _, exists := itemsByProfile[cfg.Profile]; exists {
+			continue
+		}
+		itemsByProfile[cfg.Profile] = &WorkspaceStatusItem{
+			Profile:         cfg.Profile,
+			WorkspaceID:     cfg.WorkspaceID,
+			WorkspaceName:   firstNonEmpty(cfg.WorkspaceName, cfg.Profile),
+			WorkspaceURL:    cfg.WorkspaceURL,
+			AuthType:        "missing",
+			StoredInCLI:     false,
+			WSCapable:       false,
+			Enabled:         cfg.Enabled,
+			RealtimeEnabled: cfg.RealtimeEnabled,
+			CaptureAllDMs:   cfg.CaptureAllDMs,
+			CaptureMentions: cfg.CaptureMentions,
+			IgnoreBotDMs:    cfg.IgnoreBotDMs,
+			DebounceMs:      cfg.DebounceMs,
+			MaxWaitMs:       cfg.MaxWaitMs,
+			Runtime:         m.slackMgr.RuntimeStatus(cfg.Profile),
+		}
+	}
+
+	out := make([]WorkspaceStatusItem, 0, len(itemsByProfile))
+	for _, item := range itemsByProfile {
+		chans, _ := m.store.ListChannels(ctx, item.Profile)
+		item.CatalogChannelsCount = len(chans)
+		followed := 0
+		for _, ch := range chans {
+			if ch.Followed != nil && *ch.Followed && !ch.IsDMLike() {
+				followed++
+			}
+		}
+		item.FollowedChannelsCount = followed
+		if item.UserID == "" && item.Runtime.SelfUserID != "" {
+			item.UserID = item.Runtime.SelfUserID
+		}
+		out = append(out, *item)
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Enabled != out[j].Enabled {
+			return out[i].Enabled
+		}
+		if out[i].IsDefaultInCLI != out[j].IsDefaultInCLI {
+			return out[i].IsDefaultInCLI
+		}
+		return strings.ToLower(out[i].WorkspaceName) < strings.ToLower(out[j].WorkspaceName)
+	})
+
+	m.loginMu.Lock()
+	job := m.loginJob
+	m.loginMu.Unlock()
+
+	unread, _ := m.store.TotalUnreadCount(ctx)
+
+	return &SlackStatusResponse{
+		CLI:            cliInfo,
+		DefaultProfile: defaultProf,
+		LoginJob:       job,
+		Workspaces:     out,
+		UnreadTotal:    unread,
+	}, nil
+}
+
+func (m *Module) broadcastSlackStatus() {
+	sCtx, cancel := context.WithTimeout(m.hub.Context(), 5*time.Second)
+	defer cancel()
+	st, err := m.collectSlackStatus(sCtx)
+	if err != nil {
+		return
+	}
+	m.broker.Publish(BrainStreamEnvelope{
+		Kind:        "slack_status",
+		Status:      st,
+		UnreadTotal: st.UnreadTotal,
+	})
+}
+
+func (m *Module) handleSlackStatus(w http.ResponseWriter, r *http.Request) {
+	st, err := m.collectSlackStatus(r.Context())
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	hub.WriteJSON(w, http.StatusOK, st)
+}
+
+func (m *Module) handleAuthLoginAuto(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		WorkspaceURL string `json:"workspace_url"`
+	}
+	if err := hub.DecodeJSONOptional(r, &body); err != nil {
+		hub.WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	cliInfo := m.slackMgr.Client().DetectCLI(r.Context())
+	if !cliInfo.Installed {
+		hub.WriteJSONError(w, http.StatusPreconditionFailed, "slackcli is not installed. Install it from https://slackcli.dev first.")
+		return
+	}
+
+	now := time.Now().UTC()
+	m.loginMu.Lock()
+	if m.loginJob.Running {
+		job := m.loginJob
+		m.loginMu.Unlock()
+		hub.WriteJSON(w, http.StatusAccepted, map[string]any{
+			"ok":        true,
+			"login_job": job,
+		})
+		return
+	}
+	m.loginJob = LoginJobStatus{
+		Running:      true,
+		WorkspaceURL: strings.TrimSpace(body.WorkspaceURL),
+		StartedAt:    &now,
+	}
+	jobSnapshot := m.loginJob
+	m.loginMu.Unlock()
+
+	m.broadcastSlackStatus()
+
+	wsURL := strings.TrimSpace(body.WorkspaceURL)
+	m.hub.SpawnBackground(func() {
+		err := m.slackMgr.Client().LoginAuto(m.hub.Context(), wsURL)
+		fin := time.Now().UTC()
+		m.loginMu.Lock()
+		m.loginJob.Running = false
+		m.loginJob.FinishedAt = &fin
+		if err != nil {
+			m.loginJob.Error = brainslack.RedactSecrets(err.Error())
+		} else {
+			m.loginJob.Error = ""
+		}
+		m.loginMu.Unlock()
+		if err == nil {
+			m.afterAuthUpdated(m.hub.Context())
+		} else {
+			_ = m.slackMgr.Reconcile(m.hub.Context())
+			m.broadcastSlackStatus()
+		}
+	})
+
+	hub.WriteJSON(w, http.StatusAccepted, map[string]any{
+		"ok":        true,
+		"login_job": jobSnapshot,
+	})
+}
+
+func (m *Module) syncWorkspaceCatalogAsync(profile string) {
+	prof := strings.TrimSpace(profile)
+	if prof == "" {
+		return
+	}
+	m.hub.SpawnBackground(func() {
+		sCtx, cancel := context.WithTimeout(m.hub.Context(), 90*time.Second)
+		defer cancel()
+		catChans, catUsers, sErr := m.slackMgr.Client().SyncCatalog(sCtx, prof)
+		if sErr != nil {
+			log.Printf("[brain-slack] background catalog sync for %s failed: %s", prof, brainslack.RedactSecrets(sErr.Error()))
+			return
+		}
+		if len(catUsers) > 0 {
+			_ = m.store.UpsertUsers(sCtx, prof, catUsers)
+		}
+		_ = m.store.ReplaceWorkspaceCatalog(sCtx, prof, catChans)
+		m.broadcastSlackStatus()
+	})
+}
+
+func (m *Module) afterAuthUpdated(ctx context.Context) {
+	_ = m.slackMgr.RecoverUnhealthyWorkers(ctx)
+	m.broadcastSlackStatus()
+
+	configs, err := m.store.ListWorkspaceConfigs(ctx)
+	if err != nil {
+		return
+	}
+	for _, cfg := range configs {
+		if !cfg.Enabled {
+			continue
+		}
+		if chans, _ := m.store.ListChannels(ctx, cfg.Profile); len(chans) == 0 {
+			m.syncWorkspaceCatalogAsync(cfg.Profile)
+		}
+	}
+}
+
+func (m *Module) handleAuthParseCurl(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Curl string `json:"curl"`
+	}
+	if err := hub.DecodeJSON(r, &body); err != nil {
+		hub.WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := m.slackMgr.Client().LoginParseCurl(r.Context(), body.Curl); err != nil {
+		hub.WriteJSONError(w, http.StatusBadRequest, brainslack.RedactSecrets(err.Error()))
+		return
+	}
+	m.afterAuthUpdated(r.Context())
+	st, err := m.collectSlackStatus(r.Context())
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	hub.WriteJSON(w, http.StatusOK, st)
+}
+
+func (m *Module) handleAuthLoginBrowser(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		WorkspaceURL  string `json:"workspace_url"`
+		WorkspaceName string `json:"workspace_name"`
+		Profile       string `json:"profile"`
+		XoxcToken     string `json:"xoxc_token"`
+		XoxdToken     string `json:"xoxd_token"`
+	}
+	if err := hub.DecodeJSON(r, &body); err != nil {
+		hub.WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := m.slackMgr.Client().LoginBrowserTokens(r.Context(), brainslack.BrowserLoginParams{
+		WorkspaceURL:  body.WorkspaceURL,
+		WorkspaceName: body.WorkspaceName,
+		Profile:       body.Profile,
+		XoxcToken:     body.XoxcToken,
+		XoxdToken:     body.XoxdToken,
+	}); err != nil {
+		hub.WriteJSONError(w, http.StatusBadRequest, brainslack.RedactSecrets(err.Error()))
+		return
+	}
+	m.afterAuthUpdated(r.Context())
+	st, err := m.collectSlackStatus(r.Context())
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	hub.WriteJSON(w, http.StatusOK, st)
+}
+
+func (m *Module) handleAuthLoginToken(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Token         string `json:"token"`
+		WorkspaceName string `json:"workspace_name"`
+		Profile       string `json:"profile"`
+	}
+	if err := hub.DecodeJSON(r, &body); err != nil {
+		hub.WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := m.slackMgr.Client().LoginAppToken(r.Context(), body.Token, body.WorkspaceName, body.Profile); err != nil {
+		hub.WriteJSONError(w, http.StatusBadRequest, brainslack.RedactSecrets(err.Error()))
+		return
+	}
+	m.broadcastSlackStatus()
+	st, err := m.collectSlackStatus(r.Context())
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	hub.WriteJSON(w, http.StatusOK, st)
+}
+
+func (m *Module) handleVerifyWorkspace(w http.ResponseWriter, r *http.Request) {
+	profile := strings.TrimSpace(r.PathValue("profile"))
+	if profile == "" {
+		hub.WriteJSONError(w, http.StatusBadRequest, "profile is required")
+		return
+	}
+	whoami, err := m.slackMgr.Client().VerifyProfile(r.Context(), profile)
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusBadGateway, brainslack.RedactSecrets(err.Error()))
+		return
+	}
+	hub.WriteJSON(w, http.StatusOK, map[string]any{
+		"whoami": whoami,
+	})
+}
+
+func (m *Module) handleUpdateWorkspace(w http.ResponseWriter, r *http.Request) {
+	profile := strings.TrimSpace(r.PathValue("profile"))
+	if profile == "" {
+		hub.WriteJSONError(w, http.StatusBadRequest, "profile is required")
+		return
+	}
+
+	var patch struct {
+		WorkspaceID     *string `json:"workspace_id"`
+		WorkspaceName   *string `json:"workspace_name"`
+		WorkspaceURL    *string `json:"workspace_url"`
+		Enabled         *bool   `json:"enabled"`
+		RealtimeEnabled *bool   `json:"realtime_enabled"`
+		CaptureAllDMs   *bool   `json:"capture_all_dms"`
+		CaptureMentions *bool   `json:"capture_mentions"`
+		IgnoreBotDMs    *bool   `json:"ignore_bot_dms"`
+		DebounceMs      *int    `json:"debounce_ms"`
+		MaxWaitMs       *int    `json:"max_wait_ms"`
+	}
+	if err := hub.DecodeJSON(r, &patch); err != nil {
+		hub.WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	existing, err := m.store.GetWorkspaceConfig(r.Context(), profile)
+	wasEnabled := false
+	var next brainstore.WorkspaceConfig
+	if errors.Is(err, l1store.ErrNotFound) {
+		var wsID, wsName, wsURL string
+		_, stored, _ := m.slackMgr.Client().ListProfiles(r.Context())
+		for _, sp := range stored {
+			if sp.Profile == profile {
+				wsID = sp.WorkspaceID
+				wsName = sp.WorkspaceName
+				wsURL = sp.WorkspaceURL
+				break
+			}
+		}
+		next = brainstore.DefaultWorkspaceConfig(profile, wsID, wsName, wsURL)
+	} else if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	} else {
+		wasEnabled = existing.Enabled
+		next = *existing
+	}
+
+	if patch.WorkspaceID != nil {
+		next.WorkspaceID = strings.TrimSpace(*patch.WorkspaceID)
+	}
+	if patch.WorkspaceName != nil {
+		next.WorkspaceName = strings.TrimSpace(*patch.WorkspaceName)
+	}
+	if patch.WorkspaceURL != nil {
+		next.WorkspaceURL = strings.TrimSpace(*patch.WorkspaceURL)
+	}
+	if patch.Enabled != nil {
+		next.Enabled = *patch.Enabled
+	}
+	if patch.RealtimeEnabled != nil {
+		next.RealtimeEnabled = *patch.RealtimeEnabled
+	}
+	if patch.CaptureAllDMs != nil {
+		next.CaptureAllDMs = *patch.CaptureAllDMs
+	}
+	if patch.CaptureMentions != nil {
+		next.CaptureMentions = *patch.CaptureMentions
+	}
+	if patch.IgnoreBotDMs != nil {
+		next.IgnoreBotDMs = *patch.IgnoreBotDMs
+	}
+	if patch.DebounceMs != nil {
+		next.DebounceMs = *patch.DebounceMs
+	}
+	if patch.MaxWaitMs != nil {
+		next.MaxWaitMs = *patch.MaxWaitMs
+	}
+
+	if _, err := m.store.UpsertWorkspaceConfig(r.Context(), next); err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if err := m.slackMgr.Reconcile(r.Context()); err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	// Auto-populate the workspace's channel & user catalog in the background on first enable.
+	if !wasEnabled && next.Enabled {
+		if chans, _ := m.store.ListChannels(r.Context(), profile); len(chans) == 0 {
+			m.syncWorkspaceCatalogAsync(profile)
+		}
+	}
+
+	m.broadcastSlackStatus()
+	st, err := m.collectSlackStatus(r.Context())
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	hub.WriteJSON(w, http.StatusOK, st)
+}
+
+func (m *Module) handleReconnectWorkspace(w http.ResponseWriter, r *http.Request) {
+	profile := strings.TrimSpace(r.PathValue("profile"))
+	if profile == "" {
+		hub.WriteJSONError(w, http.StatusBadRequest, "profile is required")
+		return
+	}
+	if err := m.slackMgr.ForceReconnect(r.Context(), profile); err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	m.broadcastSlackStatus()
+	st, err := m.collectSlackStatus(r.Context())
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	hub.WriteJSON(w, http.StatusOK, st)
+}
+
+func (m *Module) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
+	profile := strings.TrimSpace(r.PathValue("profile"))
+	if profile == "" {
+		hub.WriteJSONError(w, http.StatusBadRequest, "profile is required")
+		return
+	}
+	removeCreds := r.URL.Query().Get("remove_credentials") == "true"
+	if err := m.store.DeleteWorkspaceConfig(r.Context(), profile); err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = m.slackMgr.Reconcile(r.Context())
+	if removeCreds {
+		if err := m.slackMgr.Client().RemoveProfile(r.Context(), profile); err != nil {
+			hub.WriteJSONError(w, http.StatusBadRequest, brainslack.RedactSecrets(err.Error()))
+			return
+		}
+	}
+	m.broadcastSlackStatus()
+	st, err := m.collectSlackStatus(r.Context())
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	hub.WriteJSON(w, http.StatusOK, st)
+}
+
+type channelsCatalogResponse struct {
+	Profile  string               `json:"profile"`
+	Channels []brainstore.Channel `json:"channels"`
+	Counts   struct {
+		Total    int `json:"total"`
+		Followed int `json:"followed"`
+		Channels int `json:"channels"`
+		DMs      int `json:"dms"`
+	} `json:"counts"`
+}
+
+func buildChannelsResponse(profile string, list []brainstore.Channel) channelsCatalogResponse {
+	var resp channelsCatalogResponse
+	resp.Profile = profile
+	resp.Channels = list
+	if resp.Channels == nil {
+		resp.Channels = []brainstore.Channel{}
+	}
+	resp.Counts.Total = len(resp.Channels)
+	for _, ch := range resp.Channels {
+		if ch.IsDMLike() {
+			resp.Counts.DMs++
+		} else {
+			resp.Counts.Channels++
+			if ch.Followed != nil && *ch.Followed {
+				resp.Counts.Followed++
+			}
+		}
+	}
+	return resp
+}
+
+func (m *Module) handleListWorkspaceChannels(w http.ResponseWriter, r *http.Request) {
+	profile := strings.TrimSpace(r.PathValue("profile"))
+	if profile == "" {
+		hub.WriteJSONError(w, http.StatusBadRequest, "profile is required")
+		return
+	}
+	list, err := m.store.ListChannels(r.Context(), profile)
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	hub.WriteJSON(w, http.StatusOK, buildChannelsResponse(profile, list))
+}
+
+func (m *Module) handleSyncWorkspaceChannels(w http.ResponseWriter, r *http.Request) {
+	profile := strings.TrimSpace(r.PathValue("profile"))
+	if profile == "" {
+		hub.WriteJSONError(w, http.StatusBadRequest, "profile is required")
+		return
+	}
+	chans, users, err := m.slackMgr.Client().SyncCatalog(r.Context(), profile)
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusBadGateway, brainslack.RedactSecrets(err.Error()))
+		return
+	}
+	if len(users) > 0 {
+		_ = m.store.UpsertUsers(r.Context(), profile, users)
+	}
+	if err := m.store.ReplaceWorkspaceCatalog(r.Context(), profile, chans); err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	m.broadcastSlackStatus()
+	list, err := m.store.ListChannels(r.Context(), profile)
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	hub.WriteJSON(w, http.StatusOK, buildChannelsResponse(profile, list))
+}
+
+func (m *Module) handleUpdateChannelFollow(w http.ResponseWriter, r *http.Request) {
+	profile := strings.TrimSpace(r.PathValue("profile"))
+	channelID := strings.TrimSpace(r.PathValue("channel_id"))
+	if profile == "" || channelID == "" {
+		hub.WriteJSONError(w, http.StatusBadRequest, "profile and channel_id are required")
+		return
+	}
+	var body struct {
+		Followed    *bool  `json:"followed"`
+		Name        string `json:"name"`
+		DisplayName string `json:"display_name"`
+		Kind        string `json:"kind"`
+	}
+	if err := hub.DecodeJSON(r, &body); err != nil {
+		hub.WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	var wsID string
+	if cfg, err := m.store.GetWorkspaceConfig(r.Context(), profile); err == nil && cfg != nil {
+		wsID = cfg.WorkspaceID
+	}
+
+	updated, err := m.store.SetChannelFollowed(r.Context(), profile, channelID, body.Followed, &brainstore.Channel{
+		Profile:     profile,
+		ChannelID:   channelID,
+		WorkspaceID: wsID,
+		Name:        body.Name,
+		DisplayName: body.DisplayName,
+		Kind:        body.Kind,
+	})
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	m.broadcastSlackStatus()
+	hub.WriteJSON(w, http.StatusOK, map[string]any{
+		"channel": updated,
+	})
+}
+
+func (m *Module) handleSyncRecent(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Profile   string `json:"profile"`
+		ChannelID string `json:"channel_id"`
+		Limit     int    `json:"limit"`
+	}
+	if err := hub.DecodeJSONOptional(r, &body); err != nil {
+		hub.WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	touched, err := m.slackMgr.SyncRecent(r.Context(), body.Profile, body.ChannelID, body.Limit)
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusBadGateway, brainslack.RedactSecrets(err.Error()))
+		return
+	}
+	hub.WriteJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"threads_synced": touched,
+	})
+}
+
+func (m *Module) handleOpenInSlack(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		WorkspaceID string `json:"workspace_id"`
+		Profile     string `json:"profile"`
+		ChannelID   string `json:"channel_id"`
+		ThreadTS    string `json:"thread_ts"`
+		MessageTS   string `json:"message_ts"`
+		OpenNative  bool   `json:"open_native"`
+	}
+	if err := hub.DecodeJSONOptional(r, &body); err != nil {
+		hub.WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	wsID := strings.TrimSpace(body.WorkspaceID)
+	if wsID == "" && strings.TrimSpace(body.Profile) != "" {
+		if cfg, err := m.store.GetWorkspaceConfig(r.Context(), body.Profile); err == nil && cfg != nil {
+			wsID = cfg.WorkspaceID
+		}
+	}
+	deepLink := brainslack.BuildSlackDeepLink(wsID, body.ChannelID, body.ThreadTS, body.MessageTS)
+	if !strings.HasPrefix(deepLink, "slack://") || strings.ContainsAny(deepLink, "\r\n\x00") {
+		hub.WriteJSONError(w, http.StatusBadRequest, "invalid slack deep link")
+		return
+	}
+
+	openedNative := false
+	if body.OpenNative && runtime.GOOS == "darwin" {
+		if err := exec.CommandContext(r.Context(), "open", deepLink).Run(); err == nil {
+			openedNative = true
+		}
+	}
+
+	hub.WriteJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"deep_link":     deepLink,
+		"opened_native": openedNative,
+	})
+}
+
+func (m *Module) handleListThreads(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit := 100
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	threads, err := m.store.ListThreads(r.Context(), brainstore.ThreadFilter{
+		Profile:    q.Get("profile"),
+		Kind:       q.Get("kind"),
+		UnreadOnly: q.Get("unread_only") == "true",
+		Query:      q.Get("q"),
+		Limit:      limit,
+	})
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	unread, _ := m.store.TotalUnreadCount(r.Context())
+	hub.WriteJSON(w, http.StatusOK, map[string]any{
+		"threads":      threads,
+		"unread_total": unread,
+	})
+}
+
+func (m *Module) handleGetThread(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	th, msgs, err := m.store.GetThreadDetail(r.Context(), id)
+	if errors.Is(err, l1store.ErrNotFound) {
+		hub.WriteJSONError(w, http.StatusNotFound, "thread not found")
+		return
+	}
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	hub.WriteJSON(w, http.StatusOK, map[string]any{
+		"thread":   th,
+		"messages": msgs,
+	})
+}
+
+func (m *Module) handleHydrateThread(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	th, msgs, err := m.slackMgr.HydrateThread(r.Context(), id)
+	if errors.Is(err, l1store.ErrNotFound) {
+		hub.WriteJSONError(w, http.StatusNotFound, "thread not found")
+		return
+	}
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusBadGateway, brainslack.RedactSecrets(err.Error()))
+		return
+	}
+	hub.WriteJSON(w, http.StatusOK, map[string]any{
+		"thread":   th,
+		"messages": msgs,
+	})
+}
+
+func (m *Module) handleMarkThreadRead(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	th, err := m.store.MarkThreadRead(r.Context(), id)
+	if errors.Is(err, l1store.ErrNotFound) {
+		hub.WriteJSONError(w, http.StatusNotFound, "thread not found")
+		return
+	}
+	if err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	unread, _ := m.store.TotalUnreadCount(r.Context())
+	m.broker.Publish(BrainStreamEnvelope{
+		Kind:        "threads_read",
+		Thread:      th,
+		UnreadTotal: unread,
+	})
+	hub.WriteJSON(w, http.StatusOK, map[string]any{
+		"thread":       th,
+		"unread_total": unread,
+	})
+}
+
+func (m *Module) handleMarkAllThreadsRead(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Profile string `json:"profile"`
+	}
+	_ = hub.DecodeJSONOptional(r, &body)
+	if err := m.store.MarkAllThreadsRead(r.Context(), body.Profile); err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	unread, _ := m.store.TotalUnreadCount(r.Context())
+	m.broker.Publish(BrainStreamEnvelope{
+		Kind:        "threads_read",
+		UnreadTotal: unread,
+	})
+	hub.WriteJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"unread_total": unread,
+	})
+}
+
+func (m *Module) handleClearThreads(w http.ResponseWriter, r *http.Request) {
+	profile := strings.TrimSpace(r.URL.Query().Get("profile"))
+	if err := m.store.ClearThreads(r.Context(), profile); err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	unread, _ := m.store.TotalUnreadCount(r.Context())
+	m.broker.Publish(BrainStreamEnvelope{
+		Kind:        "threads_cleared",
+		UnreadTotal: unread,
+	})
+	hub.WriteJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"unread_total": unread,
+	})
+}
+
+func (m *Module) handleBrainEventsWS(w http.ResponseWriter, r *http.Request) {
+	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+	})
+	if err != nil {
+		return
+	}
+	defer ws.Close(websocket.StatusNormalClosure, "")
+
+	wsCtx, cancel := context.WithCancel(m.hub.Context())
+	defer cancel()
+
+	subCh, unsub := m.broker.Subscribe()
+	defer unsub()
+
+	go func() {
+		for {
+			if _, _, rErr := ws.Read(wsCtx); rErr != nil {
+				cancel()
+				return
+			}
+		}
+	}()
+
+	writeEnvelope := func(env BrainStreamEnvelope) error {
+		b, mErr := json.Marshal(env)
+		if mErr != nil {
+			return mErr
+		}
+		wCtx, wCancel := context.WithTimeout(wsCtx, 10*time.Second)
+		defer wCancel()
+		return ws.Write(wCtx, websocket.MessageText, b)
+	}
+
+	if st, sErr := m.collectSlackStatus(wsCtx); sErr == nil {
+		if err := writeEnvelope(BrainStreamEnvelope{
+			Kind:        "slack_status",
+			Status:      st,
+			UnreadTotal: st.UnreadTotal,
+		}); err != nil {
+			return
+		}
+	}
+
+	for {
+		select {
+		case <-wsCtx.Done():
+			return
+		case env, ok := <-subCh:
+			if !ok {
+				return
+			}
+			if err := writeEnvelope(env); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
+}

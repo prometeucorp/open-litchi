@@ -23,18 +23,21 @@ func TestAutonomousFlagAndBuildHub(t *testing.T) {
 	if cfg.Autonomous != autonomousCompiledIn {
 		t.Fatalf("default cfg.Autonomous=%v, want %v", cfg.Autonomous, autonomousCompiledIn)
 	}
+	if cfg.Brain != brainCompiledIn {
+		t.Fatalf("default cfg.Brain=%v, want %v", cfg.Brain, brainCompiledIn)
+	}
 	if cfg.PreviewDomain != "preview.litchi.dev" || cfg.PreviewScheme != "https" {
 		t.Fatalf("unexpected preview flags: %q %q", cfg.PreviewDomain, cfg.PreviewScheme)
 	}
 
-	// 2. Explicit --autonomous=false always works and mounts 501 stubs.
-	_, lookup2, set2 := newMockEnv(map[string]string{"LITCHI_AUTONOMOUS": "false"})
+	// 2. Explicit --autonomous=false / --brain=false always works and mounts 501 stubs.
+	_, lookup2, set2 := newMockEnv(map[string]string{"LITCHI_AUTONOMOUS": "false", "LITCHI_BRAIN": "false"})
 	cfgOff, err := parseServerConfig([]string{"--data-dir", dir}, &out, lookup2, set2)
 	if err != nil {
-		t.Fatalf("parseServerConfig LITCHI_AUTONOMOUS=false: %v", err)
+		t.Fatalf("parseServerConfig LITCHI_AUTONOMOUS=false LITCHI_BRAIN=false: %v", err)
 	}
-	if cfgOff.Autonomous {
-		t.Fatalf("expected cfgOff.Autonomous=false")
+	if cfgOff.Autonomous || cfgOff.Brain {
+		t.Fatalf("expected cfgOff.Autonomous=false and cfgOff.Brain=false")
 	}
 
 	st, err := store.Open(":memory:")
@@ -54,6 +57,13 @@ func TestAutonomousFlagAndBuildHub(t *testing.T) {
 	hOff.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotImplemented {
 		t.Fatalf("expected 501 on /api/v1/runs when autonomous=false, got %d", rec.Code)
+	}
+
+	reqBrainOff := httptest.NewRequest(http.MethodGet, "/api/v1/brain/threads", nil)
+	recBrainOff := httptest.NewRecorder()
+	hOff.Handler().ServeHTTP(recBrainOff, reqBrainOff)
+	if recBrainOff.Code != http.StatusNotImplemented {
+		t.Fatalf("expected 501 on /api/v1/brain/threads when brain=false, got %d", recBrainOff.Code)
 	}
 
 	// 3. Behavior for --autonomous=true depends on build tag.
@@ -87,8 +97,10 @@ func TestAutonomousFlagAndBuildHub(t *testing.T) {
 	hOn.Handler().ServeHTTP(recInfo, reqInfo)
 	var info struct {
 		AutonomousEnabled bool `json:"autonomous_enabled"`
+		BrainEnabled      bool `json:"brain_enabled"`
 		Capabilities      struct {
 			AutonomousEnabled bool `json:"autonomous_enabled"`
+			BrainEnabled      bool `json:"brain_enabled"`
 		} `json:"capabilities"`
 	}
 	if err := json.Unmarshal(recInfo.Body.Bytes(), &info); err != nil {
@@ -96,5 +108,8 @@ func TestAutonomousFlagAndBuildHub(t *testing.T) {
 	}
 	if !info.AutonomousEnabled || !info.Capabilities.AutonomousEnabled {
 		t.Fatalf("expected autonomous_enabled=true in server/info, got %+v", info)
+	}
+	if !info.BrainEnabled || !info.Capabilities.BrainEnabled {
+		t.Fatalf("expected brain_enabled=true in server/info, got %+v", info)
 	}
 }

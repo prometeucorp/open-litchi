@@ -37,6 +37,7 @@ type Config struct {
 	PreviewDomain     string        // Optional wildcard Review App domain (e.g. "preview.litchi.dev")
 	PreviewScheme     string        // "http" | "https" (inferred from PublicURL if empty)
 	AutonomousEnabled bool          // Enables/disables L2 route reservation vs 501 disabled stubs
+	BrainEnabled      bool          // Enables/disables L3 Brain Core route reservation vs 501 disabled stubs
 	IdleSweepInterval time.Duration // 0 => 60s default; <0 disables idle sweeper
 }
 
@@ -98,6 +99,7 @@ type Hub struct {
 	idleVetoes     []IdleVetoFunc
 	prepareHooks   []EnvPrepareHook
 	lifecycleHooks []EnvLifecycleHook
+	closeHooks     []func()
 
 	activityMu    sync.RWMutex
 	lastActivity  map[string]time.Time
@@ -276,6 +278,13 @@ func (h *Hub) registerRoutes() {
 		h.mux.Handle("/ws/v1/runs/", disabled)
 	}
 
+	if !h.cfg.BrainEnabled {
+		brainDisabled := h.RequireAuth(http.HandlerFunc(h.handleBrainDisabled))
+		h.mux.Handle("/api/v1/brain", brainDisabled)
+		h.mux.Handle("/api/v1/brain/", brainDisabled)
+		h.mux.Handle("/ws/v1/brain/", brainDisabled)
+	}
+
 	h.mux.Handle("/api/", h.RequireAuth(http.HandlerFunc(h.handleAPINotFound)))
 
 	// Embedded Web UI SPA fallback.
@@ -318,6 +327,10 @@ func (h *Hub) RegisterCapability(key string, val any) {
 		if b, ok := val.(bool); ok {
 			h.cfg.AutonomousEnabled = b
 		}
+	case "brain_enabled":
+		if b, ok := val.(bool); ok {
+			h.cfg.BrainEnabled = b
+		}
 	case "llm_proxy_enabled":
 		if b, ok := val.(bool); ok {
 			h.llmProxyEnabled = b
@@ -333,6 +346,23 @@ func (h *Hub) SetAutonomousCapabilities(autonomousEnabled, llmProxyEnabled bool)
 	h.cfg.AutonomousEnabled = autonomousEnabled
 	h.llmProxyEnabled = llmProxyEnabled
 	h.capMu.Unlock()
+}
+
+// SetBrainEnabled updates the typed Layer 3 Brain Core capability flag.
+func (h *Hub) SetBrainEnabled(brainEnabled bool) {
+	h.capMu.Lock()
+	h.cfg.BrainEnabled = brainEnabled
+	h.capMu.Unlock()
+}
+
+// RegisterCloseHook registers a teardown callback invoked when Hub.Close() runs.
+func (h *Hub) RegisterCloseHook(fn func()) {
+	if fn == nil {
+		return
+	}
+	h.hooksMu.Lock()
+	h.closeHooks = append(h.closeHooks, fn)
+	h.hooksMu.Unlock()
 }
 
 // RegisterIdleVeto registers a callback that can veto idle hibernation for an environment.
@@ -377,6 +407,15 @@ func (h *Hub) Close() error {
 	h.closed = true
 	h.closeMu.Unlock()
 	h.cancel()
+
+	h.hooksMu.RLock()
+	closeFns := make([]func(), len(h.closeHooks))
+	copy(closeFns, h.closeHooks)
+	h.hooksMu.RUnlock()
+	for _, fn := range closeFns {
+		fn()
+	}
+
 	h.nodeHub.Close()
 	h.wg.Wait()
 	return nil
@@ -630,6 +669,13 @@ func (h *Hub) handleAutonomousDisabled(w http.ResponseWriter, r *http.Request) {
 	WriteAPIError(w, http.StatusNotImplemented, APIErrorBody{
 		Error: "autonomous mode is disabled",
 		Code:  "autonomous_disabled",
+	})
+}
+
+func (h *Hub) handleBrainDisabled(w http.ResponseWriter, r *http.Request) {
+	WriteAPIError(w, http.StatusNotImplemented, APIErrorBody{
+		Error: "brain mode is disabled",
+		Code:  "brain_disabled",
 	})
 }
 
