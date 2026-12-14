@@ -663,3 +663,157 @@ func TestResolveProjectRootRepoPaths(t *testing.T) {
 		})
 	}
 }
+
+func TestEnvCreateAndResumeSyncGitIdentity(t *testing.T) {
+	t.Parallel()
+
+	const envID = "env-gitid-1"
+	hostPubKey := mustGenerateTestHostPubKey(t)
+
+	var (
+		mu          sync.Mutex
+		createReqs  []CreateEnvironmentRequest
+		resumeReqs  []ResumeEnvironmentRequest
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/environments":
+			var req CreateEnvironmentRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			createReqs = append(createReqs, req)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(EnvironmentDetail{
+				Environment: Environment{
+					ID:               envID,
+					Slug:             "gitid-env",
+					State:            "running",
+					SSHUser:          "litchi",
+					SSHPort:          22,
+					SSHHostPublicKey: hostPubKey,
+				},
+			})
+
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/environments/"+envID+"/resume":
+			var req ResumeEnvironmentRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			resumeReqs = append(resumeReqs, req)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(EnvironmentDetail{
+				Environment: Environment{
+					ID:               envID,
+					Slug:             "gitid-env",
+					State:            "running",
+					SSHUser:          "litchi",
+					SSHPort:          22,
+					SSHHostPublicKey: hostPubKey,
+				},
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/environments/"+envID:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(EnvironmentDetail{
+				Environment: Environment{
+					ID:               envID,
+					Slug:             "gitid-env",
+					State:            "running",
+					SSHUser:          "litchi",
+					SSHPort:          22,
+					SSHHostPublicKey: hostPubKey,
+				},
+			})
+
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/environments/"+envID+"/connection":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(EnvironmentConnectionInfo{
+				EnvironmentID: envID,
+				SSHHost:       "gitid-env.litchi.internal",
+				SSHUser:       "litchi",
+				SSHPort:       22,
+				WorkspaceRoot: "/workspace",
+			})
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	homeDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(homeDir, ".gitconfig"), []byte("[user]\n\tname = Ada Lovelace\n\temail = ada@example.com\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	envVars := map[string]string{
+		EnvServerURL: srv.URL,
+		EnvAuthToken: "test-tok",
+	}
+	newRT := func() (Runtime, *bytes.Buffer, *bytes.Buffer) {
+		var stdout, stderr bytes.Buffer
+		return Runtime{
+			Stdin:          strings.NewReader(""),
+			Stdout:         &stdout,
+			Stderr:         &stderr,
+			HomeDir:        func() (string, error) { return homeDir, nil },
+			WorkDir:        func() (string, error) { return homeDir, nil },
+			Getenv:         func(k string) string { return envVars[k] },
+			ExecutablePath: func() (string, error) { return "/usr/local/bin/litchi", nil },
+			HTTPClient:     srv.Client(),
+		}, &stdout, &stderr
+	}
+
+	// 1. env create forwards local git identity by default.
+	rt, out, errBuf := newRT()
+	if code := Run(context.Background(), []string{"env", "create", "--project", "demo", "--json"}, rt); code != 0 {
+		t.Fatalf("env create failed: stderr=%s", errBuf.String())
+	}
+	_ = decodeSingleConnectionJSON(t, out.Bytes())
+
+	// 2. env create --sync-git-identity=false disables forwarding.
+	rt, _, errBuf = newRT()
+	if code := Run(context.Background(), []string{"env", "create", "--project", "demo", "--sync-git-identity=false", "--json"}, rt); code != 0 {
+		t.Fatalf("env create opt-out failed: stderr=%s", errBuf.String())
+	}
+
+	// 3. env resume re-forwards local git identity by default.
+	rt, _, errBuf = newRT()
+	if code := Run(context.Background(), []string{"env", "resume", "--env", envID, "--json"}, rt); code != 0 {
+		t.Fatalf("env resume failed: stderr=%s", errBuf.String())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(createReqs) != 2 {
+		t.Fatalf("expected 2 create requests, got %d", len(createReqs))
+	}
+	c1 := createReqs[0]
+	if c1.Env["GIT_CONFIG_GLOBAL"] != vmRuntimeGitConfigPath {
+		t.Fatalf("create[0] missing GIT_CONFIG_GLOBAL: %+v", c1.Env)
+	}
+	if len(c1.EphemeralRuntimeFiles) != 1 || c1.EphemeralRuntimeFiles[0].Path != runtimeGitConfigRelPath || !strings.Contains(c1.EphemeralRuntimeFiles[0].Content, "Ada Lovelace") {
+		t.Fatalf("create[0] missing git/gitconfig runtime file: %+v", c1.EphemeralRuntimeFiles)
+	}
+
+	c2 := createReqs[1]
+	if len(c2.Env) != 0 || len(c2.EphemeralRuntimeFiles) != 0 {
+		t.Fatalf("create[1] opt-out must not send git identity: env=%+v files=%+v", c2.Env, c2.EphemeralRuntimeFiles)
+	}
+
+	if len(resumeReqs) != 1 {
+		t.Fatalf("expected 1 resume request, got %d", len(resumeReqs))
+	}
+	r1 := resumeReqs[0]
+	if r1.Env["GIT_CONFIG_GLOBAL"] != vmRuntimeGitConfigPath || len(r1.EphemeralRuntimeFiles) != 1 || r1.EphemeralRuntimeFiles[0].Path != runtimeGitConfigRelPath {
+		t.Fatalf("resume[0] missing forwarded git identity: env=%+v files=%+v", r1.Env, r1.EphemeralRuntimeFiles)
+	}
+}

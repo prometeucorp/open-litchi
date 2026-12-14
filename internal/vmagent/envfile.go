@@ -65,6 +65,9 @@ func (d *Daemon) writeRuntimeEnvFileLocked() error {
 		envCopy["GIT_ASKPASS"] = d.gitAskpassHelperPathLocked()
 		envCopy["GIT_TERMINAL_PROMPT"] = "0"
 		envCopy["GCM_INTERACTIVE"] = "never"
+		if envCopy["GH_TOKEN"] == "" && envCopy["GITHUB_TOKEN"] == "" {
+			envCopy["GH_TOKEN"] = d.gitToken
+		}
 	}
 
 	keys := make([]string, 0, len(envCopy))

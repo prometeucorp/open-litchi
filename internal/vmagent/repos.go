@@ -762,6 +762,7 @@ func verifyCleanSnapshotWorkspace(workspace, homeDir, runDir string, repoDirs []
 			{".claude.json", "~/.claude.json"},
 			{filepath.Join(".codex", "auth.json"), "~/.codex/auth.json"},
 			{filepath.Join(".config", "opencode", "auth.json"), "~/.config/opencode/auth.json"},
+			{filepath.Join(".config", "gh", "hosts.yml"), "~/.config/gh/hosts.yml"},
 		}
 		for _, item := range forbiddenHome {
 			if _, sErr := os.Lstat(filepath.Join(homeDir, item.rel)); sErr == nil {

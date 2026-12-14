@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -153,5 +154,90 @@ func TestCollectLocalAuthFilesMacOSKeychainAndClaudeJSONCompact(t *testing.T) {
 	}
 	if called || len(otherFiles) != 0 {
 		t.Fatalf("non-active homeDir must not query Keychain: called=%t files=%+v", called, otherFiles)
+	}
+}
+
+func TestCollectAndBuildLocalGitIdentity(t *testing.T) {
+	t.Parallel()
+
+	// 1. Empty isolated homeDir must NOT leak the host developer's ~/.gitconfig.
+	emptyHome := t.TempDir()
+	if got := CollectLocalGitIdentity(emptyHome, ""); !got.Empty() {
+		t.Fatalf("expected empty identity for unconfigured isolated home, got: %+v", got)
+	}
+
+	// 2. Global ~/.gitconfig in isolated homeDir (including quotes/spaces/backslash).
+	home := t.TempDir()
+	globalCfg := "[user]\n\tname = \"Gustavo \\\"Gus\\\" Brancaglione\"\n\temail = gus@example.com\n"
+	if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte(globalCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got := CollectLocalGitIdentity(home, "")
+	if got.Name != `Gustavo "Gus" Brancaglione` || got.Email != "gus@example.com" {
+		t.Fatalf("unexpected global git identity: %+v", got)
+	}
+
+	// 3. BuildGitIdentityRuntime produces valid gitconfig parsed cleanly by real git via GIT_CONFIG_GLOBAL.
+	rf, envKey, envVal, ok := BuildGitIdentityRuntime(got)
+	if !ok {
+		t.Fatalf("expected BuildGitIdentityRuntime ok=true")
+	}
+	if rf.Path != runtimeGitConfigRelPath || rf.Mode != "0600" || rf.HomeSymlink != "" {
+		t.Fatalf("unexpected runtime file metadata: %+v", rf)
+	}
+	if envKey != "GIT_CONFIG_GLOBAL" || envVal != vmRuntimeGitConfigPath {
+		t.Fatalf("unexpected env override: %s=%s", envKey, envVal)
+	}
+
+	renderedPath := filepath.Join(t.TempDir(), "gitconfig")
+	if err := os.WriteFile(renderedPath, []byte(rf.Content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitWithGlobal := func(key string) string {
+		t.Helper()
+		cmd := exec.Command("git", "config", "--get", key)
+		cmd.Dir = emptyHome
+		cmd.Env = append(isolatedGitEnv(emptyHome), "GIT_CONFIG_GLOBAL="+renderedPath)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("git config --get %s failed: %v\ncontent:\n%s", key, err, rf.Content)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if name := runGitWithGlobal("user.name"); name != got.Name {
+		t.Fatalf("parsed user.name = %q, want %q", name, got.Name)
+	}
+	if email := runGitWithGlobal("user.email"); email != got.Email {
+		t.Fatalf("parsed user.email = %q, want %q", email, got.Email)
+	}
+
+	// 4. Repo-local .git/config inside homeDir overrides global user.email.
+	repoDir := filepath.Join(home, "work-repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	initCmd := exec.Command("git", "init", repoDir)
+	initCmd.Env = isolatedGitEnv(home)
+	if out, err := initCmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v (%s)", err, string(out))
+	}
+	cfgCmd := exec.Command("git", "-C", repoDir, "config", "user.email", "gus@work.example")
+	cfgCmd.Env = isolatedGitEnv(home)
+	if out, err := cfgCmd.CombinedOutput(); err != nil {
+		t.Fatalf("git config user.email: %v (%s)", err, string(out))
+	}
+
+	repoID := CollectLocalGitIdentity(home, repoDir)
+	if repoID.Name != got.Name || repoID.Email != "gus@work.example" {
+		t.Fatalf("expected repo-local override for email, got: %+v", repoID)
+	}
+
+	// 5. Control chars / newline injection must be rejected.
+	if _, _, _, ok := BuildGitIdentityRuntime(LocalGitIdentity{
+		Name:  "Evil\n[core]\n\tsshCommand = evil",
+		Email: "bad\x00@example.com",
+	}); ok {
+		t.Fatalf("expected control-character git identity to be rejected")
 	}
 }

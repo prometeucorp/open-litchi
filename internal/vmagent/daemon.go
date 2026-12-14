@@ -1079,6 +1079,8 @@ func (d *Daemon) rpcSnapshotBuildSteps(ctx context.Context, raw json.RawMessage)
 		_ = os.RemoveAll(filepath.Join(home, ".gemini"))
 		_ = os.RemoveAll(filepath.Join(home, ".config", "antigravity"))
 		_ = os.RemoveAll(filepath.Join(home, ".config", "gcloud"))
+		_ = os.RemoveAll(filepath.Join(home, ".config", "gh"))
+		_ = os.Remove(filepath.Join(home, ".local", "bin", "litchi-git-askpass"))
 	}
 
 	repoDirs := make([]string, 0, len(tracked))
@@ -1134,6 +1136,7 @@ func (d *Daemon) rpcSnapshotBuildSteps(ctx context.Context, raw json.RawMessage)
 func cleanSnapshotBuildEnv(env []string) []string {
 	return filterEnvKeys(env,
 		"GIT_ASKPASS",
+		"GIT_CONFIG_GLOBAL",
 		"SSH_ASKPASS",
 		"LITCHI_GIT_ASKPASS_TOKEN",
 		"GITHUB_TOKEN",
@@ -1439,6 +1442,9 @@ func (d *Daemon) MergedProcessEnv() []string {
 		envMap["GIT_ASKPASS"] = d.gitAskpassHelperPathLocked()
 		envMap["GIT_TERMINAL_PROMPT"] = "0"
 		envMap["GCM_INTERACTIVE"] = "never"
+		if envMap["GH_TOKEN"] == "" && envMap["GITHUB_TOKEN"] == "" {
+			envMap["GH_TOKEN"] = d.gitToken
+		}
 	}
 	d.mu.Unlock()
 

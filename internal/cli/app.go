@@ -22,6 +22,7 @@ type Runtime struct {
 	Stderr         io.Writer
 	Getenv         func(string) string
 	HomeDir        func() (string, error)
+	WorkDir        func() (string, error)
 	ConfigDir      string // optional explicit config dir override for tests
 	ExecutablePath func() (string, error)
 	HTTPClient     *http.Client
@@ -39,6 +40,7 @@ func DefaultRuntime() Runtime {
 		Stderr:  os.Stderr,
 		Getenv:  os.Getenv,
 		HomeDir: os.UserHomeDir,
+		WorkDir: os.Getwd,
 		ExecutablePath: func() (string, error) {
 			exe, err := os.Executable()
 			if err != nil {
@@ -67,6 +69,9 @@ func normalizeRuntime(rt Runtime) Runtime {
 	}
 	if rt.HomeDir == nil {
 		rt.HomeDir = os.UserHomeDir
+	}
+	if rt.WorkDir == nil {
+		rt.WorkDir = os.Getwd
 	}
 	if rt.ExecutablePath == nil {
 		rt.ExecutablePath = DefaultRuntime().ExecutablePath

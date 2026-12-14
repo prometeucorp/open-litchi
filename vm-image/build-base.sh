@@ -254,6 +254,13 @@ cat >/etc/apt/sources.list.d/nodesource.list <<NODE_REPO
 deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_24.x nodistro main
 NODE_REPO
 
+# GitHub CLI (gh) (official repository)
+curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg
+chmod a+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
+cat >/etc/apt/sources.list.d/github-cli.list <<GH_REPO
+deb [arch=${ARCH} signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main
+GH_REPO
+
 apt-get update
 apt-get install -y --no-install-recommends \
   docker-ce \
@@ -261,11 +268,15 @@ apt-get install -y --no-install-recommends \
   containerd.io \
   docker-buildx-plugin \
   docker-compose-plugin \
-  nodejs
+  nodejs \
+  gh
 
 node_ver="$(node -v)"
 echo "Installed Node.js ${node_ver}"
 [[ "$node_ver" == v24.* ]] || { echo "Expected Node.js 24.x, got ${node_ver}" >&2; exit 1; }
+
+gh_ver="$(gh --version | head -n1)"
+echo "Installed ${gh_ver}"
 
 # Unprivileged litchi user (member of docker group, NO sudo)
 if ! id -u litchi >/dev/null 2>&1; then
@@ -609,6 +620,7 @@ for forbidden in \
   /root/.gemini /home/litchi/.gemini \
   /root/.config/antigravity /home/litchi/.config/antigravity \
   /root/.config/gcloud /home/litchi/.config/gcloud \
+  /root/.config/gh /home/litchi/.config/gh \
   /home/litchi/.litchi-chrome-profile \
   /root/.ssh/authorized_keys /home/litchi/.ssh/authorized_keys \
   /root/.netrc /home/litchi/.netrc \
@@ -650,7 +662,7 @@ log "Publishing image as alias '${ALIAS}'..."
 incus publish "$BUILDER" \
   --alias "$ALIAS" \
   --reuse \
-  description="Open Litchi base image (${MODE}, Ubuntu 24.04 + Docker + Node 24 + Loopback SSH + Lazy Playwright/Xvfb + Claude Code + Antigravity CLI (agy) + litchi-vm-agent)"
+  description="Open Litchi base image (${MODE}, Ubuntu 24.04 + Docker + Node 24 + gh + Loopback SSH + Lazy Playwright/Xvfb + Claude Code + Antigravity CLI (agy) + litchi-vm-agent)"
 
 BUILD_SUCCEEDED=1
 log "Deleting temporary builder instance '${BUILDER}'..."

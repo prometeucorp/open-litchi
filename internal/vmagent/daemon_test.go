@@ -1368,3 +1368,97 @@ func TestGitAskpassPlacedOutsideRunDirAndExecutable(t *testing.T) {
 		t.Fatalf("expected %s removed on clear", helperPath)
 	}
 }
+
+func TestRuntimeGHTokenAndGitConfigGlobal(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	runDir := filepath.Join(tmp, "run")
+	homeDir := filepath.Join(tmp, "home")
+	ws := filepath.Join(tmp, "workspace")
+
+	d := New(Config{
+		Workspace: ws,
+		RunDir:    runDir,
+		HomeDir:   homeDir,
+	})
+
+	const token = "ghp_runtime_gh_token_98765"
+
+	// 1. When d.gitToken is set and neither GH_TOKEN nor GITHUB_TOKEN is in d.env,
+	//    both env.sh and MergedProcessEnv export GH_TOKEN from RAM-only d.gitToken.
+	d.mu.Lock()
+	d.gitToken = token
+	if err := d.writeRuntimeEnvFileLocked(); err != nil {
+		d.mu.Unlock()
+		t.Fatalf("writeRuntimeEnvFileLocked: %v", err)
+	}
+	d.mu.Unlock()
+
+	envSh, err := os.ReadFile(filepath.Join(runDir, "env.sh"))
+	if err != nil {
+		t.Fatalf("read env.sh: %v", err)
+	}
+	if !strings.Contains(string(envSh), "export GH_TOKEN='"+token+"'") {
+		t.Fatalf("expected GH_TOKEN exported in env.sh:\n%s", string(envSh))
+	}
+	foundMergedGH := false
+	for _, kv := range d.MergedProcessEnv() {
+		if kv == "GH_TOKEN="+token {
+			foundMergedGH = true
+			break
+		}
+	}
+	if !foundMergedGH {
+		t.Fatalf("expected GH_TOKEN in MergedProcessEnv")
+	}
+
+	// 2. When GITHUB_TOKEN is explicitly provided in d.env, GH_TOKEN fallback must NOT override it.
+	d.mu.Lock()
+	d.env["GITHUB_TOKEN"] = "ghp_explicit_vault_token"
+	if err := d.writeRuntimeEnvFileLocked(); err != nil {
+		d.mu.Unlock()
+		t.Fatalf("writeRuntimeEnvFileLocked (explicit): %v", err)
+	}
+	d.mu.Unlock()
+
+	envSh2, err := os.ReadFile(filepath.Join(runDir, "env.sh"))
+	if err != nil {
+		t.Fatalf("read env.sh (explicit): %v", err)
+	}
+	if strings.Contains(string(envSh2), "export GH_TOKEN=") {
+		t.Fatalf("GH_TOKEN fallback must not be emitted when GITHUB_TOKEN is already set:\n%s", string(envSh2))
+	}
+	if !strings.Contains(string(envSh2), "export GITHUB_TOKEN='ghp_explicit_vault_token'") {
+		t.Fatalf("expected explicit GITHUB_TOKEN in env.sh:\n%s", string(envSh2))
+	}
+
+	// 3. Ephemeral git/gitconfig runtime file + GIT_CONFIG_GLOBAL works with real git.
+	if err := d.applyRuntimeFiles([]protocol.RuntimeFile{
+		{
+			Path:    "git/gitconfig",
+			Content: "[user]\n\tname = \"Grace Hopper\"\n\temail = \"grace@example.com\"\n",
+			Mode:    "0600",
+		},
+	}); err != nil {
+		t.Fatalf("applyRuntimeFiles(git/gitconfig): %v", err)
+	}
+	gitCfgPath := filepath.Join(runDir, "runtime", "git", "gitconfig")
+	d.mu.Lock()
+	d.env["GIT_CONFIG_GLOBAL"] = gitCfgPath
+	if err := d.writeRuntimeEnvFileLocked(); err != nil {
+		d.mu.Unlock()
+		t.Fatalf("writeRuntimeEnvFileLocked (gitconfig): %v", err)
+	}
+	d.mu.Unlock()
+
+	cmd := exec.Command("git", "config", "--get", "user.name")
+	cmd.Dir = tmp
+	cmd.Env = append(d.MergedProcessEnv(), "HOME="+homeDir, "GIT_CONFIG_NOSYSTEM=1")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("git config --get user.name failed: %v", err)
+	}
+	if strings.TrimSpace(string(out)) != "Grace Hopper" {
+		t.Fatalf("git user.name = %q, want Grace Hopper", strings.TrimSpace(string(out)))
+	}
+}

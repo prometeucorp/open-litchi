@@ -196,6 +196,7 @@ type CreateEnvironmentRequest struct {
 	ExternalID            string                 `json:"external_id,omitempty"`
 	BranchOverrides       map[string]string      `json:"branch_overrides,omitempty"`
 	SSHPublicKeys         []string               `json:"ssh_public_keys,omitempty"`
+	Env                   map[string]string      `json:"env,omitempty"`
 	EphemeralRuntimeFiles []EphemeralRuntimeFile `json:"ephemeral_runtime_files,omitempty"`
 	PublicPreviews        bool                   `json:"public_previews"`
 	Persistent            bool                   `json:"persistent,omitempty"`
@@ -209,6 +210,7 @@ type CreateEnvironmentRequest struct {
 // ResumeEnvironmentRequest is the request payload for POST /api/v1/environments/{id}/resume.
 type ResumeEnvironmentRequest struct {
 	SSHPublicKeys         []string               `json:"ssh_public_keys,omitempty"`
+	Env                   map[string]string      `json:"env,omitempty"`
 	EphemeralRuntimeFiles []EphemeralRuntimeFile `json:"ephemeral_runtime_files,omitempty"`
 	WaitReady             bool                   `json:"wait_ready,omitempty"`
 }

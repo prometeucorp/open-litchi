@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 )
 
@@ -18,8 +19,12 @@ const (
 	maxLocalAuthFiles          = 16
 	maxLocalAuthFileBytes      = 64 * 1024       // 64 KiB cap matching vmagent confinement
 	maxCompactSourceFileBytes  = 8 * 1024 * 1024 // 8 MiB safety cap when compacting ~/.claude.json
+	maxGitIdentityFieldBytes   = 256
 	macOSClaudeKeychainService = "Claude Code-credentials"
 	keychainLookupTimeout      = 5 * time.Second
+	gitConfigLookupTimeout     = 5 * time.Second
+	runtimeGitConfigRelPath    = "git/gitconfig"
+	vmRuntimeGitConfigPath     = "/run/litchi/runtime/git/gitconfig"
 )
 
 // Allowlist of small auth/onboarding fields preserved when compacting an
@@ -230,4 +235,193 @@ func compactClaudeJSON(raw []byte) ([]byte, bool) {
 		return nil, false
 	}
 	return out, true
+}
+
+// LocalGitIdentity holds the developer's resolved Git author/committer identity
+// (user.name and user.email) to forward transiently to a VM's RAM-only tmpfs.
+type LocalGitIdentity struct {
+	Name  string
+	Email string
+}
+
+// Empty reports whether both Name and Email are unset.
+func (id LocalGitIdentity) Empty() bool {
+	return id.Name == "" && id.Email == ""
+}
+
+// Summary formats a concise human-readable summary for stderr progress logs.
+func (id LocalGitIdentity) Summary() string {
+	switch {
+	case id.Name != "" && id.Email != "":
+		return fmt.Sprintf("%s <%s>", id.Name, id.Email)
+	case id.Name != "":
+		return id.Name
+	default:
+		return id.Email
+	}
+}
+
+// CollectLocalGitIdentity resolves local git user.name and user.email.
+// When homeDir matches the active OS home directory, git resolves config from
+// workDir (honoring repo .git/config, includeIf rules, ~/.gitconfig, and system
+// config). When homeDir is an isolated directory (e.g. tests), lookup is
+// strictly confined to homeDir (and workDir only if inside homeDir) so the
+// host developer's ~/.gitconfig never leaks into isolated test runs.
+func CollectLocalGitIdentity(homeDir, workDir string) LocalGitIdentity {
+	if strings.TrimSpace(homeDir) == "" {
+		return LocalGitIdentity{}
+	}
+	return LocalGitIdentity{
+		Name:  sanitizeGitIdentityField(readLocalGitConfigKey(homeDir, workDir, "user.name")),
+		Email: sanitizeGitIdentityField(readLocalGitConfigKey(homeDir, workDir, "user.email")),
+	}
+}
+
+// BuildGitIdentityRuntime constructs a minimal RAM-only gitconfig runtime file
+// and its matching GIT_CONFIG_GLOBAL environment variable override.
+// Using GIT_CONFIG_GLOBAL ensures both `git commit` and `git config user.*`
+// immediately reflect the developer's identity without ever writing to disk or
+// baking personal info into Golden Snapshots, while still allowing per-repo
+// `git config user.*` overrides.
+func BuildGitIdentityRuntime(id LocalGitIdentity) (file EphemeralRuntimeFile, envKey, envVal string, ok bool) {
+	name := sanitizeGitIdentityField(id.Name)
+	email := sanitizeGitIdentityField(id.Email)
+	if name == "" && email == "" {
+		return EphemeralRuntimeFile{}, "", "", false
+	}
+
+	var b strings.Builder
+	b.WriteString("# Managed by open-litchi CLI (RAM-only tmpfs). Never baked into snapshots.\n")
+	b.WriteString("[user]\n")
+	if name != "" {
+		fmt.Fprintf(&b, "\tname = %s\n", quoteGitConfigValue(name))
+	}
+	if email != "" {
+		fmt.Fprintf(&b, "\temail = %s\n", quoteGitConfigValue(email))
+	}
+
+	return EphemeralRuntimeFile{
+		Path:    runtimeGitConfigRelPath,
+		Content: b.String(),
+		Mode:    "0600",
+	}, "GIT_CONFIG_GLOBAL", vmRuntimeGitConfigPath, true
+}
+
+func readLocalGitConfigKey(homeDir, workDir, key string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), gitConfigLookupTimeout)
+	defer cancel()
+
+	var cmd *exec.Cmd
+	if isActiveOSHomeDir(homeDir) {
+		cmd = exec.CommandContext(ctx, "git", "config", "--get", key)
+		if strings.TrimSpace(workDir) != "" {
+			cmd.Dir = workDir
+		}
+	} else {
+		env := isolatedGitEnv(homeDir)
+		if strings.TrimSpace(workDir) != "" && isPathWithin(workDir, homeDir) {
+			cmd = exec.CommandContext(ctx, "git", "config", "--get", key)
+			cmd.Dir = workDir
+		} else {
+			cmd = exec.CommandContext(ctx, "git", "config", "--global", "--get", key)
+			cmd.Dir = homeDir
+		}
+		cmd.Env = env
+	}
+
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func isolatedGitEnv(homeDir string) []string {
+	raw := os.Environ()
+	env := make([]string, 0, len(raw)+3)
+	for _, kv := range raw {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+			"GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS",
+			"GIT_DIR", "GIT_WORK_TREE":
+			continue
+		default:
+			env = append(env, kv)
+		}
+	}
+	env = append(env,
+		"HOME="+homeDir,
+		"XDG_CONFIG_HOME="+filepath.Join(homeDir, ".config"),
+		"GIT_CONFIG_NOSYSTEM=1",
+	)
+	return env
+}
+
+func isPathWithin(target, root string) bool {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return false
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return false
+	}
+	if resolved, rErr := filepath.EvalSymlinks(absRoot); rErr == nil {
+		absRoot = resolved
+	}
+	if resolved, rErr := filepath.EvalSymlinks(absTarget); rErr == nil {
+		absTarget = resolved
+	}
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+func sanitizeGitIdentityField(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > maxGitIdentityFieldBytes {
+		return ""
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return ""
+		}
+	}
+	return s
+}
+
+func quoteGitConfigValue(val string) string {
+	escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(val)
+	return `"` + escaped + `"`
+}
+
+func applyLocalGitIdentity(homeDir, workDir string, files *[]EphemeralRuntimeFile, env *map[string]string, logOut io.Writer) {
+	gitID := CollectLocalGitIdentity(homeDir, workDir)
+	if gitID.Empty() {
+		return
+	}
+	if len(*files) >= maxLocalAuthFiles {
+		if logOut != nil {
+			fmt.Fprintf(logOut, "litchi: warning: skipping local git identity (exceeds %d runtime file limit)\n", maxLocalAuthFiles)
+		}
+		return
+	}
+	rf, envKey, envVal, ok := BuildGitIdentityRuntime(gitID)
+	if !ok {
+		return
+	}
+	*files = append(*files, rf)
+	if *env == nil {
+		*env = make(map[string]string, 1)
+	}
+	(*env)[envKey] = envVal
+	if logOut != nil {
+		fmt.Fprintf(logOut, "litchi: forwarding local git identity (%s) transiently to VM tmpfs\n", gitID.Summary())
+	}
 }
