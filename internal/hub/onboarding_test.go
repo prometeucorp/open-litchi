@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -98,5 +99,115 @@ func TestNodeEnrollmentAndActiveEnvDeleteGuard(t *testing.T) {
 	})
 	if err == nil || resp == nil || resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 reconnecting with revoked node token, err=%v resp=%v", err, resp)
+	}
+}
+
+func TestUnifiedNodeUpdateChainsDaemonAndBaseImage(t *testing.T) {
+	env := newTestHub(t, nil)
+
+	// 1. Both daemon and VM base image are on v0.3.0; target is v0.3.2.
+	fn1 := env.connectFakeNode("vps-1", "vps", []string{"homelab"}, protocol.NodeCapabilities{
+		Driver:           "incus",
+		Provider:         "incus",
+		ProviderKind:     "self_hosted",
+		Version:          "v0.3.0",
+		BaseImageReady:   true,
+		BaseImageVersion: "v0.3.0",
+		MemoryFreeMB:     8192,
+	}, "")
+
+	selfUpdateCh := make(chan protocol.NodeSelfUpdateParams, 1)
+	fn1.rpc.Handle(protocol.RPCNodeSelfUpdate, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		var p protocol.NodeSelfUpdateParams
+		_ = json.Unmarshal(raw, &p)
+		selfUpdateCh <- p
+		return protocol.NodeActionResponse{OK: true, Message: "Updated to " + p.Version + ", restarting"}, nil
+	})
+
+	uResp := env.doJSON(http.MethodPost, "/api/v1/nodes/vps-1/update", map[string]any{
+		"version": "v0.3.2",
+	}, nil)
+	if uResp.StatusCode != http.StatusOK {
+		t.Fatalf("unified update status=%d", uResp.StatusCode)
+	}
+	var res nodeUpdateResponse
+	decodeRespJSON(t, uResp, &res)
+	if !res.OK || !res.DaemonRestarting || !res.BaseImageQueued || res.BaseImageStarted {
+		t.Fatalf("expected daemon_restarting=true base_image_queued=true, got %+v", res)
+	}
+	select {
+	case p := <-selfUpdateCh:
+		if p.Version != "v0.3.2" {
+			t.Fatalf("expected self_update version v0.3.2, got %q", p.Version)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for node.self_update RPC")
+	}
+
+	// Simulate daemon restart and reconnect on v0.3.2 with base image still on v0.3.0.
+	fn1.close()
+	waitUntil(t, 2*time.Second, func() bool {
+		return !env.hub.NodeHub().IsNodeOnline("vps-1")
+	}, "vps-1 disconnect before restart")
+
+	fn2 := env.connectFakeNode("vps-1", "vps", []string{"homelab"}, protocol.NodeCapabilities{
+		Driver:           "incus",
+		Provider:         "incus",
+		ProviderKind:     "self_hosted",
+		Version:          "v0.3.2",
+		BaseImageReady:   true,
+		BaseImageVersion: "v0.3.0",
+		MemoryFreeMB:     8192,
+	}, "")
+
+	// Hub MUST automatically trigger node.update_base_image upon reconnect!
+	waitUntil(t, 2*time.Second, func() bool {
+		fn2.mu.Lock()
+		defer fn2.mu.Unlock()
+		return len(fn2.baseImgUpdates) == 1
+	}, "chained node.update_base_image after daemon reconnect")
+
+	fn2.mu.Lock()
+	chained := fn2.baseImgUpdates[0]
+	fn2.mu.Unlock()
+	if chained.Version != "v0.3.2" || chained.RebuildLocally {
+		t.Fatalf("unexpected chained base image update params: %+v", chained)
+	}
+
+	// 2. Daemon already on v0.3.2, only VM image outdated -> skips daemon restart & starts base image directly.
+	directImgCh := make(chan protocol.NodeUpdateBaseImageParams, 1)
+	selfCalled := false
+	fn2.rpc.Handle(protocol.RPCNodeSelfUpdate, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		selfCalled = true
+		return protocol.NodeActionResponse{OK: true, Message: "restarting"}, nil
+	})
+	fn2.rpc.Handle(protocol.RPCNodeUpdateBaseImage, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		var p protocol.NodeUpdateBaseImageParams
+		_ = json.Unmarshal(raw, &p)
+		directImgCh <- p
+		return protocol.NodeActionResponse{OK: true, Message: "Base image update started"}, nil
+	})
+
+	u2Resp := env.doJSON(http.MethodPost, "/api/v1/nodes/vps-1/update", map[string]any{
+		"version": "v0.3.2",
+	}, nil)
+	if u2Resp.StatusCode != http.StatusOK {
+		t.Fatalf("image-only unified update status=%d", u2Resp.StatusCode)
+	}
+	var res2 nodeUpdateResponse
+	decodeRespJSON(t, u2Resp, &res2)
+	if !res2.OK || res2.DaemonRestarting || !res2.BaseImageStarted {
+		t.Fatalf("expected base_image_started=true daemon_restarting=false, got %+v", res2)
+	}
+	if selfCalled {
+		t.Fatal("daemon self_update must NOT be called when daemon already matches target version")
+	}
+	select {
+	case p := <-directImgCh:
+		if p.Version != "v0.3.2" || p.RebuildLocally {
+			t.Fatalf("unexpected direct base image params: %+v", p)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for direct node.update_base_image RPC")
 	}
 }

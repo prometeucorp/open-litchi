@@ -6,7 +6,6 @@ import {
   Cloud,
   Cpu,
   HardDrive,
-  Layers,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -35,6 +34,8 @@ interface NodeFeedback {
   kind: 'info' | 'error';
   message: string;
   targetVersion?: string;
+  expectBaseImage?: boolean;
+  startedAt?: number;
 }
 
 interface PendingImageTrigger {
@@ -49,8 +50,9 @@ interface RemoveDialogState {
 }
 
 function isReleaseVersion(v?: string): boolean {
-  const clean = (v || '').trim().toLowerCase();
-  return clean.length > 0 && clean !== 'dev' && clean !== 'unknown' && clean !== 'none';
+  const clean = (v || '').trim();
+  if (!/^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/.test(clean)) return false;
+  return !/-\d+-g[0-9a-f]+(?:-dirty)?$/i.test(clean) && !/dirty$/i.test(clean);
 }
 
 function normalizeVersion(v: string): string {
@@ -133,11 +135,10 @@ interface NodeCardProps {
   node: Node;
   serverVersion: string;
   nowMs: number;
-  isUpdatingDaemon: boolean;
+  isUpdatingNode: boolean;
   pendingImage?: PendingImageTrigger;
   feedback?: NodeFeedback;
-  onUpdateDaemon: (node: Node) => void;
-  onUpdateBaseImage: (node: Node, rebuildLocally: boolean) => void;
+  onUpdateNode: (node: Node, rebuildLocally?: boolean) => void;
   onRequestRemove: (node: Node) => void;
   onDismissFeedback: (nodeId: string) => void;
 }
@@ -146,11 +147,10 @@ function NodeCard({
   node,
   serverVersion,
   nowMs,
-  isUpdatingDaemon,
+  isUpdatingNode,
   pendingImage,
   feedback,
-  onUpdateDaemon,
-  onUpdateBaseImage,
+  onUpdateNode,
   onRequestRemove,
   onDismissFeedback,
 }: NodeCardProps) {
@@ -174,8 +174,11 @@ function NodeCard({
     (!isReleaseVersion(baseImageVersion) ||
       normalizeVersion(baseImageVersion) !== normalizeVersion(serverVersion));
   const imageNeedsUpdate = !cloud && (!baseImageReady || imageVersionMismatch);
+  const needsUpdate = !cloud && (daemonUpdateAvailable || imageNeedsUpdate);
 
   const isImageUpdating = !cloud && (Boolean(caps?.base_image_updating) || Boolean(pendingImage));
+  const isChainedImagePending = !cloud && feedback?.kind === 'info' && Boolean(feedback.expectBaseImage);
+  const isBusyUpdating = isUpdatingNode || isImageUpdating || isChainedImagePending;
   const hasImageError =
     !cloud && !isImageUpdating && (caps?.base_image_phase === 'error' || Boolean(caps?.base_image_error));
   const imageProgress = isImageUpdating ? describeImageProgress(caps, pendingImage?.mode) : null;
@@ -197,30 +200,23 @@ function NodeCard({
   if (!cloud) {
     menuItems.push(
       {
-        id: 'update-daemon',
-        label: 'Update daemon',
+        id: 'update-node',
+        label: 'Update',
         icon: <ArrowUpCircle className="h-3.5 w-3.5" />,
         shortcut: isImageUpdating
-          ? 'Wait for VM image update to finish'
-          : daemonUpdateAvailable
+          ? 'Updating VM image…'
+          : needsUpdate && isReleaseVersion(serverVersion)
             ? formatVersion(serverVersion)
             : undefined,
-        disabled: !online || isUpdatingDaemon || isImageUpdating,
-        onSelect: () => onUpdateDaemon(node),
-      },
-      {
-        id: 'update-image',
-        label: 'Update VM image',
-        icon: <Layers className="h-3.5 w-3.5" />,
-        disabled: !online || isImageUpdating || isUpdatingDaemon,
-        onSelect: () => onUpdateBaseImage(node, false),
+        disabled: !online || isBusyUpdating,
+        onSelect: () => onUpdateNode(node),
       },
       {
         id: 'rebuild-image',
         label: 'Rebuild VM image locally',
         icon: <RotateCcw className="h-3.5 w-3.5" />,
-        disabled: !online || isImageUpdating || isUpdatingDaemon,
-        onSelect: () => onUpdateBaseImage(node, true),
+        disabled: !online || isBusyUpdating,
+        onSelect: () => onUpdateNode(node, true),
       },
     );
   }
@@ -263,28 +259,21 @@ function NodeCard({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          {online && !isImageUpdating && (daemonUpdateAvailable || imageNeedsUpdate) && (
-            daemonUpdateAvailable ? (
-              <Button
-                variant="secondary"
-                size="xs"
-                loading={isUpdatingDaemon}
-                icon={<ArrowUpCircle className="h-3.5 w-3.5" />}
-                title={`Update daemon to ${formatVersion(serverVersion)}`}
-                onClick={() => onUpdateDaemon(node)}
-              >
-                Update
-              </Button>
-            ) : (
-              <Button
-                variant="secondary"
-                size="xs"
-                icon={<Layers className="h-3.5 w-3.5" />}
-                onClick={() => onUpdateBaseImage(node, false)}
-              >
-                Update VM image
-              </Button>
-            )
+          {online && !isImageUpdating && !isChainedImagePending && needsUpdate && (
+            <Button
+              variant="secondary"
+              size="xs"
+              loading={isUpdatingNode}
+              icon={<ArrowUpCircle className="h-3.5 w-3.5" />}
+              title={
+                isReleaseVersion(serverVersion)
+                  ? `Update daemon & VM image to ${formatVersion(serverVersion)}`
+                  : 'Update node'
+              }
+              onClick={() => onUpdateNode(node)}
+            >
+              Update
+            </Button>
           )}
           <DropdownMenu items={menuItems} ariaLabel={`Actions for ${node.name}`} />
         </div>
@@ -367,7 +356,7 @@ function NodeCard({
                 {caps?.base_image_error || 'VM image update failed.'}
               </span>
             </div>
-            <Button variant="secondary" size="xs" disabled={!online} onClick={() => onUpdateBaseImage(node, false)}>
+            <Button variant="secondary" size="xs" disabled={!online || isBusyUpdating} onClick={() => onUpdateNode(node)}>
               Retry
             </Button>
           </div>
@@ -439,7 +428,7 @@ export function FleetView({
   onRefresh,
   onOpenAddNode,
 }: FleetViewProps) {
-  const [updatingDaemon, setUpdatingDaemon] = useState<Record<string, boolean>>({});
+  const [updatingNode, setUpdatingNode] = useState<Record<string, boolean>>({});
   const [pendingImageStart, setPendingImageStart] = useState<Record<string, PendingImageTrigger>>({});
   const [feedbackByNode, setFeedbackByNode] = useState<Record<string, NodeFeedback>>({});
   const [removeDialog, setRemoveDialog] = useState<RemoveDialogState | null>(null);
@@ -467,17 +456,40 @@ export function FleetView({
       if (ids.length === 0) return prev;
       let changed = false;
       const next = { ...prev };
+      const now = Date.now();
       for (const id of ids) {
         const fb = prev[id];
-        if (!fb.targetVersion) continue;
+        if (fb.kind !== 'info') continue;
         const node = nodes.find((n) => n.id === id);
-        if (
-          node?.status === 'online' &&
-          node.capabilities?.version &&
-          normalizeVersion(node.capabilities.version) === normalizeVersion(fb.targetVersion)
-        ) {
+        const caps = node?.capabilities;
+        if (caps?.base_image_updating || caps?.base_image_phase === 'error') {
           delete next[id];
           changed = true;
+          continue;
+        }
+        if (fb.startedAt && now - fb.startedAt > 180_000) {
+          delete next[id];
+          changed = true;
+          continue;
+        }
+        if (!fb.targetVersion || node?.status !== 'online' || !caps?.version) continue;
+        const daemonAtTarget = normalizeVersion(caps.version) === normalizeVersion(fb.targetVersion);
+        if (!daemonAtTarget) continue;
+
+        const imageAtTarget =
+          !fb.expectBaseImage ||
+          (Boolean(caps.base_image_ready) &&
+            Boolean(caps.base_image_version) &&
+            normalizeVersion(caps.base_image_version!) === normalizeVersion(fb.targetVersion));
+        if (imageAtTarget) {
+          delete next[id];
+          changed = true;
+        } else {
+          const handoffMsg = `Daemon updated to ${formatVersion(fb.targetVersion)} — starting VM image update…`;
+          if (fb.message !== handoffMsg) {
+            next[id] = { ...fb, message: handoffMsg };
+            changed = true;
+          }
         }
       }
       return changed ? next : prev;
@@ -493,65 +505,52 @@ export function FleetView({
     });
   };
 
-  const handleUpdateDaemon = async (node: Node) => {
-    setUpdatingDaemon((prev) => ({ ...prev, [node.id]: true }));
+  const handleUpdateNode = async (node: Node, rebuildLocally = false) => {
+    setUpdatingNode((prev) => ({ ...prev, [node.id]: true }));
     clearFeedback(node.id);
     try {
       const ver = serverInfo?.version?.trim() || '';
       const hasRelease = isReleaseVersion(ver);
-      await hubApi.updateNode(node.id, hasRelease ? { version: ver } : {});
-      setFeedbackByNode((prev) => ({
-        ...prev,
-        [node.id]: {
-          kind: 'info',
-          message: hasRelease
-            ? `Updating daemon to ${formatVersion(ver)}… reconnecting`
-            : 'Updating daemon… reconnecting',
-          targetVersion: hasRelease ? ver : undefined,
-        },
-      }));
+      const res = await hubApi.updateNode(node.id, {
+        ...(hasRelease ? { version: ver } : {}),
+        include_base_image: true,
+        ...(rebuildLocally ? { rebuild_locally: true } : {}),
+      });
+      if (res.base_image_started) {
+        setPendingImageStart((prev) => ({
+          ...prev,
+          [node.id]: { mode: rebuildLocally ? 'rebuild' : 'download', startedAt: Date.now() },
+        }));
+      } else {
+        const message = res.base_image_queued
+          ? hasRelease
+            ? `Updating node to ${formatVersion(ver)} — restarting daemon, then updating VM image…`
+            : 'Updating node — restarting daemon, then updating VM image…'
+          : hasRelease
+            ? `Updating node to ${formatVersion(ver)}… reconnecting`
+            : 'Updating node… reconnecting';
+        setFeedbackByNode((prev) => ({
+          ...prev,
+          [node.id]: {
+            kind: 'info',
+            message,
+            targetVersion: hasRelease ? ver : undefined,
+            expectBaseImage: Boolean(res.base_image_queued),
+            startedAt: Date.now(),
+          },
+        }));
+      }
       window.setTimeout(() => onRefresh(), 1500);
     } catch (err) {
       setFeedbackByNode((prev) => ({
         ...prev,
         [node.id]: {
           kind: 'error',
-          message: err instanceof Error ? err.message : 'Failed to start daemon update.',
+          message: err instanceof Error ? err.message : 'Failed to start node update.',
         },
       }));
     } finally {
-      setUpdatingDaemon((prev) => ({ ...prev, [node.id]: false }));
-    }
-  };
-
-  const handleUpdateBaseImage = async (node: Node, rebuildLocally: boolean) => {
-    clearFeedback(node.id);
-    setPendingImageStart((prev) => ({
-      ...prev,
-      [node.id]: { mode: rebuildLocally ? 'rebuild' : 'download', startedAt: Date.now() },
-    }));
-    try {
-      const ver = serverInfo?.version?.trim() || '';
-      const payload = rebuildLocally
-        ? { rebuild_locally: true }
-        : isReleaseVersion(ver)
-          ? { version: ver }
-          : {};
-      await hubApi.updateNodeBaseImage(node.id, payload);
-      window.setTimeout(() => onRefresh(), 1500);
-    } catch (err) {
-      setPendingImageStart((prev) => {
-        const next = { ...prev };
-        delete next[node.id];
-        return next;
-      });
-      setFeedbackByNode((prev) => ({
-        ...prev,
-        [node.id]: {
-          kind: 'error',
-          message: err instanceof Error ? err.message : 'Failed to start VM image update.',
-        },
-      }));
+      setUpdatingNode((prev) => ({ ...prev, [node.id]: false }));
     }
   };
 
@@ -678,11 +677,10 @@ export function FleetView({
                   node={node}
                   serverVersion={serverVersion}
                   nowMs={nowMs}
-                  isUpdatingDaemon={Boolean(updatingDaemon[node.id])}
+                  isUpdatingNode={Boolean(updatingNode[node.id])}
                   pendingImage={pendingImageStart[node.id]}
                   feedback={feedbackByNode[node.id]}
-                  onUpdateDaemon={(n) => void handleUpdateDaemon(n)}
-                  onUpdateBaseImage={(n, rebuild) => void handleUpdateBaseImage(n, rebuild)}
+                  onUpdateNode={(n, rebuild) => void handleUpdateNode(n, rebuild)}
                   onRequestRemove={(n) =>
                     setRemoveDialog({ node: n, conflictMessage: null, errorMessage: null })
                   }

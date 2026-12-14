@@ -338,10 +338,15 @@ export interface NodeEnrollmentResponse {
 export interface NodeActionResponse {
   ok: boolean;
   message: string;
+  daemon_restarting?: boolean;
+  base_image_queued?: boolean;
+  base_image_started?: boolean;
 }
 
 export interface UpdateNodeRequest {
   version?: string;
+  include_base_image?: boolean;
+  rebuild_locally?: boolean;
 }
 
 export interface UpdateNodeBaseImageRequest {

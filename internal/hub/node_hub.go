@@ -61,6 +61,7 @@ type NodeHub struct {
 	enrichPreview    func(env *store.Environment, prev store.EnvironmentPreview) PreviewResponse
 	onEnvStateChange func(ctx context.Context, env *store.Environment, prevState, nextState protocol.EnvState, reason string)
 	onSnapshotStatus func(ctx context.Context, nodeID string, notif protocol.SnapshotStatusNotification)
+	onNodeRegistered func(nodeID string, caps protocol.NodeCapabilities)
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -296,6 +297,11 @@ func (h *NodeHub) HandleNodeWS(w http.ResponseWriter, r *http.Request) {
 		}
 
 		log.Printf("[hub] node registered: id=%s name=%s driver=%s", nodeID, name, p.Capabilities.Driver)
+		if h.onNodeRegistered != nil {
+			onReg := h.onNodeRegistered
+			capsCopy := p.Capabilities
+			go onReg(nodeID, capsCopy)
+		}
 		return protocol.NodeRegisterResult{
 			Accepted: true,
 			NodeID:   nodeID,
@@ -655,6 +661,17 @@ func (h *NodeHub) OnlineNodes() []OnlineNodeInfo {
 func (h *NodeHub) IsNodeOnline(nodeID string) bool {
 	_, ok := h.getNode(nodeID)
 	return ok
+}
+
+// GetNodeCapabilities returns the latest reported capabilities for an online node.
+func (h *NodeHub) GetNodeCapabilities(nodeID string) (protocol.NodeCapabilities, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	nc, ok := h.nodes[nodeID]
+	if !ok || nc == nil {
+		return protocol.NodeCapabilities{}, false
+	}
+	return nc.caps, true
 }
 
 // DisconnectNode forcibly closes an active node's yamux session and removes it

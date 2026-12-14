@@ -106,9 +106,10 @@ type Hub struct {
 	envOpMu    sync.Mutex
 	envOpLocks map[string]*sync.Mutex
 
-	watchMu          sync.Mutex
-	snapshotWatchers map[string]chan protocol.SnapshotStatusNotification
-	envWatchers      map[string]chan protocol.EnvStateNotification
+	watchMu                 sync.Mutex
+	snapshotWatchers        map[string]chan protocol.SnapshotStatusNotification
+	envWatchers             map[string]chan protocol.EnvStateNotification
+	pendingBaseImageUpdates map[string]pendingBaseImageUpdate
 
 	ctx     context.Context
 	cancel  context.CancelFunc
@@ -134,24 +135,25 @@ func New(cfg Config) *Hub {
 	previewScheme := normalizePreviewScheme(cfg.PreviewScheme, cfg.PublicURL)
 
 	h := &Hub{
-		cfg:              cfg,
-		store:            cfg.Store,
-		broker:           broker,
-		nodeHub:          nh,
-		vault:            vault,
-		discovery:        defaultDiscoveryHooks(),
-		previewDomain:    previewDomain,
-		previewScheme:    previewScheme,
-		previewAuth:      newPreviewAuthManager(cfg.AuthToken, previewScheme),
-		mux:              http.NewServeMux(),
-		customCaps:       make(map[string]any),
-		lastActivity:     make(map[string]time.Time),
-		activeStreams:    make(map[string]int),
-		envOpLocks:       make(map[string]*sync.Mutex),
-		snapshotWatchers: make(map[string]chan protocol.SnapshotStatusNotification),
-		envWatchers:      make(map[string]chan protocol.EnvStateNotification),
-		ctx:              ctx,
-		cancel:           cancel,
+		cfg:                     cfg,
+		store:                   cfg.Store,
+		broker:                  broker,
+		nodeHub:                 nh,
+		vault:                   vault,
+		discovery:               defaultDiscoveryHooks(),
+		previewDomain:           previewDomain,
+		previewScheme:           previewScheme,
+		previewAuth:             newPreviewAuthManager(cfg.AuthToken, previewScheme),
+		mux:                     http.NewServeMux(),
+		customCaps:              make(map[string]any),
+		lastActivity:            make(map[string]time.Time),
+		activeStreams:           make(map[string]int),
+		envOpLocks:              make(map[string]*sync.Mutex),
+		snapshotWatchers:        make(map[string]chan protocol.SnapshotStatusNotification),
+		envWatchers:             make(map[string]chan protocol.EnvStateNotification),
+		pendingBaseImageUpdates: make(map[string]pendingBaseImageUpdate),
+		ctx:                     ctx,
+		cancel:                  cancel,
 	}
 	h.sshProv = NewSSHProvisioner(h)
 
@@ -173,6 +175,7 @@ func New(cfg Config) *Hub {
 		h.fireStateChangeHooks(c, env, prevState, nextState, reason)
 	}
 	nh.onSnapshotStatus = h.handleSnapshotStatusNotification
+	nh.onNodeRegistered = h.handleNodeRegistered
 
 	h.registerRoutes()
 

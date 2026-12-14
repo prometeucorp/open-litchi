@@ -22,15 +22,17 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/prometeucorp/open-litchi/internal/installer"
+	"github.com/prometeucorp/open-litchi/internal/protocol"
 	"github.com/prometeucorp/open-litchi/internal/store"
 	"github.com/prometeucorp/open-litchi/internal/version"
 )
 
 const (
-	defaultGitHubRepo  = "prometeucorp/open-litchi"
-	enrollmentTTL      = 15 * time.Minute
-	nodeUpdateTimeout  = 2 * time.Minute
-	tailscaleProbeWait = 1500 * time.Millisecond
+	defaultGitHubRepo    = "prometeucorp/open-litchi"
+	enrollmentTTL        = 15 * time.Minute
+	nodeUpdateTimeout    = 2 * time.Minute
+	pendingNodeUpdateTTL = 5 * time.Minute
+	tailscaleProbeWait   = 1500 * time.Millisecond
 )
 
 type RecommendedURL struct {
@@ -102,8 +104,24 @@ type enrollNodeResponse struct {
 	Tags      []string `json:"tags"`
 }
 
+type pendingBaseImageUpdate struct {
+	version        string
+	rebuildLocally bool
+	expiresAt      time.Time
+}
+
 type nodeUpdateRequest struct {
-	Version string `json:"version"`
+	Version          string `json:"version"`
+	IncludeBaseImage *bool  `json:"include_base_image,omitempty"`
+	RebuildLocally   bool   `json:"rebuild_locally,omitempty"`
+}
+
+type nodeUpdateResponse struct {
+	OK               bool   `json:"ok"`
+	Message          string `json:"message"`
+	DaemonRestarting bool   `json:"daemon_restarting,omitempty"`
+	BaseImageQueued  bool   `json:"base_image_queued,omitempty"`
+	BaseImageStarted bool   `json:"base_image_started,omitempty"`
 }
 
 type nodeUpdateBaseImageRequest struct {
@@ -467,6 +485,8 @@ func (h *Hub) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 	}
 	h.nodeHub.DisconnectNode(id)
 
+	h.clearPendingBaseImageUpdate(id)
+
 	if err := h.store.DeleteNode(r.Context(), id); err != nil && !errors.Is(err, store.ErrNotFound) {
 		WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -474,6 +494,60 @@ func (h *Hub) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 
 	log.Printf("[hub] node removed and revoked: id=%s force=%v", id, force)
 	WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func normalizeVersionTag(v string) string {
+	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(v)), "v")
+}
+
+func (h *Hub) setPendingBaseImageUpdate(nodeID string, pending pendingBaseImageUpdate) {
+	h.watchMu.Lock()
+	if h.pendingBaseImageUpdates == nil {
+		h.pendingBaseImageUpdates = make(map[string]pendingBaseImageUpdate)
+	}
+	h.pendingBaseImageUpdates[nodeID] = pending
+	h.watchMu.Unlock()
+}
+
+func (h *Hub) clearPendingBaseImageUpdate(nodeID string) {
+	h.watchMu.Lock()
+	delete(h.pendingBaseImageUpdates, nodeID)
+	h.watchMu.Unlock()
+}
+
+func (h *Hub) takePendingBaseImageUpdate(nodeID string) (pendingBaseImageUpdate, bool) {
+	h.watchMu.Lock()
+	defer h.watchMu.Unlock()
+	pending, ok := h.pendingBaseImageUpdates[nodeID]
+	if ok {
+		delete(h.pendingBaseImageUpdates, nodeID)
+	}
+	return pending, ok
+}
+
+func (h *Hub) handleNodeRegistered(nodeID string, caps protocol.NodeCapabilities) {
+	pending, ok := h.takePendingBaseImageUpdate(nodeID)
+	if !ok || time.Now().After(pending.expiresAt) {
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(caps.ProviderKind), "cloud") || caps.BaseImageUpdating {
+		return
+	}
+	if !pending.rebuildLocally && pending.version != "" && caps.BaseImageReady && caps.BaseImageVersion != "" &&
+		normalizeVersionTag(caps.BaseImageVersion) == normalizeVersionTag(pending.version) {
+		return
+	}
+
+	h.SpawnBackground(func() {
+		callCtx, cancel := context.WithTimeout(h.ctx, nodeCallTimeout)
+		defer cancel()
+		res, err := h.nodeHub.UpdateNodeBaseImage(callCtx, nodeID, pending.rebuildLocally, pending.version)
+		if err != nil {
+			log.Printf("[hub] chained VM image update failed on node %s (version=%q): %v", nodeID, pending.version, err)
+			return
+		}
+		log.Printf("[hub] chained VM image update started on node %s (version=%q): %s", nodeID, pending.version, res.Message)
+	})
 }
 
 func (h *Hub) handleNodeSelfUpdate(w http.ResponseWriter, r *http.Request) {
@@ -484,15 +558,72 @@ func (h *Hub) handleNodeSelfUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	targetVersion := strings.TrimSpace(req.Version)
+	includeBaseImage := true
+	if req.IncludeBaseImage != nil {
+		includeBaseImage = *req.IncludeBaseImage
+	}
+
+	caps, online := h.nodeHub.GetNodeCapabilities(id)
+	if !online {
+		WriteNodeRPCError(w, fmt.Errorf("%w: %s", ErrNodeOffline, id))
+		return
+	}
+
+	isCloud := strings.EqualFold(strings.TrimSpace(caps.ProviderKind), "cloud")
+	daemonMatches := targetVersion != "" && caps.Version != "" &&
+		normalizeVersionTag(caps.Version) == normalizeVersionTag(targetVersion)
+	imageMatches := !req.RebuildLocally && targetVersion != "" && caps.BaseImageReady && caps.BaseImageVersion != "" &&
+		normalizeVersionTag(caps.BaseImageVersion) == normalizeVersionTag(targetVersion)
+	imageNeedsUpdate := includeBaseImage && !isCloud && !imageMatches
+
 	callCtx, cancel := context.WithTimeout(r.Context(), nodeUpdateTimeout)
 	defer cancel()
 
-	res, err := h.nodeHub.SelfUpdateNode(callCtx, id, req.Version)
+	// If daemon is already on targetVersion and only the VM image needs updating,
+	// skip restarting the daemon and go straight to updating the base VM image.
+	if daemonMatches && imageNeedsUpdate {
+		h.clearPendingBaseImageUpdate(id)
+		res, err := h.nodeHub.UpdateNodeBaseImage(callCtx, id, req.RebuildLocally, targetVersion)
+		if err != nil {
+			WriteNodeRPCError(w, err)
+			return
+		}
+		WriteJSON(w, http.StatusOK, nodeUpdateResponse{
+			OK:               res.OK,
+			Message:          res.Message,
+			BaseImageStarted: true,
+		})
+		return
+	}
+
+	if imageNeedsUpdate {
+		h.setPendingBaseImageUpdate(id, pendingBaseImageUpdate{
+			version:        targetVersion,
+			rebuildLocally: req.RebuildLocally,
+			expiresAt:      time.Now().Add(pendingNodeUpdateTTL),
+		})
+	} else {
+		h.clearPendingBaseImageUpdate(id)
+	}
+
+	res, err := h.nodeHub.SelfUpdateNode(callCtx, id, targetVersion)
 	if err != nil {
+		h.clearPendingBaseImageUpdate(id)
 		WriteNodeRPCError(w, err)
 		return
 	}
-	WriteJSON(w, http.StatusOK, res)
+
+	msg := res.Message
+	if imageNeedsUpdate {
+		msg = fmt.Sprintf("%s; VM image will update automatically after reconnect", strings.TrimSuffix(msg, "."))
+	}
+	WriteJSON(w, http.StatusOK, nodeUpdateResponse{
+		OK:               res.OK,
+		Message:          msg,
+		DaemonRestarting: true,
+		BaseImageQueued:  imageNeedsUpdate,
+	})
 }
 
 func (h *Hub) handleNodeUpdateBaseImage(w http.ResponseWriter, r *http.Request) {
@@ -502,6 +633,8 @@ func (h *Hub) handleNodeUpdateBaseImage(w http.ResponseWriter, r *http.Request) 
 		WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+
+	h.clearPendingBaseImageUpdate(id)
 
 	callCtx, cancel := context.WithTimeout(r.Context(), nodeCallTimeout)
 	defer cancel()

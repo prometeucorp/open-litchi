@@ -107,18 +107,19 @@ func decodeRespJSON(t *testing.T, resp *http.Response, dst any) {
 }
 
 type fakeNode struct {
-	t       *testing.T
-	nodeID  string
-	ymx     *yamux.Session
-	rpc     *protocol.RPCConn
-	cancel  context.CancelFunc
-	done    chan struct{}
-	mu      sync.Mutex
-	onTCP   func(hdr protocol.StreamHeader, conn net.Conn)
-	onPTY   func(hdr protocol.StreamHeader, conn net.Conn)
-	creates []protocol.EnvCreateParams
-	resumes []protocol.EnvResumeParams
-	snaps   []protocol.SnapshotBuildParams
+	t              *testing.T
+	nodeID         string
+	ymx            *yamux.Session
+	rpc            *protocol.RPCConn
+	cancel         context.CancelFunc
+	done           chan struct{}
+	mu             sync.Mutex
+	onTCP          func(hdr protocol.StreamHeader, conn net.Conn)
+	onPTY          func(hdr protocol.StreamHeader, conn net.Conn)
+	creates        []protocol.EnvCreateParams
+	resumes        []protocol.EnvResumeParams
+	snaps          []protocol.SnapshotBuildParams
+	baseImgUpdates []protocol.NodeUpdateBaseImageParams
 }
 
 func (e *testHubEnv) connectFakeNode(
@@ -253,6 +254,14 @@ func (e *testHubEnv) connectFakeNode(
 	})
 	rpc.Handle(protocol.RPCNodeSnapshotDelete, func(ctx context.Context, params json.RawMessage) (any, error) {
 		return map[string]bool{"ok": true}, nil
+	})
+	rpc.Handle(protocol.RPCNodeUpdateBaseImage, func(ctx context.Context, params json.RawMessage) (any, error) {
+		var p protocol.NodeUpdateBaseImageParams
+		_ = json.Unmarshal(params, &p)
+		fn.mu.Lock()
+		fn.baseImgUpdates = append(fn.baseImgUpdates, p)
+		fn.mu.Unlock()
+		return protocol.NodeActionResponse{OK: true, Message: "Base image update started"}, nil
 	})
 
 	go func() {
