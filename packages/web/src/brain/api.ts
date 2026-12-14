@@ -5,6 +5,7 @@ import type {
   SlackChannel,
   SlackStatusResponse,
   ThreadDetailResponse,
+  ThreadListResponse,
   UpdateWorkspacePatch,
   WhoAmIResult,
 } from './types';
@@ -128,6 +129,7 @@ export const brainApi = {
     unread_only?: boolean;
     q?: string;
     limit?: number;
+    offset?: number;
   }) => {
     const qs = new URLSearchParams();
     if (params?.profile && params.profile !== 'all') qs.set('profile', params.profile);
@@ -135,10 +137,9 @@ export const brainApi = {
     if (params?.unread_only) qs.set('unread_only', 'true');
     if (params?.q?.trim()) qs.set('q', params.q.trim());
     if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.offset && params.offset > 0) qs.set('offset', String(params.offset));
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return request<{ threads: IncomingThread[]; unread_total: number }>(
-      `/api/v1/brain/threads${suffix}`,
-    );
+    return request<ThreadListResponse>(`/api/v1/brain/threads${suffix}`);
   },
 
   getThread: (id: string) =>
@@ -156,17 +157,23 @@ export const brainApi = {
     ),
 
   markAllThreadsRead: (profile?: string) =>
-    request<{ ok: boolean; unread_total: number }>('/api/v1/brain/threads/read-all', {
-      method: 'POST',
-      body: JSON.stringify({ profile: profile || '' }),
-    }),
+    request<{ ok: boolean; profile?: string; unread_total: number }>(
+      '/api/v1/brain/threads/read-all',
+      {
+        method: 'POST',
+        body: JSON.stringify({ profile: profile || '' }),
+      },
+    ),
 
   clearThreads: (profile?: string) => {
     const suffix =
       profile && profile !== 'all' ? `?profile=${encodeURIComponent(profile)}` : '';
-    return request<{ ok: boolean; unread_total: number }>(`/api/v1/brain/threads${suffix}`, {
-      method: 'DELETE',
-    });
+    return request<{ ok: boolean; profile?: string; unread_total: number }>(
+      `/api/v1/brain/threads${suffix}`,
+      {
+        method: 'DELETE',
+      },
+    );
   },
 };
 

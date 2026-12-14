@@ -40,39 +40,65 @@ import {
   workspacePillClass,
 } from '../format';
 import type {
+  FeedKindFilter,
   IncomingThread,
   SlackChannelKind,
   SlackStatusResponse,
   ThreadMessage,
 } from '../types';
 
-type FeedKindFilter = 'all' | 'unread' | 'mentions' | 'channels' | 'dms';
+function isSafeExternalUrl(raw?: string): boolean {
+  if (!raw) return false;
+  return /^https?:\/\//i.test(raw.trim());
+}
 
 export interface BrainInboxViewProps {
   status: SlackStatusResponse | null;
   threads: IncomingThread[];
+  selectedThreadSnapshot: IncomingThread | null;
   messagesByThreadId: Record<string, ThreadMessage[]>;
   selectedThreadId: string | null;
   unreadTotal: number;
   loadingThreads: boolean;
+  loadingMore: boolean;
+  hasMore: boolean;
+  hasEverHadThreads: boolean;
+  workspaceFilter: string;
+  kindFilter: FeedKindFilter;
+  searchQuery: string;
   nowMs: number;
+  onWorkspaceFilterChange: (next: string) => void;
+  onKindFilterChange: (next: FeedKindFilter) => void;
+  onSearchQueryChange: (next: string) => void;
+  onLoadMore: () => void;
   onSelectThread: (threadId: string | null) => void;
   onOpenSlackSettings: () => void;
   onThreadHydrated: (thread: IncomingThread, messages: ThreadMessage[]) => void;
   onThreadMarkedRead: (thread: IncomingThread, unreadTotal: number) => void;
-  onAllMarkedRead: () => void;
-  onThreadsCleared: () => void;
+  onAllMarkedRead: (scopeProfile: string | undefined, unreadTotal: number) => void;
+  onThreadsCleared: (scopeProfile: string | undefined, unreadTotal: number) => void;
   onRefreshThreads: () => Promise<void>;
 }
 
 export function BrainInboxView({
   status,
   threads,
+  selectedThreadSnapshot,
   messagesByThreadId,
   selectedThreadId,
   unreadTotal,
   loadingThreads,
+  loadingMore,
+  hasMore,
+  hasEverHadThreads,
+  workspaceFilter,
+  kindFilter,
+  searchQuery,
   nowMs,
+  onWorkspaceFilterChange,
+  onKindFilterChange,
+  onSearchQueryChange,
+  onLoadMore,
   onSelectThread,
   onOpenSlackSettings,
   onThreadHydrated,
@@ -81,9 +107,6 @@ export function BrainInboxView({
   onThreadsCleared,
   onRefreshThreads,
 }: BrainInboxViewProps) {
-  const [workspaceFilter, setWorkspaceFilter] = useState<string>('all');
-  const [kindFilter, setKindFilter] = useState<FeedKindFilter>('all');
-  const [searchQuery, setSearchQuery] = useState('');
   const [syncingRecent, setSyncingRecent] = useState(false);
   const [markingAllRead, setMarkingAllRead] = useState(false);
   const [clearingConfirm, setClearingConfirm] = useState(false);
@@ -102,10 +125,14 @@ export function BrainInboxView({
     [workspaces],
   );
 
-  // Distinct workspaces available for filtering (union of followed workspaces + thread workspaces)
+  const hasActiveFilters =
+    workspaceFilter !== 'all' || kindFilter !== 'all' || searchQuery.trim() !== '';
+
+  // Distinct workspaces available for filtering (union of known workspaces + thread workspaces
+  // so selecting one workspace filter never hides other workspace pills)
   const filterWorkspaces = useMemo(() => {
     const map = new Map<string, { profile: string; name: string; workspaceId: string }>();
-    for (const ws of followedWorkspaces) {
+    for (const ws of workspaces) {
       map.set(ws.profile, {
         profile: ws.profile,
         name: ws.workspace_name || ws.profile,
@@ -122,9 +149,10 @@ export function BrainInboxView({
       }
     }
     return Array.from(map.values());
-  }, [followedWorkspaces, threads]);
+  }, [workspaces, threads]);
 
-  // Filter threads client-side so live WebSocket arrivals filter instantaneously
+  // Apply immediate client-side filtering on top of the server-filtered page so typing in
+  // search filters instantaneously while the 220ms debounced server query resolves
   const filteredThreads = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return threads.filter((th) => {
@@ -161,13 +189,15 @@ export function BrainInboxView({
     });
   }, [threads, workspaceFilter, kindFilter, searchQuery]);
 
-  const selectedThread = useMemo(
-    () =>
-      selectedThreadId
-        ? threads.find((t) => t.id === selectedThreadId) ?? null
-        : null,
-    [threads, selectedThreadId],
-  );
+  const selectedThread = useMemo(() => {
+    if (!selectedThreadId) return null;
+    const inList = threads.find((t) => t.id === selectedThreadId);
+    if (inList) return inList;
+    if (selectedThreadSnapshot?.id === selectedThreadId) {
+      return selectedThreadSnapshot;
+    }
+    return null;
+  }, [threads, selectedThreadId, selectedThreadSnapshot]);
 
   const selectedMessages = selectedThreadId
     ? messagesByThreadId[selectedThreadId] ?? null
@@ -269,8 +299,9 @@ export function BrainInboxView({
   const handleMarkAllRead = async () => {
     setMarkingAllRead(true);
     try {
-      await brainApi.markAllThreadsRead(workspaceFilter !== 'all' ? workspaceFilter : undefined);
-      onAllMarkedRead();
+      const scopeProfile = workspaceFilter !== 'all' ? workspaceFilter : undefined;
+      const res = await brainApi.markAllThreadsRead(scopeProfile);
+      onAllMarkedRead(scopeProfile, res.unread_total ?? 0);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to mark threads read.');
     } finally {
@@ -281,9 +312,10 @@ export function BrainInboxView({
   const handleClearFeed = async () => {
     setClearing(true);
     try {
-      await brainApi.clearThreads(workspaceFilter !== 'all' ? workspaceFilter : undefined);
+      const scopeProfile = workspaceFilter !== 'all' ? workspaceFilter : undefined;
+      const res = await brainApi.clearThreads(scopeProfile);
       setClearingConfirm(false);
-      onThreadsCleared();
+      onThreadsCleared(scopeProfile, res.unread_total ?? 0);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to clear feed.');
     } finally {
@@ -293,17 +325,24 @@ export function BrainInboxView({
 
   const kindTabs = useMemo<TabItem<FeedKindFilter>[]>(
     () => [
-      { id: 'all', label: 'All', count: threads.length > 0 ? threads.length : undefined },
+      { id: 'all', label: 'All' },
       { id: 'unread', label: 'Unread', count: unreadTotal > 0 ? unreadTotal : undefined },
       { id: 'mentions', label: '@Mentions' },
       { id: 'channels', label: 'Channels' },
       { id: 'dms', label: 'DMs' },
     ],
-    [threads.length, unreadTotal],
+    [unreadTotal],
   );
 
-  // Onboarding state when no workspaces are followed yet
-  if (status && followedWorkspaces.length === 0 && threads.length === 0) {
+  // Onboarding state when no workspaces are followed yet and no threads exist
+  if (
+    status &&
+    followedWorkspaces.length === 0 &&
+    threads.length === 0 &&
+    !hasEverHadThreads &&
+    !hasActiveFilters &&
+    !loadingThreads
+  ) {
     return (
       <div className="flex h-full flex-1 flex-col overflow-hidden bg-canvas text-ink">
         <header className="flex shrink-0 items-center justify-between border-b border-line-subtle px-5 py-3.5">
@@ -402,7 +441,9 @@ export function BrainInboxView({
               icon={<CheckCheck className="h-3.5 w-3.5" />}
               onClick={() => void handleMarkAllRead()}
             >
-              Mark read ({unreadTotal})
+              {workspaceFilter === 'all'
+                ? `Mark read (${unreadTotal})`
+                : 'Mark workspace read'}
             </Button>
           )}
 
@@ -500,7 +541,7 @@ export function BrainInboxView({
               <div className="flex flex-wrap items-center gap-1">
                 <button
                   type="button"
-                  onClick={() => setWorkspaceFilter('all')}
+                  onClick={() => onWorkspaceFilterChange('all')}
                   className={`rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
                     workspaceFilter === 'all'
                       ? 'border-line-strong bg-elevated text-ink'
@@ -513,7 +554,7 @@ export function BrainInboxView({
                   <button
                     key={ws.profile}
                     type="button"
-                    onClick={() => setWorkspaceFilter(ws.profile)}
+                    onClick={() => onWorkspaceFilterChange(ws.profile)}
                     className={`rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
                       workspaceFilter === ws.profile
                         ? workspacePillClass(ws.workspaceId || ws.profile)
@@ -531,7 +572,7 @@ export function BrainInboxView({
               size="sm"
               ariaLabel="Thread stream filter"
               value={kindFilter}
-              onChange={setKindFilter}
+              onChange={onKindFilterChange}
               className="overflow-x-auto"
               items={kindTabs}
             />
@@ -540,7 +581,7 @@ export function BrainInboxView({
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted" />
               <Input
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onChange={(e) => onSearchQueryChange(e.target.value)}
                 placeholder="Search threads, channels, people…"
                 className="pl-8"
               />
@@ -560,17 +601,17 @@ export function BrainInboxView({
                   compact
                   icon={<Radio className="h-4 w-4" />}
                   title={
-                    threads.length === 0
+                    !hasActiveFilters
                       ? 'Listening for incoming Slack threads…'
                       : 'No threads match current filters'
                   }
                   description={
-                    threads.length === 0
+                    !hasActiveFilters
                       ? 'New messages in your followed workspaces, channels, DMs, and @mentions will appear here automatically in real time — or pull recent threads now.'
                       : 'Try clearing the search query or switching workspace/category filters.'
                   }
                   action={
-                    threads.length === 0 ? (
+                    !hasActiveFilters ? (
                       <Button
                         variant="secondary"
                         size="xs"
@@ -669,6 +710,19 @@ export function BrainInboxView({
                     </button>
                   );
                 })}
+
+                {hasMore && (
+                  <div className="p-3 text-center">
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      loading={loadingMore}
+                      onClick={onLoadMore}
+                    >
+                      Load older threads
+                    </Button>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -945,7 +999,7 @@ function MessageBubbleCard({
                         </span>
                       )}
                     </div>
-                    {f.permalink && (
+                    {isSafeExternalUrl(f.permalink) && (
                       <a
                         href={f.permalink}
                         target="_blank"
@@ -980,7 +1034,7 @@ function MessageBubbleCard({
                       <span className="font-medium text-ink-secondary">{att.author_name}</span>
                     )}
                     {att.channel_name && <span>in #{att.channel_name}</span>}
-                    {att.from_url && (
+                    {isSafeExternalUrl(att.from_url) && (
                       <a
                         href={att.from_url}
                         target="_blank"

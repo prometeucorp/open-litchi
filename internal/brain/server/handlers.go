@@ -174,7 +174,43 @@ func (m *Module) collectSlackStatus(ctx context.Context) (*SlackStatusResponse, 
 	}, nil
 }
 
+func (m *Module) requestStatusBroadcast() {
+	select {
+	case m.statusSignalCh <- struct{}{}:
+	default:
+	}
+}
+
+func (m *Module) runStatusBroadcastLoop() {
+	ctx := m.hub.Context()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-m.statusSignalCh:
+			// Coalesce bursts of WS counter/hydration status notifications into one broadcast.
+			timer := time.NewTimer(25 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			// Drain any signal queued during the coalesce window before snapshotting.
+			select {
+			case <-m.statusSignalCh:
+			default:
+			}
+			m.broadcastSlackStatusNow()
+		}
+	}
+}
+
 func (m *Module) broadcastSlackStatus() {
+	m.requestStatusBroadcast()
+}
+
+func (m *Module) broadcastSlackStatusNow() {
 	sCtx, cancel := context.WithTimeout(m.hub.Context(), 5*time.Second)
 	defer cancel()
 	st, err := m.collectSlackStatus(sCtx)
@@ -723,12 +759,19 @@ func (m *Module) handleListThreads(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	threads, err := m.store.ListThreads(r.Context(), brainstore.ThreadFilter{
+	offset := 0
+	if rawOffset := strings.TrimSpace(q.Get("offset")); rawOffset != "" {
+		if n, err := strconv.Atoi(rawOffset); err == nil && n >= 0 {
+			offset = n
+		}
+	}
+	threads, hasMore, err := m.store.ListThreadsPage(r.Context(), brainstore.ThreadFilter{
 		Profile:    q.Get("profile"),
 		Kind:       q.Get("kind"),
 		UnreadOnly: q.Get("unread_only") == "true",
 		Query:      q.Get("q"),
 		Limit:      limit,
+		Offset:     offset,
 	})
 	if err != nil {
 		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
@@ -737,6 +780,7 @@ func (m *Module) handleListThreads(w http.ResponseWriter, r *http.Request) {
 	unread, _ := m.store.TotalUnreadCount(r.Context())
 	hub.WriteJSON(w, http.StatusOK, map[string]any{
 		"threads":      threads,
+		"has_more":     hasMore,
 		"unread_total": unread,
 	})
 }
@@ -803,23 +847,32 @@ func (m *Module) handleMarkAllThreadsRead(w http.ResponseWriter, r *http.Request
 		Profile string `json:"profile"`
 	}
 	_ = hub.DecodeJSONOptional(r, &body)
-	if err := m.store.MarkAllThreadsRead(r.Context(), body.Profile); err != nil {
+	scopeProfile := strings.TrimSpace(body.Profile)
+	if scopeProfile == "all" {
+		scopeProfile = ""
+	}
+	if err := m.store.MarkAllThreadsRead(r.Context(), scopeProfile); err != nil {
 		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	unread, _ := m.store.TotalUnreadCount(r.Context())
 	m.broker.Publish(BrainStreamEnvelope{
 		Kind:        "threads_read",
+		Profile:     scopeProfile,
 		UnreadTotal: unread,
 	})
 	hub.WriteJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
+		"profile":      scopeProfile,
 		"unread_total": unread,
 	})
 }
 
 func (m *Module) handleClearThreads(w http.ResponseWriter, r *http.Request) {
 	profile := strings.TrimSpace(r.URL.Query().Get("profile"))
+	if profile == "all" {
+		profile = ""
+	}
 	if err := m.store.ClearThreads(r.Context(), profile); err != nil {
 		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -827,18 +880,21 @@ func (m *Module) handleClearThreads(w http.ResponseWriter, r *http.Request) {
 	unread, _ := m.store.TotalUnreadCount(r.Context())
 	m.broker.Publish(BrainStreamEnvelope{
 		Kind:        "threads_cleared",
+		Profile:     profile,
 		UnreadTotal: unread,
 	})
 	hub.WriteJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
+		"profile":      profile,
 		"unread_total": unread,
 	})
 }
 
 func (m *Module) handleBrainEventsWS(w http.ResponseWriter, r *http.Request) {
-	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true,
-	})
+	// SECURITY: Default AcceptOptions enforces strict same-origin verification whenever
+	// an Origin header is present (blocking cross-site WebSocket hijacking from untrusted
+	// pages or preview subdomains) while still permitting non-browser CLI/test clients.
+	ws, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
 	}

@@ -3,8 +3,8 @@ package slack
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -242,16 +242,26 @@ func (m *Manager) HydrateThread(ctx context.Context, threadID string) (*brainsto
 		return nil, nil, err
 	}
 
+	isUnthreadedDM := !th.IsActualThread && (th.ChannelKind == brainstore.ChannelKindDM || th.ChannelKind == brainstore.ChannelKindMPIM)
+	anchorFirst := firstNonEmpty(th.FirstMessageTS, th.ThreadTS)
+	anchorLast := firstNonEmpty(th.LastMessageTS, anchorFirst)
+
 	var readRes *ReadResult
-	if th.IsActualThread || (th.ChannelKind != brainstore.ChannelKindDM && th.ChannelKind != brainstore.ChannelKindMPIM) {
+	if !isUnthreadedDM {
 		readRes, err = m.client.ReadThread(ctx, th.Profile, th.ChannelID, th.ThreadTS, 50)
 	} else {
-		// Unthreaded DM conversation: read messages around FirstMessageTS.
+		// Unthreaded DM conversation: bound the read tightly around [FirstMessageTS - 30m, LastMessageTS + 30m]
+		// and exclude threaded replies so refreshing an older DM never absorbs separate conversations or threads.
+		windowSec := int64(dmGroupingWindow.Seconds())
 		oldest := ""
-		if sec, _, ok := brainstore.ParseSlackTS(th.FirstMessageTS); ok && sec > 60 {
-			oldest = fmt.Sprintf("%d", sec-60)
+		if fSec, _, ok := brainstore.ParseSlackTS(anchorFirst); ok && fSec > windowSec {
+			oldest = strconv.FormatInt(fSec-windowSec, 10)
 		}
-		readRes, err = m.client.ReadChannel(ctx, th.Profile, th.ChannelID, 25, oldest, false)
+		latest := ""
+		if lSec, _, ok := brainstore.ParseSlackTS(anchorLast); ok && lSec > 0 {
+			latest = strconv.FormatInt(lSec+windowSec+1, 10)
+		}
+		readRes, err = m.client.ReadChannel(ctx, th.Profile, th.ChannelID, 60, oldest, latest, true)
 	}
 	if err != nil {
 		return nil, nil, err
@@ -260,24 +270,56 @@ func (m *Manager) HydrateThread(ctx context.Context, threadID string) (*brainsto
 	selfUID := m.profileSelfUserID(th.Profile)
 	userLookup := m.cacheReadUsers(ctx, th.Profile, readRes.Users)
 
-	converted := make([]brainstore.ThreadMessage, 0, len(readRes.Messages))
+	rawMessages := readRes.Messages
+	if isUnthreadedDM {
+		otherTS, _ := m.store.OtherThreadMessageTimestamps(ctx, th.Profile, th.ChannelID, th.ID)
+		candidates := make([]RawMessage, 0, len(rawMessages))
+		for _, rm := range rawMessages {
+			if !hasRawMessageContent(rm) {
+				continue
+			}
+			// Exclude threaded replies from unthreaded DM conversation blocks.
+			if rm.ThreadTS != "" && rm.ThreadTS != rm.TS {
+				continue
+			}
+			if otherTS != nil {
+				if _, ownedElsewhere := otherTS[strings.TrimSpace(rm.TS)]; ownedElsewhere {
+					continue
+				}
+			}
+			candidates = append(candidates, rm)
+		}
+		sort.Slice(candidates, func(i, j int) bool {
+			return brainstore.CompareSlackTS(candidates[i].TS, candidates[j].TS) < 0
+		})
+		rawMessages = filterContiguousDMCluster(candidates, anchorFirst, anchorLast, dmGroupingWindow)
+	}
+
+	converted := make([]brainstore.ThreadMessage, 0, len(rawMessages))
 	mentionsSelf := th.MentionsSelf
 	isActual := th.IsActualThread
-	for _, rm := range readRes.Messages {
+	for _, rm := range rawMessages {
 		if !hasRawMessageContent(rm) {
 			continue
 		}
-		if rm.ThreadTS != "" && rm.ThreadTS != rm.TS {
-			isActual = true
-		}
-		if rm.ReplyCount > 0 {
-			isActual = true
+		if !isUnthreadedDM {
+			if rm.ThreadTS != "" && rm.ThreadTS != rm.TS {
+				isActual = true
+			}
+			if rm.ReplyCount > 0 {
+				isActual = true
+			}
 		}
 		isSelf := selfUID != "" && rm.User != "" && rm.User == selfUID
 		if !isSelf && MentionsUser(rm.Text, selfUID) {
 			mentionsSelf = true
 		}
 		converted = append(converted, m.rawToThreadMessage(th.Profile, th.ChannelID, rm, selfUID, "hydrated", userLookup))
+	}
+
+	var matchWindow time.Duration
+	if isUnthreadedDM {
+		matchWindow = dmGroupingWindow
 	}
 
 	if len(converted) == 0 {
@@ -295,6 +337,7 @@ func (m *Manager) HydrateThread(ctx context.Context, threadID string) (*brainsto
 			MentionsSelf:   mentionsSelf,
 			Permalink:      th.Permalink,
 			MarkHydrated:   true,
+			MatchDMWindow:  matchWindow,
 			Messages:       existingMsgs,
 		})
 		if uErr != nil {
@@ -318,6 +361,7 @@ func (m *Manager) HydrateThread(ctx context.Context, threadID string) (*brainsto
 		Permalink:       th.Permalink,
 		MarkHydrated:    true,
 		IncrementUnread: false,
+		MatchDMWindow:   matchWindow,
 		Messages:        converted,
 	})
 	if err != nil {
@@ -403,9 +447,66 @@ func (m *Manager) SyncRecent(ctx context.Context, profile, channelID string, lim
 	return touched, nil
 }
 
+func filterContiguousDMCluster(sorted []RawMessage, anchorFirstTS, anchorLastTS string, window time.Duration) []RawMessage {
+	if len(sorted) == 0 {
+		return sorted
+	}
+	var before, inside, after []RawMessage
+	for _, rm := range sorted {
+		if anchorFirstTS != "" && brainstore.CompareSlackTS(rm.TS, anchorFirstTS) < 0 {
+			before = append(before, rm)
+		} else if anchorLastTS != "" && brainstore.CompareSlackTS(rm.TS, anchorLastTS) > 0 {
+			after = append(after, rm)
+		} else {
+			inside = append(inside, rm)
+		}
+	}
+
+	now := time.Now().UTC()
+	curFirst := brainstore.SlackTSToTime(anchorFirstTS, now)
+	curLast := brainstore.SlackTSToTime(anchorLastTS, curFirst)
+	if len(inside) > 0 {
+		if t0 := brainstore.SlackTSToTime(inside[0].TS, curFirst); t0.Before(curFirst) {
+			curFirst = t0
+		}
+		if tN := brainstore.SlackTSToTime(inside[len(inside)-1].TS, curLast); tN.After(curLast) {
+			curLast = tN
+		}
+	}
+
+	keptBeforeStart := len(before)
+	for i := len(before) - 1; i >= 0; i-- {
+		t := brainstore.SlackTSToTime(before[i].TS, curFirst)
+		if curFirst.Sub(t) > window {
+			break
+		}
+		keptBeforeStart = i
+		curFirst = t
+	}
+
+	keptAfterEnd := 0
+	for i := 0; i < len(after); i++ {
+		t := brainstore.SlackTSToTime(after[i].TS, curLast)
+		if t.Sub(curLast) > window {
+			break
+		}
+		keptAfterEnd = i + 1
+		curLast = t
+	}
+
+	out := make([]RawMessage, 0, (len(before)-keptBeforeStart)+len(inside)+keptAfterEnd)
+	out = append(out, before[keptBeforeStart:]...)
+	out = append(out, inside...)
+	out = append(out, after[:keptAfterEnd]...)
+	return out
+}
+
 func (m *Manager) syncChannelRecent(ctx context.Context, ws brainstore.WorkspaceConfig, ch brainstore.Channel, selfUID string, limit int) (int, error) {
 	isDM := ch.IsDMLike()
-	res, err := m.client.ReadChannel(ctx, ws.Profile, ch.ChannelID, limit, "", !isDM)
+	// Always exclude threaded replies from top-level channel/DM listing so unthreaded DM
+	// conversation blocks only group top-level messages (threaded replies in channels are
+	// expanded via ReadThread below).
+	res, err := m.client.ReadChannel(ctx, ws.Profile, ch.ChannelID, limit, "", "", true)
 	if err != nil {
 		return 0, err
 	}
@@ -413,6 +514,9 @@ func (m *Manager) syncChannelRecent(ctx context.Context, ws brainstore.Workspace
 
 	contentMsgs := make([]RawMessage, 0, len(res.Messages))
 	for _, rm := range res.Messages {
+		if isDM && rm.ThreadTS != "" && rm.ThreadTS != rm.TS {
+			continue
+		}
 		if hasRawMessageContent(rm) {
 			contentMsgs = append(contentMsgs, rm)
 		}
@@ -478,6 +582,7 @@ func (m *Manager) syncChannelRecent(ctx context.Context, ws brainstore.Workspace
 				MentionsSelf:   mentionsSelf,
 				Permalink:      BuildSlackDeepLink(wsID, ch.ChannelID, g.firstTS, g.lastTS),
 				MarkHydrated:   true,
+				MatchDMWindow:  dmGroupingWindow,
 				Messages:       tMsgs,
 			})
 			if uErr == nil {

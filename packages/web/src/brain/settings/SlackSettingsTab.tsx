@@ -55,17 +55,24 @@ const PAGE_STEP = 60;
 
 export interface SlackSettingsTabProps {
   status: SlackStatusResponse | null;
-  nowMs: number;
+  nowMs?: number;
   onStatusUpdated: (next: SlackStatusResponse) => void;
   onOpenBrainInbox: () => void;
 }
 
 export function SlackSettingsTab({
   status,
-  nowMs,
+  nowMs: externalNowMs,
   onStatusUpdated,
   onOpenBrainInbox,
 }: SlackSettingsTabProps) {
+  const [localNowMs, setLocalNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (typeof externalNowMs === 'number') return;
+    const timer = window.setInterval(() => setLocalNowMs(Date.now()), 15000);
+    return () => window.clearInterval(timer);
+  }, [externalNowMs]);
+  const nowMs = externalNowMs ?? localNowMs;
   const workspaces = useMemo(() => status?.workspaces ?? [], [status]);
   const followedWorkspaces = useMemo(
     () => workspaces.filter((w) => w.enabled),

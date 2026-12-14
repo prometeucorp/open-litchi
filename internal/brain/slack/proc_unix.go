@@ -3,6 +3,7 @@
 package slack
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -55,7 +56,9 @@ func cleanupOrphanedHeadlessBrowser(profileDir string) {
 		return
 	}
 
-	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "command=").Output()
+	psCtx, psCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer psCancel()
+	out, err := exec.CommandContext(psCtx, "ps", "-p", strconv.Itoa(pid), "-o", "command=").Output()
 	if err != nil {
 		return
 	}

@@ -206,3 +206,123 @@ func TestWorkspacesChannelsAndThreadDeduplication(t *testing.T) {
 		t.Fatalf("expected nil DM outside 30m window, got %+v (err=%v)", expiredDM, err)
 	}
 }
+
+func TestDMBackfillMergeAndThreadPagination(t *testing.T) {
+	ctx := context.Background()
+	bs := openTestBrainStore(t)
+
+	// 1. Live listening starts mid-conversation and captures message #2.
+	liveDM, _, _, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:         "T_CAPIM",
+		WorkspaceID:     "T_CAPIM",
+		WorkspaceName:   "Capim",
+		ChannelID:       "D_PEDRO",
+		ChannelName:     "DM: Pedro",
+		ChannelKind:     brainstore.ChannelKindDM,
+		ThreadTS:        "1734400120.000200",
+		IsActualThread:  false,
+		CaptureReason:   "dm",
+		IncrementUnread: true,
+		MatchDMWindow:   30 * time.Minute,
+		Messages: []brainstore.ThreadMessage{
+			{
+				MessageTS:    "1734400120.000200",
+				AuthorID:     "U_PEDRO",
+				AuthorName:   "Pedro",
+				RawText:      "Can you check 100% of the rollout?",
+				RenderedText: "Can you check 100% of the rollout?",
+				Source:       "ws",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("live DM insert: %v", err)
+	}
+
+	// 2. Backfill pulls message #1 (2 minutes earlier) + message #2 with ThreadTS = message #1.
+	// MatchDMWindow must merge into liveDM instead of creating a duplicate card!
+	mergedDM, msgs, _, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:         "T_CAPIM",
+		WorkspaceID:     "T_CAPIM",
+		WorkspaceName:   "Capim",
+		ChannelID:       "D_PEDRO",
+		ChannelName:     "DM: Pedro",
+		ChannelKind:     brainstore.ChannelKindDM,
+		ThreadTS:        "1734400000.000100",
+		IsActualThread:  false,
+		CaptureReason:   "manual_sync",
+		MarkHydrated:    true,
+		IncrementUnread: false,
+		MatchDMWindow:   30 * time.Minute,
+		Messages: []brainstore.ThreadMessage{
+			{
+				MessageTS:    "1734400000.000100",
+				AuthorID:     "U_PEDRO",
+				AuthorName:   "Pedro",
+				RawText:      "Hey Gus, quick question",
+				RenderedText: "Hey Gus, quick question",
+				Source:       "sync",
+			},
+			{
+				MessageTS:    "1734400120.000200",
+				AuthorID:     "U_PEDRO",
+				AuthorName:   "Pedro",
+				RawText:      "Can you check 100% of the rollout?",
+				RenderedText: "Can you check 100% of the rollout?",
+				Source:       "sync",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("backfill DM merge: %v", err)
+	}
+	if mergedDM.ID != liveDM.ID || len(msgs) != 2 || mergedDM.UnreadCount != 1 {
+		t.Fatalf("expected backfill to merge into single DM card (id=%s->%s, msgs=%d, unread=%d)", liveDM.ID, mergedDM.ID, len(msgs), mergedDM.UnreadCount)
+	}
+
+	// 3. Separate DM conversation 2 hours later must create a distinct card.
+	laterDM, _, _, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:         "T_CAPIM",
+		WorkspaceID:     "T_CAPIM",
+		WorkspaceName:   "Capim",
+		ChannelID:       "D_PEDRO",
+		ChannelName:     "DM: Pedro",
+		ChannelKind:     brainstore.ChannelKindDM,
+		ThreadTS:        "1734408000.000100",
+		IsActualThread:  false,
+		CaptureReason:   "dm",
+		IncrementUnread: true,
+		MatchDMWindow:   30 * time.Minute,
+		Messages: []brainstore.ThreadMessage{
+			{
+				MessageTS:    "1734408000.000100",
+				AuthorID:     "U_PEDRO",
+				AuthorName:   "Pedro",
+				RawText:      "1000 items processed cleanly",
+				RenderedText: "1000 items processed cleanly",
+				Source:       "ws",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("later DM insert: %v", err)
+	}
+	if laterDM.ID == liveDM.ID {
+		t.Fatalf("expected separate DM 2h later to create a distinct thread card")
+	}
+
+	// 4. Verify ListThreadsPage offset/has_more pagination and SQL LIKE % escaping.
+	page1, hasMore1, err := bs.ListThreadsPage(ctx, brainstore.ThreadFilter{Limit: 1, Offset: 0})
+	if err != nil || len(page1) != 1 || !hasMore1 || page1[0].ID != laterDM.ID {
+		t.Fatalf("unexpected page 1: len=%d hasMore=%v err=%v", len(page1), hasMore1, err)
+	}
+	page2, hasMore2, err := bs.ListThreadsPage(ctx, brainstore.ThreadFilter{Limit: 1, Offset: 1})
+	if err != nil || len(page2) != 1 || hasMore2 || page2[0].ID != liveDM.ID {
+		t.Fatalf("unexpected page 2: len=%d hasMore=%v err=%v", len(page2), hasMore2, err)
+	}
+
+	escapedMatches, _, err := bs.ListThreadsPage(ctx, brainstore.ThreadFilter{Query: "100%"})
+	if err != nil || len(escapedMatches) != 1 || escapedMatches[0].ID != liveDM.ID {
+		t.Fatalf("expected literal '100%%' search to match only liveDM, got %+v (err=%v)", escapedMatches, err)
+	}
+}

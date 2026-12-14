@@ -275,6 +275,21 @@ export function AppWorkspace({
     [navigate],
   );
 
+  const handleNavigateBrainThread = useCallback(
+    (threadId: string | null) => {
+      navigate({ space: 'brain', section: 'brain', threadId });
+    },
+    [navigate],
+  );
+
+  const handleNavigateSlackSettings = useCallback(() => {
+    navigate({ space: 'hub', section: 'settings', tab: 'slack' });
+  }, [navigate]);
+
+  const handleNavigateBrainInbox = useCallback(() => {
+    navigate({ space: 'brain', section: 'brain', threadId: null });
+  }, [navigate]);
+
   const handleTogglePublicPreviews = useCallback(
     async (envId: string, next: boolean) => {
       return hub.updateEnvironment(envId, { public_previews: next });
@@ -508,15 +523,9 @@ export function AppWorkspace({
             authRequired={authRequired}
             nowMs={nowMs}
             callbacks={brainCallbacks}
-            onNavigateThread={(threadId) =>
-              navigate({ space: 'brain', section: 'brain', threadId })
-            }
-            onNavigateSlackSettings={() =>
-              navigate({ space: 'hub', section: 'settings', tab: 'slack' })
-            }
-            onNavigateBrainInbox={() =>
-              navigate({ space: 'brain', section: 'brain', threadId: null })
-            }
+            onNavigateThread={handleNavigateBrainThread}
+            onNavigateSlackSettings={handleNavigateSlackSettings}
+            onNavigateBrainInbox={handleNavigateBrainInbox}
             onApiError={onApiError}
           />
         </Suspense>

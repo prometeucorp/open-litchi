@@ -37,6 +37,8 @@ type Module struct {
 	broker   *BrainBroker
 	slackMgr *brainslack.Manager
 
+	statusSignalCh chan struct{}
+
 	loginMu  sync.Mutex
 	loginJob LoginJobStatus
 }
@@ -58,10 +60,11 @@ func Attach(h *hub.Hub, cfg Config) (*Module, error) {
 	}
 
 	m := &Module{
-		hub:    h,
-		cfg:    cfg,
-		store:  bs,
-		broker: NewBrainBroker(),
+		hub:            h,
+		cfg:            cfg,
+		store:          bs,
+		broker:         NewBrainBroker(),
+		statusSignalCh: make(chan struct{}, 1),
 	}
 
 	mgr, err := brainslack.NewManager(h.Context(), brainslack.ManagerOptions{
@@ -69,7 +72,7 @@ func Attach(h *hub.Hub, cfg Config) (*Module, error) {
 		Client: cli,
 		DialWS: cfg.DialWS,
 		OnStatusChange: func() {
-			m.broadcastSlackStatus()
+			m.requestStatusBroadcast()
 		},
 		OnThreadUpsert: func(thread *brainstore.IncomingThread, messages []brainstore.ThreadMessage, stage string) {
 			if thread == nil {
@@ -94,6 +97,8 @@ func Attach(h *hub.Hub, cfg Config) (*Module, error) {
 	h.RegisterCloseHook(m.slackMgr.Close)
 	m.registerRoutes()
 	h.SetBrainEnabled(true)
+
+	h.SpawnBackground(m.runStatusBroadcastLoop)
 
 	h.SpawnBackground(func() {
 		rCtx, cancel := context.WithTimeout(h.Context(), 10*time.Second)

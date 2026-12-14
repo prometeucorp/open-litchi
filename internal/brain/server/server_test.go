@@ -175,6 +175,27 @@ if [ "$1" = "auth" ] && [ "$2" = "whoami" ]; then
 fi
 if [ "$1" = "conversations" ] && [ "$2" = "read" ]; then
   CHAN="$3"
+  if [ "$CHAN" = "D_ALICE" ]; then
+    cat <<EOF
+{
+  "channel_id": "D_ALICE",
+  "message_count": 4,
+  "next_oldest": null,
+  "has_more": false,
+  "messages": [
+    {"ts":"1734300090.000100","user":"U_ALICE","text":"Earlier message in same DM burst","reply_count":1},
+    {"ts":"1734300100.000200","user":"U_ALICE","text":"Live DM message"},
+    {"ts":"1734300110.000300","thread_ts":"1734300090.000100","user":"U_CARLOS","text":"Threaded side reply that must be excluded"},
+    {"ts":"1734309900.000400","user":"U_ALICE","text":"Separate DM conversation hours later"}
+  ],
+  "users": [
+    {"id":"U_ALICE","name":"alice","real_name":"Alice Silva"},
+    {"id":"U_CARLOS","name":"carlos","real_name":"Carlos Rocha"}
+  ]
+}
+EOF
+    exit 0
+  fi
   cat <<EOF
 {
   "channel_id": "$CHAN",
@@ -358,13 +379,28 @@ func TestMultiWorkspaceSlackRealtimeAndIncomingThreadsFeed(t *testing.T) {
 		time.Sleep(40 * time.Millisecond)
 	}
 
-	// 3. Connect a browser WebSocket client to /ws/v1/brain/events.
-	wsCtx, wsCancel := context.WithTimeout(context.Background(), 6*time.Second)
+	// 3. Verify cross-origin WebSocket upgrades to /ws/v1/brain/events are rejected (403),
+	// while same-origin browser connections succeed.
+	wsCtx, wsCancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer wsCancel()
 	brainWSURL := "ws" + strings.TrimPrefix(apiSrv.URL, "http") + "/ws/v1/brain/events"
-	uiWS, _, err := websocket.Dial(wsCtx, brainWSURL, nil)
+
+	evilWS, evilResp, evilErr := websocket.Dial(wsCtx, brainWSURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Origin": []string{"https://evil.example.com"}},
+	})
+	if evilErr == nil {
+		_ = evilWS.Close(websocket.StatusNormalClosure, "")
+		t.Fatalf("expected cross-origin WebSocket upgrade to be rejected")
+	}
+	if evilResp != nil && evilResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected HTTP 403 on cross-origin WebSocket upgrade, got %d", evilResp.StatusCode)
+	}
+
+	uiWS, _, err := websocket.Dial(wsCtx, brainWSURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Origin": []string{apiSrv.URL}},
+	})
 	if err != nil {
-		t.Fatalf("dial /ws/v1/brain/events: %v", err)
+		t.Fatalf("dial same-origin /ws/v1/brain/events: %v", err)
 	}
 	defer uiWS.Close(websocket.StatusNormalClosure, "")
 
@@ -461,5 +497,52 @@ func TestMultiWorkspaceSlackRealtimeAndIncomingThreadsFeed(t *testing.T) {
 	doJSON(http.MethodGet, "/api/v1/brain/threads?profile=T_PROM", nil, &promOnly)
 	if len(promOnly.Threads) != 1 || promOnly.Threads[0].WorkspaceName != "Prometeu" || promOnly.Threads[0].CaptureReason != "mention" || !promOnly.Threads[0].MentionsSelf {
 		t.Fatalf("unexpected Prometeu thread filter result: %+v", promOnly.Threads)
+	}
+
+	// 5. Verify unthreaded DM hydration keeps out threaded replies & separate later conversations,
+	// and never flips is_actual_thread=true on a DM conversation block.
+	capimSlack.BroadcastEvent(map[string]any{
+		"type":         "message",
+		"channel":      "D_ALICE",
+		"channel_type": "im",
+		"user":         "U_ALICE",
+		"ts":           "1734300100.000200",
+		"text":         "Live DM message",
+	})
+
+	var dmThreads struct {
+		Threads []struct {
+			ID             string  `json:"id"`
+			ChannelID      string  `json:"channel_id"`
+			IsActualThread bool    `json:"is_actual_thread"`
+			MessageCount   int     `json:"message_count"`
+			HydratedAt     *string `json:"hydrated_at"`
+		} `json:"threads"`
+	}
+	waitDM := time.Now().Add(5 * time.Second)
+	for {
+		doJSON(http.MethodGet, "/api/v1/brain/threads?profile=T_CAPIM&kind=dms", nil, &dmThreads)
+		if len(dmThreads.Threads) == 1 && dmThreads.Threads[0].HydratedAt != nil {
+			break
+		}
+		if time.Now().After(waitDM) {
+			t.Fatalf("timed out waiting for D_ALICE DM hydration, got: %+v", dmThreads)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if dmThreads.Threads[0].IsActualThread || dmThreads.Threads[0].MessageCount != 2 {
+		t.Fatalf("expected hydrated DM to stay is_actual_thread=false with 2 contiguous messages, got %+v", dmThreads.Threads[0])
+	}
+
+	// 6. Verify scoped POST /api/v1/brain/threads/read-all preserves other workspaces' unread counts
+	// and includes profile scope in the response and WebSocket broadcast.
+	var markReadResp struct {
+		OK          bool   `json:"ok"`
+		Profile     string `json:"profile"`
+		UnreadTotal int    `json:"unread_total"`
+	}
+	doJSON(http.MethodPost, "/api/v1/brain/threads/read-all", map[string]any{"profile": "T_CAPIM"}, &markReadResp)
+	if !markReadResp.OK || markReadResp.Profile != "T_CAPIM" || markReadResp.UnreadTotal != 1 {
+		t.Fatalf("expected scoped mark-all-read to leave Prometeu's 1 unread thread intact, got %+v", markReadResp)
 	}
 }

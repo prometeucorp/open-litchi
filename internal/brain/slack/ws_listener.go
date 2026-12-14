@@ -799,6 +799,11 @@ func (w *workspaceWorker) handleMessageFrame(creds *BrowserWorkspaceCreds, raw [
 		MessageTime:  brainstore.SlackTSToTime(ts, now),
 	}
 
+	var matchWindow time.Duration
+	if isDM && !isActualThread {
+		matchWindow = dmGroupingWindow
+	}
+
 	th, allMsgs, _, uErr := w.manager.store.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
 		Profile:         w.profile,
 		WorkspaceID:     wsID,
@@ -813,6 +818,7 @@ func (w *workspaceWorker) handleMessageFrame(creds *BrowserWorkspaceCreds, raw [
 		Permalink:       permalink,
 		MarkHydrated:    false,
 		IncrementUnread: !isSelf,
+		MatchDMWindow:   matchWindow,
 		Messages:        []brainstore.ThreadMessage{msg},
 	})
 	if uErr != nil {

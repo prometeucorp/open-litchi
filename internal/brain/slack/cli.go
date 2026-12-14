@@ -27,6 +27,9 @@ const (
 	defaultAPITimeout    = 15 * time.Second
 	defaultCLITimeout    = 35 * time.Second
 	refreshCooldown      = 20 * time.Second
+	cliDetectCacheTTL    = 60 * time.Second
+	profilesCacheTTL     = 30 * time.Second
+	defaultSlackAPIBase  = "https://slack.com"
 	slackAppOriginHeader = "https://app.slack.com"
 )
 
@@ -185,9 +188,21 @@ type BrowserLoginParams struct {
 // Client wraps the `slackcli` binary and `~/.config/slackcli/workspaces.json`
 // with multi-workspace awareness and session refresh protection.
 type Client struct {
-	BinaryPath     string
-	WorkspacesPath string
-	HTTPClient     *http.Client
+	BinaryPath            string
+	WorkspacesPath        string
+	SlackAPIBaseURL       string
+	AllowTestLoopbackURLs bool
+	HTTPClient            *http.Client
+
+	// fileMu serializes direct atomic updates to workspaces.json (`LoginBrowserTokens`
+	// and `LoginAppToken`) so credentials never pass through child process arguments.
+	fileMu sync.Mutex
+
+	// cacheMu protects short-lived DetectCLI and ListProfiles caches so WebSocket
+	// status updates never spawn `slackcli --version` or `slackcli auth list` repeatedly.
+	cacheMu       sync.Mutex
+	cliCache      cachedCLIInfo
+	profilesCache cachedProfilesList
 
 	// browserMu serializes all `slackcli auth login-auto` invocations (both interactive
 	// and `--headless`) so two Chromium instances never contend on slackcli's single
@@ -201,6 +216,23 @@ type Client struct {
 	lastRefreshAt   time.Time
 	headlessCancel  context.CancelFunc
 	failedRefreshFP map[string]string
+}
+
+type cachedCLIInfo struct {
+	checkedAt  time.Time
+	binPath    string
+	binModNano int64
+	info       CLIInfo
+}
+
+type cachedProfilesList struct {
+	checkedAt   time.Time
+	wsPath      string
+	wsExists    bool
+	wsModNano   int64
+	wsSize      int64
+	defaultProf string
+	profiles    []StoredProfile
 }
 
 // NewClient constructs a slackcli Client with sensible defaults.
@@ -313,26 +345,70 @@ func (c *Client) cancelActiveHeadless() {
 	}
 }
 
-// DetectCLI checks whether `slackcli` is available and reads `slackcli --version`.
+// InvalidateCaches clears cached CLI detection and profile discovery metadata so the
+// next status read reflects newly added or removed workspaces immediately.
+func (c *Client) InvalidateCaches() {
+	c.cacheMu.Lock()
+	c.cliCache = cachedCLIInfo{}
+	c.profilesCache = cachedProfilesList{}
+	c.cacheMu.Unlock()
+}
+
+func (c *Client) slackAPIBase() string {
+	if base := strings.TrimRight(strings.TrimSpace(c.SlackAPIBaseURL), "/"); base != "" {
+		return base
+	}
+	return defaultSlackAPIBase
+}
+
+// DetectCLI checks whether `slackcli` is available and reads `slackcli --version`,
+// caching the result so live status broadcasts never spawn repeated subprocesses.
 func (c *Client) DetectCLI(ctx context.Context) CLIInfo {
 	bin, err := c.resolveBinary()
 	if err != nil {
 		return CLIInfo{Installed: false}
 	}
+	var modNano int64
+	if st, sErr := os.Stat(bin); sErr == nil {
+		modNano = st.ModTime().UnixNano()
+	}
+
+	c.cacheMu.Lock()
+	if !c.cliCache.checkedAt.IsZero() &&
+		c.cliCache.binPath == bin &&
+		c.cliCache.binModNano == modNano &&
+		time.Since(c.cliCache.checkedAt) < cliDetectCacheTTL {
+		cached := c.cliCache.info
+		c.cacheMu.Unlock()
+		return cached
+	}
+	c.cacheMu.Unlock()
+
 	vCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(vCtx, bin, "--version")
+	configureChildProcessGroup(cmd)
 	cmd.Env = append(os.Environ(), "SLACKCLI_NO_UPDATE_NOTIFIER=1")
 	out, err := cmd.Output()
 	ver := ""
 	if err == nil {
 		ver = StripANSI(string(out))
 	}
-	return CLIInfo{
+	info := CLIInfo{
 		Installed:  true,
 		BinaryPath: bin,
 		Version:    ver,
 	}
+
+	c.cacheMu.Lock()
+	c.cliCache = cachedCLIInfo{
+		checkedAt:  time.Now(),
+		binPath:    bin,
+		binModNano: modNano,
+		info:       info,
+	}
+	c.cacheMu.Unlock()
+	return info
 }
 
 type rawWorkspacesFile struct {
@@ -373,7 +449,50 @@ func (c *Client) readWorkspacesFile() (*rawWorkspacesFile, error) {
 
 // ListProfiles returns all workspace profiles stored in slackcli, enriched with
 // non-secret metadata (workspace_url, user_id, ws_capable) from workspaces.json.
+// Results are cached while workspaces.json is unchanged so status broadcasts stay non-blocking.
 func (c *Client) ListProfiles(ctx context.Context) (defaultProfile string, profiles []StoredProfile, err error) {
+	wsPath := c.resolveWorkspacesPath()
+	var wsExists bool
+	var wsModNano, wsSize int64
+	if wsPath != "" {
+		if st, sErr := os.Stat(wsPath); sErr == nil && !st.IsDir() {
+			wsExists = true
+			wsModNano = st.ModTime().UnixNano()
+			wsSize = st.Size()
+		}
+	}
+
+	c.cacheMu.Lock()
+	if !c.profilesCache.checkedAt.IsZero() &&
+		c.profilesCache.wsPath == wsPath &&
+		c.profilesCache.wsExists == wsExists &&
+		c.profilesCache.wsModNano == wsModNano &&
+		c.profilesCache.wsSize == wsSize &&
+		time.Since(c.profilesCache.checkedAt) < profilesCacheTTL {
+		def := c.profilesCache.defaultProf
+		cp := make([]StoredProfile, len(c.profilesCache.profiles))
+		copy(cp, c.profilesCache.profiles)
+		c.cacheMu.Unlock()
+		return def, cp, nil
+	}
+	c.cacheMu.Unlock()
+
+	storeCache := func(def string, list []StoredProfile) {
+		cp := make([]StoredProfile, len(list))
+		copy(cp, list)
+		c.cacheMu.Lock()
+		c.profilesCache = cachedProfilesList{
+			checkedAt:   time.Now(),
+			wsPath:      wsPath,
+			wsExists:    wsExists,
+			wsModNano:   wsModNano,
+			wsSize:      wsSize,
+			defaultProf: def,
+			profiles:    cp,
+		}
+		c.cacheMu.Unlock()
+	}
+
 	wsFile, _ := c.readWorkspacesFile()
 
 	var authListResp struct {
@@ -419,6 +538,7 @@ func (c *Client) ListProfiles(ctx context.Context) (defaultProfile string, profi
 				}
 				profiles = append(profiles, sp)
 			}
+			storeCache(defaultProfile, profiles)
 			return defaultProfile, profiles, nil
 		}
 	}
@@ -440,10 +560,12 @@ func (c *Client) ListProfiles(ctx context.Context) (defaultProfile string, profi
 				WSCapable:     strings.TrimSpace(rec.XoxcToken) != "" && strings.TrimSpace(rec.XoxdToken) != "",
 			})
 		}
+		storeCache(defaultProfile, profiles)
 		return defaultProfile, profiles, nil
 	}
 
 	if errors.Is(cliErr, ErrSlackCLINotInstalled) {
+		storeCache("", []StoredProfile{})
 		return "", []StoredProfile{}, nil
 	}
 	return "", []StoredProfile{}, cliErr
@@ -579,7 +701,7 @@ func extractCLIErrorText(raw json.RawMessage) string {
 func (c *Client) LoginAuto(ctx context.Context, workspaceURL string) error {
 	args := []string{"auth", "login-auto", "--secret-backend", "file", "--timeout", "240"}
 	if u := strings.TrimSpace(workspaceURL); u != "" {
-		if err := validateSlackWorkspaceURL(u); err != nil {
+		if err := c.validateWorkspaceURL(u); err != nil {
 			return err
 		}
 		args = append(args, "--workspace-url", u)
@@ -597,6 +719,7 @@ func (c *Client) LoginAuto(ctx context.Context, workspaceURL string) error {
 	cleanupOrphanedHeadlessBrowser(c.resolveBrowserProfileDir())
 
 	_, err := c.execCLIRaw(ctx, args, "", 255*time.Second)
+	c.InvalidateCaches()
 	if err == nil {
 		c.ResetRefreshFailures("")
 	}
@@ -610,78 +733,322 @@ func (c *Client) LoginParseCurl(ctx context.Context, curlCommand string) error {
 		return errors.New("cURL command is required")
 	}
 	_, err := c.execCLIRaw(ctx, []string{"auth", "parse-curl", "--login", "--secret-backend", "file"}, trimmed+"\n", defaultCLITimeout)
+	c.InvalidateCaches()
 	if err == nil {
 		c.ResetRefreshFailures("")
 	}
 	return err
 }
 
-// LoginBrowserTokens authenticates a workspace using xoxc + xoxd browser tokens.
+type slackAuthTestResponse struct {
+	OK     bool   `json:"ok"`
+	Error  string `json:"error"`
+	URL    string `json:"url"`
+	Team   string `json:"team"`
+	User   string `json:"user"`
+	TeamID string `json:"team_id"`
+	UserID string `json:"user_id"`
+	BotID  string `json:"bot_id"`
+}
+
+// LoginBrowserTokens verifies xoxc + xoxd browser session tokens directly against Slack's
+// HTTPS `auth.test` endpoint and atomically writes the profile to slackcli's 0600
+// workspaces.json file so raw credentials never enter child process arguments (`ps`).
 func (c *Client) LoginBrowserTokens(ctx context.Context, p BrowserLoginParams) error {
 	wsURL := strings.TrimRight(strings.TrimSpace(p.WorkspaceURL), "/")
-	if err := validateSlackWorkspaceURL(wsURL); err != nil {
+	if err := c.validateWorkspaceURL(wsURL); err != nil {
 		return err
 	}
 	xoxc := strings.TrimSpace(p.XoxcToken)
 	xoxd := strings.TrimSpace(p.XoxdToken)
-	if !strings.HasPrefix(xoxc, "xoxc-") {
+	if !strings.HasPrefix(xoxc, "xoxc-") || strings.ContainsAny(xoxc, "\r\n\x00") {
 		return errors.New("xoxc_token must start with xoxc-")
 	}
-	if !strings.HasPrefix(xoxd, "xoxd-") {
+	if !strings.HasPrefix(xoxd, "xoxd-") || strings.ContainsAny(xoxd, "\r\n\x00") {
 		return errors.New("xoxd_token must start with xoxd-")
 	}
 
-	// If no custom profile or workspace name override is requested, pipe a synthetic
-	// cURL command via stdin to `parse-curl --login` so tokens never appear in argv (`ps`).
-	if strings.TrimSpace(p.Profile) == "" && strings.TrimSpace(p.WorkspaceName) == "" {
-		syntheticCurl := fmt.Sprintf(
-			"curl '%s/api/auth.test' -H 'Cookie: d=%s' --data-raw 'token=%s'\n",
-			wsURL,
-			url.QueryEscape(xoxd),
-			url.QueryEscape(xoxc),
-		)
-		_, err := c.execCLIRaw(ctx, []string{"auth", "parse-curl", "--login", "--secret-backend", "file"}, syntheticCurl, defaultCLITimeout)
-		if err == nil {
-			c.ResetRefreshFailures("")
+	probe := &BrowserWorkspaceCreds{
+		WorkspaceURL: wsURL,
+		XoxcToken:    xoxc,
+		XoxdToken:    xoxd,
+	}
+	body, status, err := c.BrowserAPIPost(ctx, probe, "auth.test", nil)
+	if err != nil {
+		return fmt.Errorf("verify browser tokens: %w", err)
+	}
+	var authResp slackAuthTestResponse
+	if err := json.Unmarshal(body, &authResp); err != nil {
+		return fmt.Errorf("verify browser tokens: invalid auth.test response (HTTP %d)", status)
+	}
+	if !authResp.OK || strings.TrimSpace(authResp.TeamID) == "" {
+		return fmt.Errorf("browser token authentication failed: %s", firstNonEmpty(authResp.Error, fmt.Sprintf("HTTP %d", status)))
+	}
+
+	teamID := strings.TrimSpace(authResp.TeamID)
+	userID := strings.TrimSpace(authResp.UserID)
+	wsName := firstNonEmpty(p.WorkspaceName, authResp.Team, teamID)
+	resolvedURL := wsURL
+	if u := strings.TrimRight(strings.TrimSpace(authResp.URL), "/"); u != "" {
+		if c.validateWorkspaceURL(u) == nil {
+			resolvedURL = u
 		}
+	}
+
+	profKey, err := c.upsertWorkspacesFileEntry(
+		strings.TrimSpace(p.Profile),
+		teamID,
+		"browser",
+		"",
+		userID,
+		func(existing map[string]any) map[string]any {
+			rec := make(map[string]any, len(existing)+8)
+			for k, v := range existing {
+				rec[k] = v
+			}
+			delete(rec, "token")
+			delete(rec, "token_type")
+			rec["workspace_id"] = teamID
+			rec["workspace_name"] = wsName
+			rec["workspace_url"] = resolvedURL
+			rec["auth_type"] = "browser"
+			rec["user_id"] = userID
+			rec["xoxc_token"] = xoxc
+			rec["xoxd_token"] = xoxd
+			return rec
+		},
+	)
+	if err != nil {
 		return err
 	}
 
-	args := []string{
-		"auth", "login-browser",
-		"--xoxd", xoxd,
-		"--xoxc", xoxc,
-		"--workspace-url", wsURL,
-		"--secret-backend", "file",
-	}
-	if name := strings.TrimSpace(p.WorkspaceName); name != "" {
-		args = append(args, "--workspace-name", name)
-	}
-	if prof := strings.TrimSpace(p.Profile); prof != "" {
-		args = append(args, "--profile", prof)
-	}
-	_, err := c.execCLIRaw(ctx, args, "", defaultCLITimeout)
-	if err == nil {
-		c.ResetRefreshFailures(p.Profile)
-	}
-	return err
+	c.InvalidateCaches()
+	c.ResetRefreshFailures(profKey)
+	return nil
 }
 
-// LoginAppToken authenticates an xoxb- or xoxp- Slack token via `slackcli auth login`.
+// LoginAppToken verifies an xoxb- or xoxp- Slack token directly against Slack's HTTPS
+// `auth.test` endpoint and atomically writes the profile to slackcli's 0600 workspaces.json
+// file so raw tokens never enter child process arguments (`ps`).
 func (c *Client) LoginAppToken(ctx context.Context, token, workspaceName, profile string) error {
 	tok := strings.TrimSpace(token)
-	if !strings.HasPrefix(tok, "xoxb-") && !strings.HasPrefix(tok, "xoxp-") {
+	if (!strings.HasPrefix(tok, "xoxb-") && !strings.HasPrefix(tok, "xoxp-")) || strings.ContainsAny(tok, "\r\n\x00") {
 		return errors.New("token must start with xoxb- or xoxp-")
 	}
-	args := []string{"auth", "login", "--token", tok, "--secret-backend", "file"}
-	if name := strings.TrimSpace(workspaceName); name != "" {
-		args = append(args, "--workspace-name", name)
+
+	endpoint := c.slackAPIBase() + "/api/auth.test"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return err
 	}
-	if prof := strings.TrimSpace(profile); prof != "" {
-		args = append(args, "--profile", prof)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return fmt.Errorf("verify slack token: %w", err)
 	}
-	_, err := c.execCLIRaw(ctx, args, "", defaultCLITimeout)
-	return err
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1*1024*1024))
+	if err != nil {
+		return err
+	}
+	var authResp slackAuthTestResponse
+	if err := json.Unmarshal(body, &authResp); err != nil {
+		return fmt.Errorf("verify slack token: invalid auth.test response (HTTP %d)", resp.StatusCode)
+	}
+	if !authResp.OK || strings.TrimSpace(authResp.TeamID) == "" {
+		return fmt.Errorf("slack token authentication failed: %s", firstNonEmpty(authResp.Error, fmt.Sprintf("HTTP %d", resp.StatusCode)))
+	}
+
+	teamID := strings.TrimSpace(authResp.TeamID)
+	userID := strings.TrimSpace(authResp.UserID)
+	wsName := firstNonEmpty(workspaceName, authResp.Team, teamID)
+	tokenType := "user"
+	if strings.HasPrefix(tok, "xoxb-") || strings.TrimSpace(authResp.BotID) != "" {
+		tokenType = "bot"
+	}
+
+	_, err = c.upsertWorkspacesFileEntry(
+		strings.TrimSpace(profile),
+		teamID,
+		"standard",
+		tokenType,
+		userID,
+		func(existing map[string]any) map[string]any {
+			rec := make(map[string]any, len(existing)+6)
+			for k, v := range existing {
+				rec[k] = v
+			}
+			delete(rec, "xoxc_token")
+			delete(rec, "xoxd_token")
+			delete(rec, "dbd_cookie")
+			delete(rec, "workspace_url")
+			rec["workspace_id"] = teamID
+			rec["workspace_name"] = wsName
+			rec["auth_type"] = "standard"
+			rec["token"] = tok
+			rec["token_type"] = tokenType
+			rec["user_id"] = userID
+			return rec
+		},
+	)
+	if err != nil {
+		return err
+	}
+
+	c.InvalidateCaches()
+	return nil
+}
+
+func (c *Client) upsertWorkspacesFileEntry(
+	requestedProfile string,
+	workspaceID string,
+	authType string,
+	tokenType string,
+	userID string,
+	buildRecord func(existing map[string]any) map[string]any,
+) (string, error) {
+	wsPath := c.resolveWorkspacesPath()
+	if wsPath == "" {
+		return "", errors.New("unable to resolve slackcli workspaces.json path")
+	}
+
+	c.fileMu.Lock()
+	defer c.fileMu.Unlock()
+
+	root := make(map[string]any)
+	workspacesMap := make(map[string]map[string]any)
+
+	if raw, err := os.ReadFile(wsPath); err == nil && len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, &root); err != nil {
+			return "", fmt.Errorf("parse existing workspaces.json: %w", err)
+		}
+		if rawWS, ok := root["workspaces"].(map[string]any); ok {
+			for k, v := range rawWS {
+				if m, ok := v.(map[string]any); ok {
+					workspacesMap[k] = m
+				}
+			}
+		}
+	}
+
+	strField := func(m map[string]any, key string) string {
+		if s, ok := m[key].(string); ok {
+			return strings.TrimSpace(s)
+		}
+		return ""
+	}
+
+	profileKey := strings.TrimSpace(requestedProfile)
+	if profileKey != "" {
+		if existing, exists := workspacesMap[profileKey]; exists {
+			existingWSID := strField(existing, "workspace_id")
+			if existingWSID != "" && existingWSID != workspaceID {
+				return "", fmt.Errorf(
+					"profile %q already belongs to workspace %s (%s); choose a different profile name",
+					profileKey,
+					firstNonEmpty(strField(existing, "workspace_name"), existingWSID),
+					existingWSID,
+				)
+			}
+		}
+	} else {
+		// Match slackcli's profile resolution: update matching identity in place,
+		// otherwise allocate <workspace_id> or <workspace_id>-2, -3, ...
+		for k, existing := range workspacesMap {
+			if strField(existing, "workspace_id") != workspaceID {
+				continue
+			}
+			if strField(existing, "auth_type") != authType {
+				continue
+			}
+			if authType == "standard" && strField(existing, "token_type") != tokenType {
+				continue
+			}
+			exUID := strField(existing, "user_id")
+			if exUID != "" && userID != "" && exUID == userID {
+				profileKey = k
+				break
+			}
+			if exUID == "" && k == workspaceID {
+				profileKey = k
+				break
+			}
+		}
+		if profileKey == "" {
+			if _, taken := workspacesMap[workspaceID]; !taken {
+				profileKey = workspaceID
+			} else {
+				for idx := 2; ; idx++ {
+					cand := fmt.Sprintf("%s-%d", workspaceID, idx)
+					if _, taken := workspacesMap[cand]; !taken {
+						profileKey = cand
+						break
+					}
+				}
+			}
+		}
+	}
+
+	workspacesMap[profileKey] = buildRecord(workspacesMap[profileKey])
+	outWS := make(map[string]any, len(workspacesMap))
+	for k, v := range workspacesMap {
+		outWS[k] = v
+	}
+	root["workspaces"] = outWS
+
+	defWS, _ := root["default_workspace"].(string)
+	defWS = strings.TrimSpace(defWS)
+	if defWS == "" {
+		root["default_workspace"] = profileKey
+	} else if _, exists := workspacesMap[defWS]; !exists {
+		root["default_workspace"] = profileKey
+	}
+
+	dir := filepath.Dir(wsPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("create slackcli config dir: %w", err)
+	}
+	_ = os.Chmod(dir, 0o700)
+
+	encoded, err := json.MarshalIndent(root, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	encoded = append(encoded, '\n')
+
+	tmpFile, err := os.CreateTemp(dir, ".workspaces-*.json.tmp")
+	if err != nil {
+		return "", fmt.Errorf("create temp workspaces.json: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmpFile.Chmod(0o600); err != nil {
+		cleanupTmp()
+		return "", err
+	}
+	if _, err := tmpFile.Write(encoded); err != nil {
+		cleanupTmp()
+		return "", err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		cleanupTmp()
+		return "", err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := os.Rename(tmpPath, wsPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	return profileKey, nil
 }
 
 // RemoveProfile removes one stored workspace profile from slackcli.
@@ -691,6 +1058,7 @@ func (c *Client) RemoveProfile(ctx context.Context, profile string) error {
 		return errors.New("profile is required")
 	}
 	_, err := c.execCLIRaw(ctx, []string{"auth", "remove", prof}, "", 15*time.Second)
+	c.InvalidateCaches()
 	return err
 }
 
@@ -793,6 +1161,7 @@ func (c *Client) RefreshSessionHeadlessForProfile(ctx context.Context, profile s
 	c.refreshWaitCh = nil
 	close(waitCh)
 	c.refreshMu.Unlock()
+	c.InvalidateCaches()
 	return err
 }
 
@@ -824,8 +1193,9 @@ func (c *Client) ReadThread(ctx context.Context, profile, channelID, threadTS st
 	return &res, nil
 }
 
-// ReadChannel fetches up to limit messages from (profile, channelID), optionally after oldest.
-func (c *Client) ReadChannel(ctx context.Context, profile, channelID string, limit int, oldest string, excludeReplies bool) (*ReadResult, error) {
+// ReadChannel fetches up to limit messages from (profile, channelID), optionally bounded
+// between oldest and latest timestamps.
+func (c *Client) ReadChannel(ctx context.Context, profile, channelID string, limit int, oldest, latest string, excludeReplies bool) (*ReadResult, error) {
 	if limit <= 0 {
 		limit = 20
 	}
@@ -836,6 +1206,9 @@ func (c *Client) ReadChannel(ctx context.Context, profile, channelID string, lim
 	}
 	if o := strings.TrimSpace(oldest); o != "" {
 		args = append(args, "--oldest", o)
+	}
+	if l := strings.TrimSpace(latest); l != "" {
+		args = append(args, "--latest", l)
 	}
 	if excludeReplies {
 		args = append(args, "--exclude-replies")
@@ -1505,6 +1878,14 @@ func (c *Client) execCLI(ctx context.Context, args []string, stdinText string, r
 }
 
 func (c *Client) execCLIRaw(ctx context.Context, args []string, stdinText string, timeout time.Duration) (string, error) {
+	for _, a := range args {
+		trimmed := strings.TrimSpace(a)
+		if trimmed == "--token" || trimmed == "--xoxc" || trimmed == "--xoxd" ||
+			strings.HasPrefix(trimmed, "xoxb-") || strings.HasPrefix(trimmed, "xoxp-") ||
+			strings.HasPrefix(trimmed, "xoxc-") || strings.HasPrefix(trimmed, "xoxd-") {
+			return "", errors.New("refusing to pass Slack secret tokens in child process arguments")
+		}
+	}
 	bin, err := c.resolveBinary()
 	if err != nil {
 		return "", err
@@ -1588,6 +1969,15 @@ func parseJSONFlexible(raw string, dst any) error {
 		}
 	}
 	return fmt.Errorf("invalid JSON output: %s", RedactSecrets(truncateText(clean, 160)))
+}
+
+func (c *Client) validateWorkspaceURL(raw string) error {
+	if c != nil && c.AllowTestLoopbackURLs {
+		if u, err := url.Parse(strings.TrimSpace(raw)); err == nil && (u.Scheme == "http" || u.Scheme == "https") && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost") {
+			return nil
+		}
+	}
+	return validateSlackWorkspaceURL(raw)
 }
 
 func validateSlackWorkspaceURL(raw string) error {

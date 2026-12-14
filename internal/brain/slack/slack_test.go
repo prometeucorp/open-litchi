@@ -2,7 +2,10 @@ package slack_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -169,5 +172,118 @@ func TestRefreshSessionHeadlessSingleAttemptPerExpiredToken(t *testing.T) {
 	refreshed, err := cli.LoadBrowserCreds("T_CAPIM")
 	if err != nil || refreshed.XoxcToken != "xoxc-fresh-2" {
 		t.Fatalf("expected rotated xoxc-fresh-2, got %+v (err=%v)", refreshed, err)
+	}
+}
+
+func TestLoginTokensNeverSpawnSubprocessesAndCachesStatusCalls(t *testing.T) {
+	dir := t.TempDir()
+	wsFile := filepath.Join(dir, "workspaces.json")
+	callsLog := filepath.Join(dir, "cli-calls.log")
+	binFile := filepath.Join(dir, "fake-slackcli")
+
+	script := `#!/bin/sh
+echo "$@" >> "` + callsLog + `"
+if [ "$1" = "--version" ]; then
+  echo "0.21.0"
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "list" ]; then
+  echo '{"default":"capim-custom","workspaces":[{"profile":"capim-custom","workspace_id":"T_CAPIM","workspace_name":"Capim Custom","auth_type":"browser","is_default":true,"secret_backend":"file"}]}'
+  exit 0
+fi
+exit 1
+`
+	if err := os.WriteFile(binFile, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-slackcli: %v", err)
+	}
+
+	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/auth.test" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer xoxb-") {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":      true,
+				"team_id": "T_BOTWS",
+				"team":    "BotTeam",
+				"user_id": "U_BOT1",
+				"bot_id":  "B_BOT1",
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":      true,
+			"team_id": "T_CAPIM",
+			"team":    "Capim",
+			"user_id": "U_GUS",
+		})
+	}))
+	defer authSrv.Close()
+
+	cli := brainslack.NewClient()
+	cli.BinaryPath = binFile
+	cli.WorkspacesPath = wsFile
+	cli.SlackAPIBaseURL = authSrv.URL
+	cli.AllowTestLoopbackURLs = true
+
+	// 1. LoginBrowserTokens with custom profile & workspace_name must NOT spawn any child process.
+	if err := cli.LoginBrowserTokens(context.Background(), brainslack.BrowserLoginParams{
+		WorkspaceURL:  authSrv.URL,
+		WorkspaceName: "Capim Custom",
+		Profile:       "capim-custom",
+		XoxcToken:     "xoxc-secret-browser-tok",
+		XoxdToken:     "xoxd-secret-cookie-tok",
+	}); err != nil {
+		t.Fatalf("LoginBrowserTokens: %v", err)
+	}
+
+	// 2. Profile collision against a different team_id must fail cleanly.
+	if err := cli.LoginAppToken(context.Background(), "xoxb-secret-bot-tok", "Bot Label", "capim-custom"); err == nil {
+		t.Fatalf("expected profile collision error when reusing capim-custom for T_BOTWS")
+	}
+
+	// 3. LoginAppToken under its own profile must also verify over HTTP with 0 subprocesses.
+	if err := cli.LoginAppToken(context.Background(), "xoxb-secret-bot-tok", "Bot Label", "bot-prof"); err != nil {
+		t.Fatalf("LoginAppToken: %v", err)
+	}
+
+	if _, err := os.Stat(callsLog); !errors.Is(err, os.ErrNotExist) {
+		raw, _ := os.ReadFile(callsLog)
+		t.Fatalf("expected zero slackcli subprocesses during token logins, got: %s", string(raw))
+	}
+
+	st, err := os.Stat(wsFile)
+	if err != nil {
+		t.Fatalf("stat workspaces.json: %v", err)
+	}
+	if st.Mode().Perm() != 0o600 {
+		t.Fatalf("expected workspaces.json mode 0600, got %o", st.Mode().Perm())
+	}
+
+	creds, err := cli.LoadBrowserCreds("capim-custom")
+	if err != nil || creds.WorkspaceName != "Capim Custom" || creds.XoxcToken != "xoxc-secret-browser-tok" {
+		t.Fatalf("unexpected stored browser creds: %+v (err=%v)", creds, err)
+	}
+
+	// 4. Repeated DetectCLI + ListProfiles calls must hit cache without spawning repeated CLI processes.
+	for i := 0; i < 5; i++ {
+		info := cli.DetectCLI(context.Background())
+		if !info.Installed || info.Version != "0.21.0" {
+			t.Fatalf("unexpected CLI info: %+v", info)
+		}
+		_, profs, lErr := cli.ListProfiles(context.Background())
+		if lErr != nil || len(profs) != 1 {
+			t.Fatalf("unexpected profiles: %+v (err=%v)", profs, lErr)
+		}
+	}
+	callsRaw, err := os.ReadFile(callsLog)
+	if err != nil {
+		t.Fatalf("read cli-calls.log: %v", err)
+	}
+	callLines := strings.Split(strings.TrimSpace(string(callsRaw)), "\n")
+	if len(callLines) != 2 {
+		t.Fatalf("expected exactly 2 cached subprocess calls (--version and auth list), got %d: %q", len(callLines), string(callsRaw))
 	}
 }

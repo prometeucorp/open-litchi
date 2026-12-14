@@ -12,6 +12,8 @@ export type SlackChannelKind =
   | 'dm'
   | 'mpim';
 
+export type FeedKindFilter = 'all' | 'unread' | 'mentions' | 'channels' | 'dms';
+
 export interface SlackCLIInfo {
   installed: boolean;
   binary_path?: string;
@@ -199,8 +201,15 @@ export interface ThreadDetailResponse {
   messages: ThreadMessage[];
 }
 
+export interface ThreadListResponse {
+  threads: IncomingThread[];
+  has_more: boolean;
+  unread_total: number;
+}
+
 export interface BrainStreamEnvelope {
   kind: 'slack_status' | 'thread_upsert' | 'threads_read' | 'threads_cleared';
+  profile?: string;
   status?: SlackStatusResponse;
   thread?: IncomingThread;
   messages?: ThreadMessage[];
