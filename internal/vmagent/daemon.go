@@ -1436,7 +1436,7 @@ func (d *Daemon) MergedProcessEnv() []string {
 		envMap["LITCHI_WORKSPACE_ROOT"] = d.cfg.Workspace
 	}
 	if d.gitToken != "" {
-		envMap["GIT_ASKPASS"] = filepath.Join(d.runDirLocked(), "git-askpass.sh")
+		envMap["GIT_ASKPASS"] = d.gitAskpassHelperPathLocked()
 		envMap["GIT_TERMINAL_PROMPT"] = "0"
 		envMap["GCM_INTERACTIVE"] = "never"
 	}

@@ -62,7 +62,7 @@ func (d *Daemon) writeRuntimeEnvFileLocked() error {
 		envCopy["LITCHI_WORKSPACE_ROOT"] = d.cfg.Workspace
 	}
 	if d.gitToken != "" {
-		envCopy["GIT_ASKPASS"] = filepath.Join(runDir, "git-askpass.sh")
+		envCopy["GIT_ASKPASS"] = d.gitAskpassHelperPathLocked()
 		envCopy["GIT_TERMINAL_PROMPT"] = "0"
 		envCopy["GCM_INTERACTIVE"] = "never"
 	}
@@ -75,6 +75,11 @@ func (d *Daemon) writeRuntimeEnvFileLocked() error {
 
 	var b strings.Builder
 	b.WriteString("# Managed by open-litchi vm-agent (RAM-only tmpfs). Do not bake into snapshots.\n")
+	if home := d.HomeDir(); home != "" {
+		localBin := filepath.Join(home, ".local", "bin")
+		fmt.Fprintf(&b, "case \":${PATH:-}:\" in *:%s:*) ;; *) export PATH=%s\"${PATH:+:$PATH}\" ;; esac\n",
+			shellSingleQuote(localBin), shellSingleQuote(localBin))
+	}
 	for _, k := range keys {
 		fmt.Fprintf(&b, "export %s=%s\n", k, shellSingleQuote(envCopy[k]))
 	}
@@ -83,13 +88,31 @@ func (d *Daemon) writeRuntimeEnvFileLocked() error {
 	return atomicWriteFile(envPath, []byte(b.String()), 0o600)
 }
 
-// writeGitAskpassLocked writes or cleans up the RAM-only tmpfs git askpass
-// helper and token file (<runDir>/git.token + <runDir>/git-askpass.sh) so git
-// fetch/push over SSH works cleanly without ever persisting tokens to .git/config.
+// gitAskpassHelperPathLocked returns an executable path for the secret-free
+// GIT_ASKPASS wrapper script. On Ubuntu 24.04 and similar Linux distros, /run
+// is mounted noexec, so placing the wrapper in /run/litchi fails with EACCES.
+// The token itself stays strictly in RAM-only tmpfs (<runDir>/git.token); the
+// wrapper under <homeDir>/.local/bin/litchi-git-askpass contains zero secrets.
+func (d *Daemon) gitAskpassHelperPathLocked() string {
+	if home := d.HomeDir(); home != "" {
+		return filepath.Join(home, ".local", "bin", "litchi-git-askpass")
+	}
+	return filepath.Join(d.runDirLocked(), "git-askpass.sh")
+}
+
+// writeGitAskpassLocked writes or cleans up the RAM-only tmpfs git token file
+// (<runDir>/git.token) and its secret-free executable wrapper script so git
+// fetch/push over SSH works even when /run is mounted noexec, without ever
+// persisting tokens to .git/config or disk.
 func (d *Daemon) writeGitAskpassLocked(token string) error {
 	runDir := d.runDirLocked()
 	tokenPath := filepath.Join(runDir, "git.token")
-	helperPath := filepath.Join(runDir, "git-askpass.sh")
+	helperPath := d.gitAskpassHelperPathLocked()
+	legacyHelperPath := filepath.Join(runDir, "git-askpass.sh")
+
+	if legacyHelperPath != helperPath {
+		_ = os.Remove(legacyHelperPath)
+	}
 
 	if strings.TrimSpace(token) == "" {
 		_ = os.Remove(tokenPath)
@@ -99,6 +122,9 @@ func (d *Daemon) writeGitAskpassLocked(token string) error {
 
 	if err := os.MkdirAll(runDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir run dir %q: %w", runDir, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(helperPath), 0o755); err != nil {
+		return fmt.Errorf("mkdir git askpass dir %q: %w", filepath.Dir(helperPath), err)
 	}
 	if err := atomicWriteFile(tokenPath, []byte(token), 0o600); err != nil {
 		return fmt.Errorf("write tmpfs git token: %w", err)
@@ -112,7 +138,7 @@ esac
 `, shellSingleQuote(tokenPath))
 
 	if err := atomicWriteFile(helperPath, []byte(helper), 0o700); err != nil {
-		return fmt.Errorf("write tmpfs git askpass helper: %w", err)
+		return fmt.Errorf("write git askpass helper: %w", err)
 	}
 	return nil
 }

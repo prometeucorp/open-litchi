@@ -80,3 +80,78 @@ func TestCollectLocalAuthFilesAllowlistAndCaps(t *testing.T) {
 		t.Fatalf("warnings must never leak file contents: %q", warnings)
 	}
 }
+
+func TestCollectLocalAuthFilesMacOSKeychainAndClaudeJSONCompact(t *testing.T) {
+	home := t.TempDir()
+
+	// Oversized valid ~/.claude.json (>64 KiB) with giant local caches alongside
+	// auth/onboarding keys should be compacted instead of skipped.
+	bigCache := strings.Repeat("x", maxLocalAuthFileBytes+4096)
+	claudeJSON := `{"hasCompletedOnboarding":true,"oauthAccount":{"emailAddress":"dev@example.com"},"userID":"uid-123","cachedFeatureFlags":{"blob":"` + bigCache + `"},"projects":{"/Users/dev/secret":{}}}`
+	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(claudeJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	origHomeFn := userHomeDirFn
+	origKeychainFn := macOSClaudeKeychainReader
+	t.Cleanup(func() {
+		userHomeDirFn = origHomeFn
+		macOSClaudeKeychainReader = origKeychainFn
+	})
+
+	userHomeDirFn = func() (string, error) { return home, nil }
+	macOSClaudeKeychainReader = func() ([]byte, error) {
+		return []byte(`{"claudeAiOauth":{"accessToken":"keychain-secret-token"}}`), nil
+	}
+
+	var warnBuf bytes.Buffer
+	files, err := CollectLocalAuthFiles(home, &warnBuf)
+	if err != nil {
+		t.Fatalf("CollectLocalAuthFiles: %v", err)
+	}
+	if warnBuf.Len() > 0 {
+		t.Fatalf("unexpected warnings: %q", warnBuf.String())
+	}
+
+	bySymlink := make(map[string]EphemeralRuntimeFile, len(files))
+	for _, f := range files {
+		bySymlink[f.HomeSymlink] = f
+	}
+
+	creds, ok := bySymlink[".claude/.credentials.json"]
+	if !ok {
+		t.Fatalf("expected macOS Keychain fallback for .claude/.credentials.json, got: %+v", files)
+	}
+	if creds.Path != "claude/credentials.json" || !strings.Contains(creds.Content, "keychain-secret-token") {
+		t.Fatalf("unexpected keychain creds entry: %+v", creds)
+	}
+
+	cfg, ok := bySymlink[".claude.json"]
+	if !ok {
+		t.Fatalf("expected compacted .claude.json to be collected, got: %+v", files)
+	}
+	if len(cfg.Content) > maxLocalAuthFileBytes {
+		t.Fatalf("compacted .claude.json still too large: %d bytes", len(cfg.Content))
+	}
+	if !strings.Contains(cfg.Content, `"hasCompletedOnboarding":true`) || !strings.Contains(cfg.Content, `"oauthAccount"`) {
+		t.Fatalf("compacted .claude.json missing auth/onboarding fields: %s", cfg.Content)
+	}
+	if strings.Contains(cfg.Content, "cachedFeatureFlags") || strings.Contains(cfg.Content, "/Users/dev/secret") {
+		t.Fatalf("compacted .claude.json must strip local caches/projects: %s", cfg.Content)
+	}
+
+	// Non-active homeDir must NOT query OS Keychain.
+	otherHome := t.TempDir()
+	called := false
+	macOSClaudeKeychainReader = func() ([]byte, error) {
+		called = true
+		return []byte(`{"claudeAiOauth":{"accessToken":"should-not-read"}}`), nil
+	}
+	otherFiles, err := CollectLocalAuthFiles(otherHome, &warnBuf)
+	if err != nil {
+		t.Fatalf("CollectLocalAuthFiles(otherHome): %v", err)
+	}
+	if called || len(otherFiles) != 0 {
+		t.Fatalf("non-active homeDir must not query Keychain: called=%t files=%+v", called, otherFiles)
+	}
+}

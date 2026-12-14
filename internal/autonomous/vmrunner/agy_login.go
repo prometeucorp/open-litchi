@@ -467,12 +467,7 @@ func (r *Runner) runAgyLoginLoop(
 	currentReqID := reqID
 	currentReplyCh := replyCh
 
-	defer func() {
-		if currentProc != nil {
-			currentProc.kill()
-		}
-		r.unregisterPendingHuman(currentReqID)
-		loginCancel()
+	clearLoginState := func() {
 		r.mu.Lock()
 		if r.agyLoginDone == done {
 			r.agyLoginActive = false
@@ -480,6 +475,15 @@ func (r *Runner) runAgyLoginLoop(
 			r.agyLoginDone = nil
 		}
 		r.mu.Unlock()
+	}
+
+	defer func() {
+		if currentProc != nil {
+			currentProc.kill()
+		}
+		r.unregisterPendingHuman(currentReqID)
+		loginCancel()
+		clearLoginState()
 		close(done)
 	}()
 
@@ -551,6 +555,7 @@ func (r *Runner) runAgyLoginLoop(
 			}
 			r.unregisterPendingHuman(currentReqID)
 			currentReqID = ""
+			clearLoginState()
 			r.emitEvent(aprotocol.EventProgress, map[string]any{
 				"phase":   "auth",
 				"summary": "Sign-in link expired. Send a message to generate a new link.",
@@ -578,6 +583,7 @@ func (r *Runner) runAgyLoginLoop(
 			}
 			r.unregisterPendingHuman(currentReqID)
 			currentReqID = ""
+			clearLoginState()
 			const cancelMsg = "Google Antigravity sign-in cancelled."
 			r.emitEvent(aprotocol.EventError, map[string]any{
 				"message": cancelMsg,

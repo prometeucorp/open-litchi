@@ -598,6 +598,7 @@ rm -rf \
   /root/.config/gh /home/litchi/.config/gh \
   /root/.netrc /home/litchi/.netrc \
   /root/.bash_history /home/litchi/.bash_history \
+  /home/litchi/.local/bin/litchi-git-askpass \
   /workspace/.env /workspace/.env.* /workspace/*/.env /workspace/*/.env.*
 
 # Guard: verify zero CLI/SSH/cloud/browser secret artifacts remain

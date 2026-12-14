@@ -1283,3 +1283,88 @@ build:
 		t.Fatalf("expected snapshot build to reject ~/.ssh/authorized_keys, got: %v", err)
 	}
 }
+
+func TestGitAskpassPlacedOutsideRunDirAndExecutable(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	runDir := filepath.Join(tmp, "run")
+	homeDir := filepath.Join(tmp, "home")
+	ws := filepath.Join(tmp, "workspace")
+
+	d := New(Config{
+		Workspace: ws,
+		RunDir:    runDir,
+		HomeDir:   homeDir,
+	})
+
+	const token = "ghp_test_ram_only_token_12345"
+
+	d.mu.Lock()
+	d.gitToken = token
+	if err := d.writeGitAskpassLocked(token); err != nil {
+		d.mu.Unlock()
+		t.Fatalf("writeGitAskpassLocked: %v", err)
+	}
+	if err := d.writeRuntimeEnvFileLocked(); err != nil {
+		d.mu.Unlock()
+		t.Fatalf("writeRuntimeEnvFileLocked: %v", err)
+	}
+	helperPath := d.gitAskpassHelperPathLocked()
+	d.mu.Unlock()
+
+	wantHelper := filepath.Join(homeDir, ".local", "bin", "litchi-git-askpass")
+	if helperPath != wantHelper {
+		t.Fatalf("git askpass helper path = %q, want %q (outside noexec runDir)", helperPath, wantHelper)
+	}
+	if strings.HasPrefix(helperPath, runDir+string(os.PathSeparator)) {
+		t.Fatalf("git askpass helper %q must not live inside runDir %q", helperPath, runDir)
+	}
+
+	// Token stays in runDir tmpfs; wrapper contains ZERO secret material.
+	helperBytes, err := os.ReadFile(helperPath)
+	if err != nil {
+		t.Fatalf("read helper: %v", err)
+	}
+	if strings.Contains(string(helperBytes), token) {
+		t.Fatalf("git askpass wrapper must not contain secret token")
+	}
+
+	envBytes, err := os.ReadFile(filepath.Join(runDir, "env.sh"))
+	if err != nil {
+		t.Fatalf("read env.sh: %v", err)
+	}
+	if !strings.Contains(string(envBytes), "export GIT_ASKPASS='"+wantHelper+"'") {
+		t.Fatalf("env.sh missing executable GIT_ASKPASS=%s:\n%s", wantHelper, string(envBytes))
+	}
+
+	// Execute the wrapper directly for both Username and Password prompts.
+	outUser, err := exec.Command(helperPath, "Username for 'https://github.com':").CombinedOutput()
+	if err != nil {
+		t.Fatalf("exec helper (username): %v (%s)", err, string(outUser))
+	}
+	if strings.TrimSpace(string(outUser)) != "x-access-token" {
+		t.Fatalf("username output = %q, want x-access-token", string(outUser))
+	}
+
+	outPass, err := exec.Command(helperPath, "Password for 'https://x-access-token@github.com':").CombinedOutput()
+	if err != nil {
+		t.Fatalf("exec helper (password): %v (%s)", err, string(outPass))
+	}
+	if strings.TrimSpace(string(outPass)) != token {
+		t.Fatalf("password output = %q, want %q", string(outPass), token)
+	}
+
+	// Clearing token removes both tmpfs token and wrapper cleanly.
+	d.mu.Lock()
+	err = d.writeGitAskpassLocked("")
+	d.mu.Unlock()
+	if err != nil {
+		t.Fatalf("clear git askpass: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(runDir, "git.token")); !os.IsNotExist(err) {
+		t.Fatalf("expected git.token removed on clear")
+	}
+	if _, err := os.Stat(helperPath); !os.IsNotExist(err) {
+		t.Fatalf("expected %s removed on clear", helperPath)
+	}
+}
