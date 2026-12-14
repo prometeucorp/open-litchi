@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	defaultWaitTimeout = 5 * time.Minute
+	defaultWaitTimeout = 15 * time.Minute
 	maxTokenStdinBytes = 16 * 1024
 )
 
@@ -281,7 +281,7 @@ func runEnvCreate(ctx context.Context, rt Runtime, overrides ConfigOverrides, ar
 		SSHPublicKeys:  []string{kp.PublicKeyAuthorized},
 		PublicPreviews: *publicPreviews,
 		Persistent:     *persistent,
-		WaitReady:      true,
+		WaitReady:      false,
 		AutoResume:     true,
 	}
 
@@ -344,6 +344,13 @@ func runEnvCreate(ctx context.Context, rt Runtime, overrides ConfigOverrides, ar
 		}
 		if readyEnv != nil && readyEnv.ID != "" {
 			env = *readyEnv
+		}
+		// If we joined an already-creating environment (status 200), ensure our fresh
+		// local public key is appended now that the VM is running.
+		if createRes.StatusCode == 200 {
+			if kErr := client.AddSSHKeys(ctx, env.ID, []string{kp.PublicKeyAuthorized}); kErr != nil {
+				fmt.Fprintf(rt.Stderr, "litchi: warning: could not sync local SSH key to reused environment %s: %v\n", env.ID, kErr)
+			}
 		}
 	}
 

@@ -16,8 +16,8 @@ const maxStreamHeaderBytes = 8 * 1024
 func YamuxConfig() *yamux.Config {
 	cfg := yamux.DefaultConfig()
 	cfg.EnableKeepAlive = true
-	cfg.KeepAliveInterval = 15 * time.Second
-	cfg.ConnectionWriteTimeout = 15 * time.Second
+	cfg.KeepAliveInterval = 30 * time.Second
+	cfg.ConnectionWriteTimeout = 45 * time.Second
 	cfg.MaxStreamWindowSize = 1024 * 1024 // 1 MiB for smooth VNC / PTY throughput
 	cfg.LogOutput = io.Discard
 	return cfg

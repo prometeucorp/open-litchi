@@ -31,8 +31,10 @@ const (
 	defaultProfile            = "litchi-isolated"
 	defaultHeartbeatInterval  = 15 * time.Second
 	defaultWaitReadyTimeout   = 2 * time.Minute
-	defaultSetupTimeout       = 5 * time.Minute
-	defaultResumeTimeout      = 4 * time.Minute
+	defaultSetupTimeout       = 15 * time.Minute
+	defaultResumeTimeout      = 6 * time.Minute
+	defaultSnapshotTimeout    = 20 * time.Minute
+	pendingStatusTTL          = 1 * time.Hour
 )
 
 // VMForwarderFunc handles an upstream JSON-RPC call initiated by a VM Agent for envID.
@@ -79,14 +81,14 @@ type Daemon struct {
 	envsMu sync.RWMutex
 	envs   map[string]*activeEnv
 
-	extMu                  sync.RWMutex
-	autonomousSupported    bool
-	extServerRPC           map[string]protocol.RPCHandler
-	extVMForwarders        map[string]VMForwarderFunc
-	extVMStreamHandlers    map[protocol.StreamKind]VMStreamHandlerFunc
-	beforeHibernateHooks   []EnvLifecycleHook
-	beforeStopHooks        []EnvLifecycleHook
-	beforeDestroyHooks     []EnvLifecycleHook
+	extMu                sync.RWMutex
+	autonomousSupported  bool
+	extServerRPC         map[string]protocol.RPCHandler
+	extVMForwarders      map[string]VMForwarderFunc
+	extVMStreamHandlers  map[protocol.StreamKind]VMStreamHandlerFunc
+	beforeHibernateHooks []EnvLifecycleHook
+	beforeStopHooks      []EnvLifecycleHook
+	beforeDestroyHooks   []EnvLifecycleHook
 
 	baseImgMu        sync.Mutex
 	baseImgCheckedAt time.Time
@@ -97,6 +99,24 @@ type Daemon struct {
 	selfUpdating    bool
 	baseImgUpdating bool
 	baseImgProgress baseImageProgressState
+
+	pendingMu        sync.Mutex
+	pendingSnapshots map[string]*pendingSnapshotStatus
+	pendingEnvStates map[string]*pendingEnvState
+}
+
+type pendingSnapshotStatus struct {
+	notif     protocol.SnapshotStatusNotification
+	seq       uint64
+	updatedAt time.Time
+	delivered bool
+}
+
+type pendingEnvState struct {
+	notif     protocol.EnvStateNotification
+	seq       uint64
+	updatedAt time.Time
+	delivered bool
 }
 
 type baseImageProgressState struct {
@@ -210,6 +230,8 @@ func New(cfg Config) *Daemon {
 		extServerRPC:        make(map[string]protocol.RPCHandler),
 		extVMForwarders:     make(map[string]VMForwarderFunc),
 		extVMStreamHandlers: make(map[protocol.StreamKind]VMStreamHandlerFunc),
+		pendingSnapshots:    make(map[string]*pendingSnapshotStatus),
+		pendingEnvStates:    make(map[string]*pendingEnvState),
 	}
 }
 
@@ -608,6 +630,7 @@ func (d *Daemon) ServeConn(ctx context.Context, conn io.ReadWriteCloser) (regist
 		d.cfg.NodeID, d.cfg.NodeName, caps.Driver, caps.AutonomousSupported, len(managed), caps.ActiveEnvironments)
 
 	go d.acceptServerStreams(ctx, srvMux)
+	go d.replayPendingStatuses(ctx)
 
 	ticker := time.NewTicker(d.cfg.HeartbeatInterval)
 	defer ticker.Stop()
@@ -975,6 +998,17 @@ func (d *Daemon) handleEnvCreate(ctx context.Context, rawParams json.RawMessage)
 	opCtx, opCancel := context.WithTimeout(d.runContext(), defaultSetupTimeout+defaultWaitReadyTimeout)
 	defer opCancel()
 
+	failCreate := func(err error, redactTokens ...string) (any, error) {
+		redacted := sanitize.RedactError(err, redactTokens...)
+		d.notifyEnvState(protocol.EnvStateNotification{
+			EnvID:        params.EnvID,
+			State:        protocol.EnvStateError,
+			Reason:       redacted.Error(),
+			InstanceName: instanceName,
+		})
+		return nil, redacted
+	}
+
 	spec := sandbox.CreateSpec{
 		EnvID:       params.EnvID,
 		Name:        instanceName,
@@ -996,16 +1030,16 @@ func (d *Daemon) handleEnvCreate(ctx context.Context, rawParams json.RawMessage)
 	if snapSource := strings.TrimSpace(params.SnapshotSourceName); snapSource != "" {
 		snapper, ok := d.cfg.Driver.(sandbox.Snapshotter)
 		if !ok {
-			return nil, fmt.Errorf("create sandbox %s from snapshot %s: %w", instanceName, snapSource, sandbox.ErrUnsupported)
+			return failCreate(fmt.Errorf("create sandbox %s from snapshot %s: %w", instanceName, snapSource, sandbox.ErrUnsupported))
 		}
 		ref, err = snapper.CreateFromSnapshot(opCtx, spec, snapSource)
 		if err != nil {
-			return nil, fmt.Errorf("create sandbox %s from snapshot %s: %w", instanceName, snapSource, err)
+			return failCreate(fmt.Errorf("create sandbox %s from snapshot %s: %w", instanceName, snapSource, err))
 		}
 	} else {
 		ref, err = d.cfg.Driver.Create(opCtx, spec)
 		if err != nil {
-			return nil, fmt.Errorf("create sandbox %s: %w", instanceName, err)
+			return failCreate(fmt.Errorf("create sandbox %s: %w", instanceName, err))
 		}
 	}
 	if ref.Name == "" {
@@ -1029,12 +1063,12 @@ func (d *Daemon) handleEnvCreate(ctx context.Context, rawParams json.RawMessage)
 
 	if err := d.cfg.Driver.Start(opCtx, ref); err != nil {
 		cleanupOnError()
-		return nil, fmt.Errorf("start sandbox %s: %w", ref.Name, err)
+		return failCreate(fmt.Errorf("start sandbox %s: %w", ref.Name, err))
 	}
 
 	if err := d.cfg.Driver.WaitReady(opCtx, ref, defaultWaitReadyTimeout); err != nil {
 		cleanupOnError()
-		return nil, fmt.Errorf("wait sandbox ready %s: %w", ref.Name, err)
+		return failCreate(fmt.Errorf("wait sandbox ready %s: %w", ref.Name, err))
 	}
 
 	// The bridge context must live for the entire environment lifetime, independent
@@ -1044,7 +1078,7 @@ func (d *Daemon) handleEnvCreate(ctx context.Context, rawParams json.RawMessage)
 	if err != nil {
 		envCancel()
 		cleanupOnError()
-		return nil, fmt.Errorf("open vm bridge %s: %w", ref.Name, err)
+		return failCreate(fmt.Errorf("open vm bridge %s: %w", ref.Name, err))
 	}
 
 	vmMux, err := yamux.Client(bridgeConn, protocol.YamuxConfig())
@@ -1052,7 +1086,7 @@ func (d *Daemon) handleEnvCreate(ctx context.Context, rawParams json.RawMessage)
 		_ = bridgeConn.Close()
 		envCancel()
 		cleanupOnError()
-		return nil, fmt.Errorf("create vm yamux %s: %w", ref.Name, err)
+		return failCreate(fmt.Errorf("create vm yamux %s: %w", ref.Name, err))
 	}
 
 	rpcStream, err := vmMux.Open()
@@ -1061,7 +1095,7 @@ func (d *Daemon) handleEnvCreate(ctx context.Context, rawParams json.RawMessage)
 		_ = bridgeConn.Close()
 		envCancel()
 		cleanupOnError()
-		return nil, fmt.Errorf("open vm rpc stream %s: %w", ref.Name, err)
+		return failCreate(fmt.Errorf("open vm rpc stream %s: %w", ref.Name, err))
 	}
 	if err := protocol.WriteStreamHeader(rpcStream, protocol.StreamHeader{
 		Kind:  protocol.StreamRPC,
@@ -1072,7 +1106,7 @@ func (d *Daemon) handleEnvCreate(ctx context.Context, rawParams json.RawMessage)
 		_ = bridgeConn.Close()
 		envCancel()
 		cleanupOnError()
-		return nil, fmt.Errorf("write vm rpc header %s: %w", ref.Name, err)
+		return failCreate(fmt.Errorf("write vm rpc header %s: %w", ref.Name, err))
 	}
 
 	vmRPC := protocol.NewRPCConn(rpcStream)
@@ -1098,7 +1132,7 @@ func (d *Daemon) handleEnvCreate(ctx context.Context, rawParams json.RawMessage)
 	healthCancel()
 	if err != nil {
 		cleanupOnError()
-		return nil, fmt.Errorf("vm.health %s: %w", ref.Name, err)
+		return failCreate(fmt.Errorf("vm.health %s: %w", ref.Name, err))
 	}
 
 	gitToken := d.resolveGitToken(opCtx, params.GitToken)
@@ -1124,7 +1158,7 @@ func (d *Daemon) handleEnvCreate(ctx context.Context, rawParams json.RawMessage)
 	setupCancel()
 	if err != nil {
 		cleanupOnError()
-		return nil, fmt.Errorf("vm.setup %s: %w", ref.Name, sanitize.RedactError(err, gitToken))
+		return failCreate(fmt.Errorf("vm.setup %s: %w", ref.Name, err), gitToken)
 	}
 
 	// NOTE: Layer 1 node.env.create NEVER invokes vm.agent.start.
@@ -1233,13 +1267,133 @@ func (d *Daemon) registerVMForwarders(env *activeEnv, vmRPC *protocol.RPCConn) {
 }
 
 func (d *Daemon) notifyEnvState(notif protocol.EnvStateNotification) {
+	var seq uint64
+	if notif.EnvID != "" {
+		d.pendingMu.Lock()
+		if d.pendingEnvStates == nil {
+			d.pendingEnvStates = make(map[string]*pendingEnvState)
+		}
+		if cur, ok := d.pendingEnvStates[notif.EnvID]; ok {
+			seq = cur.seq + 1
+		} else {
+			seq = 1
+		}
+		d.pendingEnvStates[notif.EnvID] = &pendingEnvState{
+			notif:     notif,
+			seq:       seq,
+			updatedAt: time.Now().UTC(),
+			delivered: false,
+		}
+		d.pendingMu.Unlock()
+	}
+
 	srvRPC := d.getServerRPC()
 	if srvRPC == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(d.runContext(), 10*time.Second)
 	defer cancel()
-	_ = srvRPC.Call(ctx, protocol.RPCServerEnvState, notif, nil)
+	if err := srvRPC.Call(ctx, protocol.RPCServerEnvState, notif, nil); err == nil && notif.EnvID != "" {
+		d.pendingMu.Lock()
+		if cur, ok := d.pendingEnvStates[notif.EnvID]; ok && cur.seq == seq {
+			cur.delivered = true
+		}
+		d.pendingMu.Unlock()
+	}
+}
+
+func (d *Daemon) notifySnapshotStatus(notif protocol.SnapshotStatusNotification) {
+	var seq uint64
+	if notif.SnapshotID != "" {
+		d.pendingMu.Lock()
+		if d.pendingSnapshots == nil {
+			d.pendingSnapshots = make(map[string]*pendingSnapshotStatus)
+		}
+		if cur, ok := d.pendingSnapshots[notif.SnapshotID]; ok {
+			seq = cur.seq + 1
+		} else {
+			seq = 1
+		}
+		d.pendingSnapshots[notif.SnapshotID] = &pendingSnapshotStatus{
+			notif:     notif,
+			seq:       seq,
+			updatedAt: time.Now().UTC(),
+			delivered: false,
+		}
+		d.pendingMu.Unlock()
+	}
+
+	srvRPC := d.getServerRPC()
+	if srvRPC == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(d.runContext(), 10*time.Second)
+	defer cancel()
+	if err := srvRPC.Call(ctx, protocol.RPCServerSnapshotStatus, notif, nil); err == nil && notif.SnapshotID != "" {
+		d.pendingMu.Lock()
+		if cur, ok := d.pendingSnapshots[notif.SnapshotID]; ok && cur.seq == seq {
+			cur.delivered = true
+		}
+		d.pendingMu.Unlock()
+	}
+}
+
+func (d *Daemon) replayPendingStatuses(ctx context.Context) {
+	cutoff := time.Now().UTC().Add(-pendingStatusTTL)
+	var snaps []pendingSnapshotStatus
+	var envs []pendingEnvState
+
+	d.pendingMu.Lock()
+	for id, st := range d.pendingSnapshots {
+		if st.updatedAt.Before(cutoff) {
+			delete(d.pendingSnapshots, id)
+			continue
+		}
+		if !st.delivered && (st.notif.Status == "ready" || st.notif.Status == "failed") {
+			snaps = append(snaps, *st)
+		}
+	}
+	for id, st := range d.pendingEnvStates {
+		if st.updatedAt.Before(cutoff) {
+			delete(d.pendingEnvStates, id)
+			continue
+		}
+		if !st.delivered {
+			envs = append(envs, *st)
+		}
+	}
+	d.pendingMu.Unlock()
+
+	srvRPC := d.getServerRPC()
+	if srvRPC == nil {
+		return
+	}
+
+	for _, st := range snaps {
+		callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := srvRPC.Call(callCtx, protocol.RPCServerSnapshotStatus, st.notif, nil)
+		cancel()
+		if err == nil {
+			d.pendingMu.Lock()
+			if cur, ok := d.pendingSnapshots[st.notif.SnapshotID]; ok && cur.seq == st.seq {
+				cur.delivered = true
+			}
+			d.pendingMu.Unlock()
+		}
+	}
+
+	for _, st := range envs {
+		callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := srvRPC.Call(callCtx, protocol.RPCServerEnvState, st.notif, nil)
+		cancel()
+		if err == nil {
+			d.pendingMu.Lock()
+			if cur, ok := d.pendingEnvStates[st.notif.EnvID]; ok && cur.seq == st.seq {
+				cur.delivered = true
+			}
+			d.pendingMu.Unlock()
+		}
+	}
 }
 
 func (d *Daemon) watchEnvRPC(env *activeEnv) {
@@ -1735,8 +1889,20 @@ func (d *Daemon) handleSnapshotBuild(ctx context.Context, rawParams json.RawMess
 	tplName := fmt.Sprintf("litchi-tpl-%s-%s", projSlug, snapShort)
 	snapName := "snap-" + snapShort
 
-	opCtx, opCancel := context.WithTimeout(d.runContext(), 15*time.Minute)
+	opCtx, opCancel := context.WithTimeout(d.runContext(), defaultSnapshotTimeout)
 	defer opCancel()
+
+	failSnapshot := func(err error) (any, error) {
+		if params.SnapshotID != "" {
+			d.notifySnapshotStatus(protocol.SnapshotStatusNotification{
+				SnapshotID:   params.SnapshotID,
+				ProjectID:    params.ProjectID,
+				Status:       "failed",
+				ErrorMessage: sanitize.RedactToken(err.Error(), params.GitToken),
+			})
+		}
+		return nil, err
+	}
 
 	spec := sandbox.CreateSpec{
 		Name:        tplName,
@@ -1754,7 +1920,7 @@ func (d *Daemon) handleSnapshotBuild(ctx context.Context, rawParams json.RawMess
 	}
 	tplRef, err := d.cfg.Driver.Create(opCtx, spec)
 	if err != nil {
-		return nil, fmt.Errorf("create template sandbox %s: %w", tplName, err)
+		return failSnapshot(fmt.Errorf("create template sandbox %s: %w", tplName, err))
 	}
 	if tplRef.Name == "" {
 		tplRef.Name = tplName
@@ -1772,11 +1938,11 @@ func (d *Daemon) handleSnapshotBuild(ctx context.Context, rawParams json.RawMess
 
 	if err := d.cfg.Driver.Start(opCtx, tplRef); err != nil {
 		cleanupTemplate()
-		return nil, fmt.Errorf("start template sandbox %s: %w", tplName, err)
+		return failSnapshot(fmt.Errorf("start template sandbox %s: %w", tplName, err))
 	}
 	if err := d.cfg.Driver.WaitReady(opCtx, tplRef, defaultWaitReadyTimeout); err != nil {
 		cleanupTemplate()
-		return nil, fmt.Errorf("wait template sandbox ready %s: %w", tplName, err)
+		return failSnapshot(fmt.Errorf("wait template sandbox ready %s: %w", tplName, err))
 	}
 
 	bridgeCtx, bridgeCancel := context.WithCancel(opCtx)
@@ -1784,14 +1950,14 @@ func (d *Daemon) handleSnapshotBuild(ctx context.Context, rawParams json.RawMess
 	if err != nil {
 		bridgeCancel()
 		cleanupTemplate()
-		return nil, fmt.Errorf("open template bridge %s: %w", tplName, err)
+		return failSnapshot(fmt.Errorf("open template bridge %s: %w", tplName, err))
 	}
 	vmMux, err := yamux.Client(bridgeConn, protocol.YamuxConfig())
 	if err != nil {
 		_ = bridgeConn.Close()
 		bridgeCancel()
 		cleanupTemplate()
-		return nil, fmt.Errorf("create template yamux %s: %w", tplName, err)
+		return failSnapshot(fmt.Errorf("create template yamux %s: %w", tplName, err))
 	}
 	rpcStream, err := vmMux.Open()
 	if err != nil {
@@ -1799,7 +1965,7 @@ func (d *Daemon) handleSnapshotBuild(ctx context.Context, rawParams json.RawMess
 		_ = bridgeConn.Close()
 		bridgeCancel()
 		cleanupTemplate()
-		return nil, fmt.Errorf("open template rpc stream %s: %w", tplName, err)
+		return failSnapshot(fmt.Errorf("open template rpc stream %s: %w", tplName, err))
 	}
 	if err := protocol.WriteStreamHeader(rpcStream, protocol.StreamHeader{Kind: protocol.StreamRPC}); err != nil {
 		_ = rpcStream.Close()
@@ -1807,7 +1973,7 @@ func (d *Daemon) handleSnapshotBuild(ctx context.Context, rawParams json.RawMess
 		_ = bridgeConn.Close()
 		bridgeCancel()
 		cleanupTemplate()
-		return nil, fmt.Errorf("write template rpc header %s: %w", tplName, err)
+		return failSnapshot(fmt.Errorf("write template rpc header %s: %w", tplName, err))
 	}
 
 	vmRPC := protocol.NewRPCConn(rpcStream)
@@ -1826,7 +1992,7 @@ func (d *Daemon) handleSnapshotBuild(ctx context.Context, rawParams json.RawMess
 		healthCancel()
 		closeBridge()
 		cleanupTemplate()
-		return nil, fmt.Errorf("template vm.health %s: %w", tplName, err)
+		return failSnapshot(fmt.Errorf("template vm.health %s: %w", tplName, err))
 	}
 	healthCancel()
 
@@ -1844,7 +2010,7 @@ func (d *Daemon) handleSnapshotBuild(ctx context.Context, rawParams json.RawMess
 	}, &buildRes); err != nil {
 		closeBridge()
 		cleanupTemplate()
-		return nil, fmt.Errorf("template vm.snapshot.build_steps %s: %w", tplName, sanitize.RedactError(err, gitToken))
+		return failSnapshot(fmt.Errorf("template vm.snapshot.build_steps %s: %w", tplName, sanitize.RedactError(err, gitToken)))
 	}
 
 	closeBridge()
@@ -1855,7 +2021,7 @@ func (d *Daemon) handleSnapshotBuild(ctx context.Context, rawParams json.RawMess
 		if fErr := d.cfg.Driver.Stop(stopCtx, tplRef, true); fErr != nil {
 			stopCancel()
 			cleanupTemplate()
-			return nil, fmt.Errorf("stop template sandbox %s: %w", tplName, fErr)
+			return failSnapshot(fmt.Errorf("stop template sandbox %s: %w", tplName, fErr))
 		}
 	}
 	stopCancel()
@@ -1863,17 +2029,30 @@ func (d *Daemon) handleSnapshotBuild(ctx context.Context, rawParams json.RawMess
 	snapRef, err := snapper.CreateSnapshot(opCtx, tplRef, snapName)
 	if err != nil {
 		cleanupTemplate()
-		return nil, fmt.Errorf("create snapshot %s/%s: %w", tplName, snapName, err)
+		return failSnapshot(fmt.Errorf("create snapshot %s/%s: %w", tplName, snapName, err))
 	}
 
 	d.logger.Printf("built golden snapshot %s (commit=%s repos=%d)", snapRef.Ref, buildRes.BaseCommitSHA, len(buildRes.RepoCommits))
-	return &protocol.SnapshotBuildResult{
+	res := &protocol.SnapshotBuildResult{
 		DriverSnapshotRef: snapRef.Ref,
 		IncusSourceName:   snapRef.Ref,
 		BaseCommitSHA:     buildRes.BaseCommitSHA,
 		RepoCommits:       buildRes.RepoCommits,
 		SizeBytes:         snapRef.SizeBytes,
-	}, nil
+	}
+	if params.SnapshotID != "" {
+		d.notifySnapshotStatus(protocol.SnapshotStatusNotification{
+			SnapshotID:        params.SnapshotID,
+			ProjectID:         params.ProjectID,
+			Status:            "ready",
+			DriverSnapshotRef: res.DriverSnapshotRef,
+			IncusSourceName:   res.IncusSourceName,
+			BaseCommitSHA:     res.BaseCommitSHA,
+			RepoCommits:       res.RepoCommits,
+			SizeBytes:         res.SizeBytes,
+		})
+	}
+	return res, nil
 }
 
 func (d *Daemon) handleSnapshotDelete(ctx context.Context, rawParams json.RawMessage) (any, error) {

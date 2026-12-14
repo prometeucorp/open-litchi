@@ -22,8 +22,8 @@ import (
 )
 
 const (
-	envCreateTimeout            = 10 * time.Minute
-	envResumeTimeout            = 5 * time.Minute
+	envCreateTimeout            = 15 * time.Minute
+	envResumeTimeout            = 6 * time.Minute
 	envServicesWait             = 5 * time.Second
 	maxEphemeralRuntimeFiles    = 16
 	maxEphemeralRuntimeFileSize = 64 * 1024 // 64 KiB
@@ -228,6 +228,8 @@ func (h *Hub) handleCreateEnvironment(w http.ResponseWriter, r *http.Request) {
 	status := http.StatusCreated
 	if reused {
 		status = http.StatusOK
+	} else if !req.WaitReady && resp.State == protocol.EnvStateCreating {
+		status = http.StatusAccepted
 	}
 	WriteJSON(w, status, resp)
 }
@@ -760,24 +762,31 @@ func (h *Hub) handleEnvironmentSSHKeys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	callCtx, cancel := context.WithTimeout(r.Context(), nodeCallTimeout)
+	res, err := h.syncEnvironmentSSHKeys(r.Context(), env, keys, req.Replace)
+	if err != nil {
+		WriteNodeRPCError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusOK, res)
+}
+
+func (h *Hub) syncEnvironmentSSHKeys(ctx context.Context, env *store.Environment, keys []string, replace bool) (*protocol.EnvSSHKeysResult, error) {
+	callCtx, cancel := context.WithTimeout(ctx, nodeCallTimeout)
 	defer cancel()
 
 	var res protocol.EnvSSHKeysResult
 	if err := h.nodeHub.CallNode(callCtx, env.NodeID, protocol.RPCNodeEnvSSHKeys, protocol.EnvSSHKeysParams{
 		EnvID:          env.ID,
 		AuthorizedKeys: keys,
-		Replace:        req.Replace,
+		Replace:        replace,
 	}, &res); err != nil {
-		WriteNodeRPCError(w, err)
-		return
+		return nil, err
 	}
 
 	fp := sshKeyFingerprint(keys[0])
-	_ = h.store.UpdateEnvironmentSSH(r.Context(), env.ID, fp, res.SSHHostPublicKey)
+	_ = h.store.UpdateEnvironmentSSH(ctx, env.ID, fp, res.SSHHostPublicKey)
 	h.TouchEnvironmentActivity(env.ID)
-
-	WriteJSON(w, http.StatusOK, res)
+	return &res, nil
 }
 
 func (h *Hub) handleAcquireEnvironmentLease(w http.ResponseWriter, r *http.Request) {
@@ -937,6 +946,17 @@ func (h *Hub) CreateEnvironment(ctx context.Context, req CreateEnvironmentReques
 					return nil, true, rErr
 				}
 				return resumed, true, nil
+			}
+			// Idempotent retry against an already-running environment: append any newly
+			// supplied client SSH public keys so fresh ephemeral keypairs authenticate immediately.
+			if existing.State == protocol.EnvStateRunning && existing.NodeID != "" {
+				if keys := cleanSSHPublicKeys(req.SSHPublicKeys); len(keys) > 0 {
+					if _, sErr := h.syncEnvironmentSSHKeys(ctx, existing, keys, false); sErr != nil {
+						log.Printf("[hub] idempotent ssh key sync for running env %s failed: %v", existing.ID, sErr)
+					} else if reloaded, gErr := h.store.GetEnvironment(ctx, existing.ID); gErr == nil && reloaded != nil {
+						existing = reloaded
+					}
+				}
 			}
 			resp := h.buildEnvironmentResponse(ctx, existing, nil)
 			return &resp, true, nil
@@ -1248,12 +1268,47 @@ func (h *Hub) CreateEnvironment(ctx context.Context, req CreateEnvironmentReques
 	return &initialResp, false, nil
 }
 
+func (h *Hub) registerEnvProvisionWatcher(envID string) (<-chan protocol.EnvStateNotification, func()) {
+	ch := make(chan protocol.EnvStateNotification, 1)
+	h.watchMu.Lock()
+	if h.envWatchers == nil {
+		h.envWatchers = make(map[string]chan protocol.EnvStateNotification)
+	}
+	h.envWatchers[envID] = ch
+	h.watchMu.Unlock()
+	return ch, func() {
+		h.watchMu.Lock()
+		if cur, ok := h.envWatchers[envID]; ok && cur == ch {
+			delete(h.envWatchers, envID)
+		}
+		h.watchMu.Unlock()
+	}
+}
+
+func (h *Hub) notifyEnvProvisionWatcher(envID string, notif protocol.EnvStateNotification) {
+	if notif.State != protocol.EnvStateRunning && notif.State != protocol.EnvStateError {
+		return
+	}
+	h.watchMu.Lock()
+	ch := h.envWatchers[envID]
+	h.watchMu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- notif:
+		default:
+		}
+	}
+}
+
 func (h *Hub) provisionEnvironment(ctx context.Context, nodeID string, params protocol.EnvCreateParams) error {
 	unlock := h.lockEnv(params.EnvID)
 	defer unlock()
 
 	callCtx, cancel := context.WithTimeout(ctx, envCreateTimeout)
 	defer cancel()
+
+	watchCh, cleanupWatch := h.registerEnvProvisionWatcher(params.EnvID)
+	defer cleanupWatch()
 
 	var res protocol.EnvCreateResult
 	err := h.nodeHub.CallNode(callCtx, nodeID, protocol.RPCNodeEnvCreate, params, &res)
@@ -1262,6 +1317,36 @@ func (h *Hub) provisionEnvironment(ctx context.Context, nodeID string, params pr
 	defer bgCancel()
 
 	if err != nil {
+		if isTransportDisconnectErr(err) && callCtx.Err() == nil {
+			log.Printf("[hub] environment %s lost RPC channel to node %s (%v); awaiting async state completion", params.EnvID, nodeID, err)
+			select {
+			case notif := <-watchCh:
+				if notif.State == protocol.EnvStateRunning {
+					h.TouchEnvironmentActivity(params.EnvID)
+					return nil
+				}
+				if notif.Reason != "" {
+					return errors.New(notif.Reason)
+				}
+				return errors.New("environment provisioning failed on node")
+			case <-callCtx.Done():
+				if cur, gErr := h.store.GetEnvironment(bgCtx, params.EnvID); gErr == nil && cur != nil {
+					if cur.State == protocol.EnvStateRunning {
+						return nil
+					}
+					if cur.State == protocol.EnvStateError && cur.ErrorMessage != "" {
+						return errors.New(cur.ErrorMessage)
+					}
+				}
+				err = callCtx.Err()
+			}
+		}
+
+		// If an async server.env.state notification already moved the env to running, honor it.
+		if cur, gErr := h.store.GetEnvironment(bgCtx, params.EnvID); gErr == nil && cur != nil && cur.State == protocol.EnvStateRunning {
+			return nil
+		}
+
 		redacted := sanitize.RedactTokens(err.Error(), collectRedactionTokens(params.GitToken, params.Env, params.RuntimeFiles, params.EphemeralRuntimeFiles)...)
 		log.Printf("[hub] environment %s provisioning failed on node %s: %s", params.EnvID, nodeID, redacted)
 		_ = h.store.UpdateEnvironmentState(bgCtx, params.EnvID, protocol.EnvStateError, redacted, "", "")
@@ -1919,9 +2004,9 @@ func buildOrcaRecipeSnippet(projectRef string) string {
       - LITCHI_*
       - SSH_AUTH_SOCK
     timeoutSeconds:
-      create: 300
+      create: 900
       suspend: 60
-      resume: 180
+      resume: 360
       destroy: 60
 `, projectRef)
 }

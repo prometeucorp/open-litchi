@@ -60,6 +60,7 @@ type NodeHub struct {
 	enrichEnv        func(ctx context.Context, env *store.Environment) *EnvironmentResponse
 	enrichPreview    func(env *store.Environment, prev store.EnvironmentPreview) PreviewResponse
 	onEnvStateChange func(ctx context.Context, env *store.Environment, prevState, nextState protocol.EnvState, reason string)
+	onSnapshotStatus func(ctx context.Context, nodeID string, notif protocol.SnapshotStatusNotification)
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -338,6 +339,19 @@ func (h *NodeHub) HandleNodeWS(w http.ResponseWriter, r *http.Request) {
 	rpc.Handle(protocol.RPCServerEnvState, h.handleEnvStateRPC)
 	rpc.Handle(protocol.RPCServerEnvLog, h.handleEnvLogRPC)
 	rpc.Handle(protocol.RPCServerEnvPreview, h.handleEnvPreviewRPC)
+	rpc.Handle(protocol.RPCServerSnapshotStatus, func(ctx context.Context, params json.RawMessage) (any, error) {
+		var p protocol.SnapshotStatusNotification
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, &protocol.RPCError{Code: -32602, Message: fmt.Sprintf("invalid snapshot status params: %v", err)}
+		}
+		if strings.TrimSpace(p.SnapshotID) == "" {
+			return nil, &protocol.RPCError{Code: -32602, Message: "snapshot_id is required"}
+		}
+		if h.onSnapshotStatus != nil {
+			h.onSnapshotStatus(ctx, getBoundNodeID(), p)
+		}
+		return map[string]bool{"ok": true}, nil
+	})
 
 	// Attach any registered Layer 2 RPC handlers.
 	h.mu.RLock()

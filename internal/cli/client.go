@@ -17,10 +17,10 @@ import (
 )
 
 const (
-	defaultHTTPTimeout    = 5 * time.Minute
-	defaultPollInterval   = 1500 * time.Millisecond
-	maxAPIErrorBodyBytes  = 64 * 1024
-	wsReadLimitBytes      = 16 << 20 // 16 MiB matching control plane /tcp
+	defaultHTTPTimeout   = 15 * time.Minute
+	defaultPollInterval  = 1500 * time.Millisecond
+	maxAPIErrorBodyBytes = 64 * 1024
+	wsReadLimitBytes     = 16 << 20 // 16 MiB matching control plane /tcp
 )
 
 // Client talks strictly to Open Litchi v2 REST & WebSocket APIs.

@@ -128,7 +128,9 @@ func (f *fakeL1Driver) Inspect(_ context.Context, ref sandbox.InstanceRef) (sand
 	}
 	return sandbox.InstanceStatus{Ref: ref, State: "missing"}, nil
 }
-func (f *fakeL1Driver) WaitReady(context.Context, sandbox.InstanceRef, time.Duration) error { return nil }
+func (f *fakeL1Driver) WaitReady(context.Context, sandbox.InstanceRef, time.Duration) error {
+	return nil
+}
 func (f *fakeL1Driver) ListManaged(context.Context) ([]sandbox.InstanceStatus, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -462,5 +464,80 @@ func TestMultiRepoSnapshotBuildAndDeleteAndLegacyReconcile(t *testing.T) {
 	}
 	if _, ok := d.GetEnvRPC("legacy-sess-99"); !ok {
 		t.Fatal("expected legacy v0.2.0 session_id reconciled into active env map")
+	}
+}
+
+func TestNodeReplaysPendingSnapshotAndEnvStatusesOnReconnect(t *testing.T) {
+	drv := newFakeL1Driver()
+	d := New(Config{
+		NodeID:   "replay-node",
+		NodeName: "Replay Node",
+		Driver:   drv,
+	})
+	t.Cleanup(d.closeAllEnvBridges)
+
+	// Emit snapshot ready + env running while disconnected from control plane (srvRPC == nil).
+	d.notifySnapshotStatus(protocol.SnapshotStatusNotification{
+		SnapshotID:        "snap-offline-1",
+		ProjectID:         "proj-1",
+		Status:            "ready",
+		DriverSnapshotRef: "litchi-tpl-proj/snap-offline-1",
+		BaseCommitSHA:     "deadbeef",
+	})
+	d.notifyEnvState(protocol.EnvStateNotification{
+		EnvID:            "env-offline-1",
+		State:            protocol.EnvStateRunning,
+		Reason:           "ready",
+		InstanceName:     "litchi-env-offline-1",
+		SSHHostPublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey111111111111111111111111111111",
+	})
+
+	// Simulate reconnect by attaching an in-memory server RPC peer.
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+
+	srvRPC := protocol.NewRPCConn(c2)
+	var snapCount, envCount int
+	var mu sync.Mutex
+	srvRPC.Handle(protocol.RPCServerSnapshotStatus, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		var p protocol.SnapshotStatusNotification
+		_ = json.Unmarshal(raw, &p)
+		mu.Lock()
+		if p.SnapshotID == "snap-offline-1" && p.Status == "ready" {
+			snapCount++
+		}
+		mu.Unlock()
+		return map[string]bool{"ok": true}, nil
+	})
+	srvRPC.Handle(protocol.RPCServerEnvState, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		var p protocol.EnvStateNotification
+		_ = json.Unmarshal(raw, &p)
+		mu.Lock()
+		if p.EnvID == "env-offline-1" && p.State == protocol.EnvStateRunning {
+			envCount++
+		}
+		mu.Unlock()
+		return map[string]bool{"ok": true}, nil
+	})
+	go func() { _ = srvRPC.Serve() }()
+	defer srvRPC.Close()
+
+	nodeRPC := protocol.NewRPCConn(c1)
+	go func() { _ = nodeRPC.Serve() }()
+	defer nodeRPC.Close()
+
+	d.setServerConn(nil, nodeRPC)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// First replay delivers both; second replay must be a no-op (delivered == true).
+	d.replayPendingStatuses(ctx)
+	d.replayPendingStatuses(ctx)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if snapCount != 1 || envCount != 1 {
+		t.Fatalf("expected exactly 1 snapshot replay and 1 env replay, got snap=%d env=%d", snapCount, envCount)
 	}
 }

@@ -222,9 +222,9 @@ func buildOrcaRecipeNode(recipeID, recipeName string) *yaml.Node {
 		Kind: yaml.MappingNode,
 		Tag:  "!!map",
 		Content: []*yaml.Node{
-			yamlScalar("create"), yamlInt("300"),
+			yamlScalar("create"), yamlInt("900"),
 			yamlScalar("suspend"), yamlInt("60"),
-			yamlScalar("resume"), yamlInt("180"),
+			yamlScalar("resume"), yamlInt("360"),
 			yamlScalar("destroy"), yamlInt("60"),
 		},
 	}

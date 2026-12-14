@@ -640,3 +640,219 @@ repos:
 		t.Fatalf("expected [REDACTED] placeholder in resume error, got %q", errBody.Error)
 	}
 }
+
+func TestSnapshotBuildSurvivesTransientTunnelDisconnect(t *testing.T) {
+	env := newTestHub(t, nil)
+	fn1 := env.connectFakeNode("node-snap-1", "Snap Node", []string{"homelab"}, protocol.NodeCapabilities{
+		Driver:            "incus",
+		Provider:          "incus",
+		ProviderKind:      "self_hosted",
+		SupportsSnapshots: true,
+		SupportsHibernate: true,
+		SupportedTypes:    []string{"vm"},
+		CPUCores:          4,
+		MemoryFreeMB:      8192,
+	}, "")
+
+	// Create a project first.
+	pResp := env.doJSON(http.MethodPost, "/api/v1/projects", map[string]any{
+		"name":     "Capim",
+		"slug":     "capim",
+		"repo_url": "https://github.com/acme/capim.git",
+	}, nil)
+	if pResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create project status=%d", pResp.StatusCode)
+	}
+	var proj store.Project
+	decodeRespJSON(t, pResp, &proj)
+
+	buildStarted := make(chan protocol.SnapshotBuildParams, 1)
+	fn1.rpc.Handle(protocol.RPCNodeSnapshotBuild, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		var p protocol.SnapshotBuildParams
+		_ = json.Unmarshal(raw, &p)
+		buildStarted <- p
+		// Simulate transient Tailscale/yamux drop while build keeps running on node.
+		go func() {
+			time.Sleep(30 * time.Millisecond)
+			fn1.close()
+		}()
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+
+	sResp := env.doJSON(http.MethodPost, "/api/v1/projects/"+proj.ID+"/snapshots/build", map[string]any{}, nil)
+	if sResp.StatusCode != http.StatusCreated {
+		t.Fatalf("trigger snapshot build status=%d", sResp.StatusCode)
+	}
+	var snap SnapshotResponse
+	decodeRespJSON(t, sResp, &snap)
+
+	select {
+	case got := <-buildStarted:
+		if got.SnapshotID != snap.ID {
+			t.Fatalf("expected snapshot_id %s, got %s", snap.ID, got.SnapshotID)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for node.snapshot.build RPC")
+	}
+
+	// Give the disconnect a moment to settle; snapshot MUST stay "building", NOT "failed".
+	time.Sleep(150 * time.Millisecond)
+	mid, err := env.store.GetSnapshot(context.Background(), snap.ID)
+	if err != nil {
+		t.Fatalf("get snapshot mid-build: %v", err)
+	}
+	if mid.Status != "building" {
+		t.Fatalf("expected snapshot to stay building across transient tunnel drop, got %q (err=%q)", mid.Status, mid.ErrorMessage)
+	}
+
+	// Node reconnects and replays async server.snapshot.status -> ready.
+	fn2 := env.connectFakeNode("node-snap-1", "Snap Node", []string{"homelab"}, protocol.NodeCapabilities{
+		Driver:            "incus",
+		Provider:          "incus",
+		ProviderKind:      "self_hosted",
+		SupportsSnapshots: true,
+		SupportsHibernate: true,
+		SupportedTypes:    []string{"vm"},
+		CPUCores:          4,
+		MemoryFreeMB:      8192,
+	}, "")
+	callCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := fn2.rpc.Call(callCtx, protocol.RPCServerSnapshotStatus, protocol.SnapshotStatusNotification{
+		SnapshotID:        snap.ID,
+		ProjectID:         proj.ID,
+		Status:            "ready",
+		DriverSnapshotRef: "litchi-tpl-capim/snap-1",
+		BaseCommitSHA:     "abc123456789",
+		RepoCommits:       map[string]string{"capim-backend": "abc123456789", "capim-containers": "def987654321"},
+		SizeBytes:         2048,
+	}, nil); err != nil {
+		t.Fatalf("server.snapshot.status call failed: %v", err)
+	}
+
+	final, err := env.store.GetSnapshot(context.Background(), snap.ID)
+	if err != nil {
+		t.Fatalf("get final snapshot: %v", err)
+	}
+	if final.Status != "ready" || final.DriverSnapshotRef != "litchi-tpl-capim/snap-1" || final.BaseCommitSHA != "abc123456789" || final.RepoCommits["capim-containers"] != "def987654321" {
+		t.Fatalf("expected reconciled ready snapshot, got %+v", final)
+	}
+}
+
+func TestEnvironmentAsync202AndIdempotentSSHKeySyncAndTunnelDrop(t *testing.T) {
+	env := newTestHub(t, nil)
+	fn1 := env.connectFakeNode("node-env-1", "Env Node", []string{"homelab"}, protocol.NodeCapabilities{
+		Driver:         "incus",
+		Provider:       "incus",
+		ProviderKind:   "self_hosted",
+		SupportedTypes: []string{"vm"},
+		CPUCores:       4,
+		MemoryFreeMB:   8192,
+	}, "")
+
+	createStarted := make(chan protocol.EnvCreateParams, 1)
+	fn1.rpc.Handle(protocol.RPCNodeEnvCreate, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		var p protocol.EnvCreateParams
+		_ = json.Unmarshal(raw, &p)
+		createStarted <- p
+		// Drop tunnel mid-create to verify Hub awaits reconnect + server.env.state.
+		go func() {
+			time.Sleep(30 * time.Millisecond)
+			fn1.close()
+		}()
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+
+	// 1. Async create (wait_ready: false) MUST return 202 Accepted immediately.
+	key1 := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyOne11111111111111111111111111111111"
+	key2 := "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyTwo22222222222222222222222222222222"
+	cResp := env.doJSON(http.MethodPost, "/api/v1/environments", map[string]any{
+		"name":            "Capim Dev",
+		"slug":            "capim-sync",
+		"external_id":     "orca-sync-ext-1",
+		"ssh_public_keys": []string{key1},
+		"wait_ready":      false,
+	}, nil)
+	if cResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted for async create, got %d", cResp.StatusCode)
+	}
+	var created EnvironmentResponse
+	decodeRespJSON(t, cResp, &created)
+	if created.State != protocol.EnvStateCreating {
+		t.Fatalf("expected creating state, got %q", created.State)
+	}
+
+	select {
+	case <-createStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for node.env.create RPC")
+	}
+
+	// Verify env stays creating (not prematurely marked error) across disconnect.
+	time.Sleep(150 * time.Millisecond)
+	mid, err := env.store.GetEnvironment(context.Background(), created.ID)
+	if err != nil {
+		t.Fatalf("get mid env: %v", err)
+	}
+	if mid.State != protocol.EnvStateCreating {
+		t.Fatalf("expected env to stay creating across transient disconnect, got %q (err=%q)", mid.State, mid.ErrorMessage)
+	}
+
+	// Node reconnects, reports server.env.state=running, and registers ssh.keys handler.
+	fn2 := env.connectFakeNode("node-env-1", "Env Node", []string{"homelab"}, protocol.NodeCapabilities{
+		Driver:         "incus",
+		Provider:       "incus",
+		ProviderKind:   "self_hosted",
+		SupportedTypes: []string{"vm"},
+		CPUCores:       4,
+		MemoryFreeMB:   8192,
+	}, "")
+	var syncedKeys []string
+	var syncedReplace bool
+	fn2.rpc.Handle(protocol.RPCNodeEnvSSHKeys, func(ctx context.Context, raw json.RawMessage) (any, error) {
+		var p protocol.EnvSSHKeysParams
+		_ = json.Unmarshal(raw, &p)
+		syncedKeys = append([]string(nil), p.AuthorizedKeys...)
+		syncedReplace = p.Replace
+		return &protocol.EnvSSHKeysResult{
+			OK:               true,
+			SSHHostPublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHostKeySyncedAfterReconnect1111111111111",
+			Count:            2,
+		}, nil
+	})
+
+	callCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := fn2.rpc.Call(callCtx, protocol.RPCServerEnvState, protocol.EnvStateNotification{
+		EnvID:            created.ID,
+		State:            protocol.EnvStateRunning,
+		Reason:           "ready",
+		InstanceName:     "litchi-" + created.ID,
+		SSHHostPublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHostKeySyncedAfterReconnect1111111111111",
+	}, nil); err != nil {
+		t.Fatalf("server.env.state call failed: %v", err)
+	}
+
+	// 2. Idempotent POST /api/v1/environments with same external_id & NEW key2 MUST sync key2 via RPCNodeEnvSSHKeys!
+	rResp := env.doJSON(http.MethodPost, "/api/v1/environments", map[string]any{
+		"external_id":     "orca-sync-ext-1",
+		"ssh_public_keys": []string{key2},
+		"wait_ready":      false,
+	}, nil)
+	if rResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on idempotent create, got %d", rResp.StatusCode)
+	}
+	var reused EnvironmentResponse
+	decodeRespJSON(t, rResp, &reused)
+	if reused.ID != created.ID || reused.State != protocol.EnvStateRunning {
+		t.Fatalf("expected reused running env %s, got id=%s state=%s", created.ID, reused.ID, reused.State)
+	}
+	if len(syncedKeys) != 1 || syncedKeys[0] != key2 || syncedReplace {
+		t.Fatalf("expected idempotent create to append key2 (replace=false), got keys=%v replace=%v", syncedKeys, syncedReplace)
+	}
+	if reused.SSHHostPublicKey == "" {
+		t.Fatal("expected ssh_host_public_key populated on reused environment")
+	}
+}

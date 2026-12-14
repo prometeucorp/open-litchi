@@ -106,6 +106,10 @@ type Hub struct {
 	envOpMu    sync.Mutex
 	envOpLocks map[string]*sync.Mutex
 
+	watchMu          sync.Mutex
+	snapshotWatchers map[string]chan protocol.SnapshotStatusNotification
+	envWatchers      map[string]chan protocol.EnvStateNotification
+
 	ctx     context.Context
 	cancel  context.CancelFunc
 	closeMu sync.Mutex
@@ -130,22 +134,24 @@ func New(cfg Config) *Hub {
 	previewScheme := normalizePreviewScheme(cfg.PreviewScheme, cfg.PublicURL)
 
 	h := &Hub{
-		cfg:           cfg,
-		store:         cfg.Store,
-		broker:        broker,
-		nodeHub:       nh,
-		vault:         vault,
-		discovery:     defaultDiscoveryHooks(),
-		previewDomain: previewDomain,
-		previewScheme: previewScheme,
-		previewAuth:   newPreviewAuthManager(cfg.AuthToken, previewScheme),
-		mux:           http.NewServeMux(),
-		customCaps:    make(map[string]any),
-		lastActivity:  make(map[string]time.Time),
-		activeStreams: make(map[string]int),
-		envOpLocks:    make(map[string]*sync.Mutex),
-		ctx:           ctx,
-		cancel:        cancel,
+		cfg:              cfg,
+		store:            cfg.Store,
+		broker:           broker,
+		nodeHub:          nh,
+		vault:            vault,
+		discovery:        defaultDiscoveryHooks(),
+		previewDomain:    previewDomain,
+		previewScheme:    previewScheme,
+		previewAuth:      newPreviewAuthManager(cfg.AuthToken, previewScheme),
+		mux:              http.NewServeMux(),
+		customCaps:       make(map[string]any),
+		lastActivity:     make(map[string]time.Time),
+		activeStreams:    make(map[string]int),
+		envOpLocks:       make(map[string]*sync.Mutex),
+		snapshotWatchers: make(map[string]chan protocol.SnapshotStatusNotification),
+		envWatchers:      make(map[string]chan protocol.EnvStateNotification),
+		ctx:              ctx,
+		cancel:           cancel,
 	}
 	h.sshProv = NewSSHProvisioner(h)
 
@@ -157,8 +163,16 @@ func New(cfg Config) *Hub {
 		return h.buildPreviewResponse(env, prev, "")
 	}
 	nh.onEnvStateChange = func(c context.Context, env *store.Environment, prevState, nextState protocol.EnvState, reason string) {
+		h.notifyEnvProvisionWatcher(env.ID, protocol.EnvStateNotification{
+			EnvID:            env.ID,
+			State:            nextState,
+			Reason:           reason,
+			InstanceName:     env.VMInstanceName,
+			SSHHostPublicKey: env.SSHHostPublicKey,
+		})
 		h.fireStateChangeHooks(c, env, prevState, nextState, reason)
 	}
+	nh.onSnapshotStatus = h.handleSnapshotStatusNotification
 
 	h.registerRoutes()
 

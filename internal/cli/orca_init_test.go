@@ -90,8 +90,8 @@ func TestOrcaInitFreshAndMerge(t *testing.T) {
 	if len(r.PassEnv) != 2 || r.PassEnv[0] != "LITCHI_*" || r.PassEnv[1] != "SSH_AUTH_SOCK" {
 		t.Fatalf("unexpected passEnv: %+v", r.PassEnv)
 	}
-	if r.TimeoutSeconds["create"] != 300 || r.TimeoutSeconds["suspend"] != 60 ||
-		r.TimeoutSeconds["resume"] != 180 || r.TimeoutSeconds["destroy"] != 60 {
+	if r.TimeoutSeconds["create"] != 900 || r.TimeoutSeconds["suspend"] != 60 ||
+		r.TimeoutSeconds["resume"] != 360 || r.TimeoutSeconds["destroy"] != 60 {
 		t.Fatalf("unexpected timeoutSeconds: %+v", r.TimeoutSeconds)
 	}
 

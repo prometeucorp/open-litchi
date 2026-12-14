@@ -94,28 +94,29 @@ func IsBlockedPreviewPort(port int) bool {
 // Canonical Layer 1 JSON-RPC method names across Server <-> Node <-> VM.
 const (
 	// Node -> Server (L1)
-	RPCServerNodeRegister  = "server.node.register"
-	RPCServerNodeHeartbeat = "server.node.heartbeat"
-	RPCServerEnvState      = "server.env.state"
-	RPCServerEnvLog        = "server.env.log"
-	RPCServerEnvPreview    = "server.env.preview"
+	RPCServerNodeRegister   = "server.node.register"
+	RPCServerNodeHeartbeat  = "server.node.heartbeat"
+	RPCServerEnvState       = "server.env.state"
+	RPCServerEnvLog         = "server.env.log"
+	RPCServerEnvPreview     = "server.env.preview"
+	RPCServerSnapshotStatus = "server.snapshot.status"
 
 	// Server -> Node (L1)
-	RPCNodeEnvCreate          = "node.env.create"
-	RPCNodeEnvStop            = "node.env.stop"
-	RPCNodeEnvHibernate       = "node.env.hibernate"
-	RPCNodeEnvResume          = "node.env.resume"
-	RPCNodeEnvDestroy         = "node.env.destroy"
-	RPCNodeEnvGitDiff         = "node.env.git.diff"
-	RPCNodeEnvGitPush         = "node.env.git.push"
-	RPCNodeEnvServices        = "node.env.services"
-	RPCNodeEnvServiceRestart  = "node.env.service.restart"
-	RPCNodeEnvSSHKeys         = "node.env.ssh.keys"
-	RPCNodeEnvPTYResize       = "node.env.pty_resize"
-	RPCNodeSnapshotBuild      = "node.snapshot.build"
-	RPCNodeSnapshotDelete     = "node.snapshot.delete"
-	RPCNodeSelfUpdate         = "node.self_update"
-	RPCNodeUpdateBaseImage    = "node.update_base_image"
+	RPCNodeEnvCreate         = "node.env.create"
+	RPCNodeEnvStop           = "node.env.stop"
+	RPCNodeEnvHibernate      = "node.env.hibernate"
+	RPCNodeEnvResume         = "node.env.resume"
+	RPCNodeEnvDestroy        = "node.env.destroy"
+	RPCNodeEnvGitDiff        = "node.env.git.diff"
+	RPCNodeEnvGitPush        = "node.env.git.push"
+	RPCNodeEnvServices       = "node.env.services"
+	RPCNodeEnvServiceRestart = "node.env.service.restart"
+	RPCNodeEnvSSHKeys        = "node.env.ssh.keys"
+	RPCNodeEnvPTYResize      = "node.env.pty_resize"
+	RPCNodeSnapshotBuild     = "node.snapshot.build"
+	RPCNodeSnapshotDelete    = "node.snapshot.delete"
+	RPCNodeSelfUpdate        = "node.self_update"
+	RPCNodeUpdateBaseImage   = "node.update_base_image"
 
 	// Node -> VM (L1)
 	RPCVMHealth             = "vm.health"
@@ -152,15 +153,15 @@ type PTYControlMessage struct {
 // NodeCapabilities advertises compute capacity, driver features, base image
 // state, and active environments for a self-hosted or cloud node.
 type NodeCapabilities struct {
-	Driver                   string   `json:"driver"`                            // "incus" | "mock" | "fly" | "sprites"
-	Provider                 string   `json:"provider,omitempty"`                // canonical provider name (defaults to Driver)
-	ProviderKind             string   `json:"provider_kind,omitempty"`           // "self_hosted" | "cloud"
-	Region                   string   `json:"region,omitempty"`                  // primary region for cloud nodes
-	Regions                  []string `json:"regions,omitempty"`                 // available regions when multi-region
-	ElasticCapacity          bool     `json:"elastic_capacity,omitempty"`        // true for elastic cloud backends
-	SupportsSnapshots        bool     `json:"supports_snapshots,omitempty"`      // true when Driver implements Snapshotter
-	SupportsHibernate        bool     `json:"supports_hibernate,omitempty"`      // true when Hibernate/Resume is supported
-	AutonomousSupported      bool     `json:"autonomous_supported,omitempty"`    // true when L2 nodeplugin is attached
+	Driver                   string   `json:"driver"`                         // "incus" | "mock" | "fly" | "sprites"
+	Provider                 string   `json:"provider,omitempty"`             // canonical provider name (defaults to Driver)
+	ProviderKind             string   `json:"provider_kind,omitempty"`        // "self_hosted" | "cloud"
+	Region                   string   `json:"region,omitempty"`               // primary region for cloud nodes
+	Regions                  []string `json:"regions,omitempty"`              // available regions when multi-region
+	ElasticCapacity          bool     `json:"elastic_capacity,omitempty"`     // true for elastic cloud backends
+	SupportsSnapshots        bool     `json:"supports_snapshots,omitempty"`   // true when Driver implements Snapshotter
+	SupportsHibernate        bool     `json:"supports_hibernate,omitempty"`   // true when Hibernate/Resume is supported
+	AutonomousSupported      bool     `json:"autonomous_supported,omitempty"` // true when L2 nodeplugin is attached
 	OS                       string   `json:"os"`
 	Arch                     string   `json:"arch,omitempty"`
 	Version                  string   `json:"version,omitempty"`
@@ -515,6 +516,18 @@ type VMResumeResult struct {
 	OK               bool              `json:"ok"`
 	SSHHostPublicKey string            `json:"ssh_host_public_key,omitempty"`
 	Services         []VMServiceStatus `json:"services,omitempty"`
+}
+
+type SnapshotStatusNotification struct {
+	SnapshotID        string            `json:"snapshot_id"`
+	ProjectID         string            `json:"project_id,omitempty"`
+	Status            string            `json:"status"` // "building" | "ready" | "failed"
+	DriverSnapshotRef string            `json:"driver_snapshot_ref,omitempty"`
+	IncusSourceName   string            `json:"incus_source_name,omitempty"`
+	BaseCommitSHA     string            `json:"base_commit_sha,omitempty"`
+	RepoCommits       map[string]string `json:"repo_commits,omitempty"`
+	SizeBytes         int64             `json:"size_bytes,omitempty"`
+	ErrorMessage      string            `json:"error_message,omitempty"`
 }
 
 type PTYResizeParams struct {

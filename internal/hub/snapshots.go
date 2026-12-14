@@ -3,6 +3,7 @@ package hub
 import (
 	"context"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -194,9 +195,109 @@ func (h *Hub) handleBuildProjectSnapshot(w http.ResponseWriter, r *http.Request)
 	})
 }
 
+func (h *Hub) registerSnapshotWatcher(snapshotID string) (<-chan protocol.SnapshotStatusNotification, func()) {
+	ch := make(chan protocol.SnapshotStatusNotification, 1)
+	h.watchMu.Lock()
+	if h.snapshotWatchers == nil {
+		h.snapshotWatchers = make(map[string]chan protocol.SnapshotStatusNotification)
+	}
+	h.snapshotWatchers[snapshotID] = ch
+	h.watchMu.Unlock()
+	return ch, func() {
+		h.watchMu.Lock()
+		if cur, ok := h.snapshotWatchers[snapshotID]; ok && cur == ch {
+			delete(h.snapshotWatchers, snapshotID)
+		}
+		h.watchMu.Unlock()
+	}
+}
+
+func (h *Hub) notifySnapshotWatcher(notif protocol.SnapshotStatusNotification) {
+	h.watchMu.Lock()
+	ch := h.snapshotWatchers[notif.SnapshotID]
+	h.watchMu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- notif:
+		default:
+		}
+	}
+}
+
+func (h *Hub) handleSnapshotStatusNotification(ctx context.Context, nodeID string, notif protocol.SnapshotStatusNotification) {
+	status := strings.ToLower(strings.TrimSpace(notif.Status))
+	if status != "ready" && status != "failed" {
+		return
+	}
+
+	snap, err := h.store.GetSnapshot(ctx, notif.SnapshotID)
+	if err != nil {
+		return
+	}
+	if nodeID != "" && snap.NodeID != "" && snap.NodeID != nodeID {
+		return
+	}
+	// Never downgrade an already-ready snapshot.
+	if snap.Status == "ready" && status != "ready" {
+		return
+	}
+
+	bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if status == "ready" {
+		snapshotRef := strings.TrimSpace(notif.DriverSnapshotRef)
+		if snapshotRef == "" {
+			snapshotRef = strings.TrimSpace(notif.IncusSourceName)
+		}
+		if uErr := h.store.UpdateSnapshotStatus(bgCtx, notif.SnapshotID, "ready", snapshotRef, notif.BaseCommitSHA, notif.RepoCommits, notif.SizeBytes, ""); uErr != nil {
+			log.Printf("[hub] failed updating ready snapshot %s from async status: %v", notif.SnapshotID, uErr)
+		} else {
+			log.Printf("[hub] snapshot %s ready on node %s (ref=%s)", notif.SnapshotID, snap.NodeID, snapshotRef)
+		}
+	} else {
+		errMsg := strings.TrimSpace(notif.ErrorMessage)
+		if errMsg == "" {
+			errMsg = "snapshot build failed on node"
+		}
+		if uErr := h.store.UpdateSnapshotStatus(bgCtx, notif.SnapshotID, "failed", "", "", nil, 0, errMsg); uErr != nil {
+			log.Printf("[hub] failed updating failed snapshot %s from async status: %v", notif.SnapshotID, uErr)
+		} else {
+			log.Printf("[hub] snapshot %s build failed on node %s (async): %s", notif.SnapshotID, snap.NodeID, errMsg)
+		}
+	}
+	h.notifySnapshotWatcher(notif)
+}
+
+func isTransportDisconnectErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var rpcErr *protocol.RPCError
+	if errors.As(err, &rpcErr) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "rpc connection closed") ||
+		strings.Contains(msg, "session shutdown") ||
+		strings.Contains(msg, "yamux") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "use of closed network connection")
+}
+
 func (h *Hub) runSnapshotBuildAsync(nodeID string, params protocol.SnapshotBuildParams) {
 	ctx, cancel := context.WithTimeout(h.ctx, snapshotBuildTimeout)
 	defer cancel()
+
+	watchCh, cleanupWatch := h.registerSnapshotWatcher(params.SnapshotID)
+	defer cleanupWatch()
 
 	var res protocol.SnapshotBuildResult
 	err := h.nodeHub.CallNode(ctx, nodeID, protocol.RPCNodeSnapshotBuild, params, &res)
@@ -208,6 +309,29 @@ func (h *Hub) runSnapshotBuildAsync(nodeID string, params protocol.SnapshotBuild
 	defer bgCancel()
 
 	if err != nil {
+		// If the RPC stream broke due to a transient tunnel drop (e.g. Tailscale blip),
+		// keep the snapshot in "building" and wait for litchi-node to finish and deliver
+		// server.snapshot.status upon reconnect (or until snapshotBuildTimeout expires).
+		if isTransportDisconnectErr(err) && ctx.Err() == nil {
+			log.Printf("[hub] snapshot %s lost RPC channel to node %s (%v); awaiting async completion", params.SnapshotID, nodeID, err)
+			select {
+			case <-watchCh:
+				return
+			case <-ctx.Done():
+				if h.ctx.Err() != nil {
+					return
+				}
+				if cur, gErr := h.store.GetSnapshot(bgCtx, params.SnapshotID); gErr == nil && cur.Status != "building" {
+					return
+				}
+				err = ctx.Err()
+			}
+		}
+
+		// If an async status notification already finalized the snapshot, keep it.
+		if cur, gErr := h.store.GetSnapshot(bgCtx, params.SnapshotID); gErr == nil && cur.Status != "building" {
+			return
+		}
 		errMsg := sanitize.RedactToken(err.Error(), params.GitToken)
 		log.Printf("[hub] snapshot %s build failed on node %s: %s", params.SnapshotID, nodeID, errMsg)
 		_ = h.store.UpdateSnapshotStatus(bgCtx, params.SnapshotID, "failed", "", "", nil, 0, errMsg)
