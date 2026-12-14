@@ -365,3 +365,68 @@ func TestParseSQLiteTime(t *testing.T) {
 		})
 	}
 }
+
+func TestFindReadySnapshotPrefersNewestAcrossMixedTimestampFormats(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+
+	if err := st.UpsertNode(ctx, Node{ID: "node-snap", Name: "node-snap", Status: "online", Provider: "incus"}); err != nil {
+		t.Fatalf("UpsertNode: %v", err)
+	}
+	projID := "proj-snap"
+	if err := st.CreateProject(ctx, Project{ID: projID, Name: "proj-snap", Slug: "proj-snap", RepoURL: "https://example.com/app"}); err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+
+	// Simulate legacy older snapshot stored with RFC3339 ('T' separator) vs a newer
+	// snapshot stored with Go time.Time.String() (' ' separator + "+0000 UTC").
+	// Plain lexicographical ordering would wrongly sort '2026-12-14T00:14:51Z' >
+	// '2026-12-14 11:27:20.545477 +0000 UTC' because ASCII 'T' > ' '.
+	if _, err := st.db.ExecContext(ctx, `
+		INSERT INTO snapshots (id, project_id, node_id, driver, driver_snapshot_ref, incus_snapshot_name, status, built_at, created_at)
+		VALUES
+			('snap-old', ?, 'node-snap', 'incus', 'tpl-old/s1', 'tpl-old/s1', 'ready', '2026-12-14T00:14:51Z', '2026-12-14 00:00:48'),
+			('snap-new', ?, 'node-snap', 'incus', 'tpl-new/s2', 'tpl-new/s2', 'ready', '2026-12-14 11:27:20.545477 +0000 UTC', '2026-12-14 11:21:57')
+	`, projID, projID); err != nil {
+		t.Fatalf("insert mixed-timestamp snapshots: %v", err)
+	}
+
+	got, err := st.FindReadySnapshot(ctx, projID, "node-snap")
+	if err != nil {
+		t.Fatalf("FindReadySnapshot: %v", err)
+	}
+	if got.ID != "snap-new" {
+		t.Fatalf("FindReadySnapshot returned %q, want snap-new", got.ID)
+	}
+
+	list, err := st.ListReadySnapshotsByProject(ctx, projID)
+	if err != nil {
+		t.Fatalf("ListReadySnapshotsByProject: %v", err)
+	}
+	if len(list) != 2 || list[0].ID != "snap-new" || list[1].ID != "snap-old" {
+		t.Fatalf("ListReadySnapshotsByProject order = %+v, want [snap-new, snap-old]", list)
+	}
+
+	// Verify newly marked-ready snapshots via UpdateSnapshotStatus are stored in
+	// canonical RFC3339Nano format and sort ahead of older rows.
+	if err := st.CreateSnapshot(ctx, Snapshot{ID: "snap-latest", ProjectID: projID, NodeID: "node-snap", Driver: "incus", Status: "building"}); err != nil {
+		t.Fatalf("CreateSnapshot: %v", err)
+	}
+	if err := st.UpdateSnapshotStatus(ctx, "snap-latest", "ready", "tpl-latest/s3", "abc", nil, 1024, ""); err != nil {
+		t.Fatalf("UpdateSnapshotStatus: %v", err)
+	}
+	gotLatest, err := st.FindReadySnapshot(ctx, projID, "node-snap")
+	if err != nil {
+		t.Fatalf("FindReadySnapshot latest: %v", err)
+	}
+	if gotLatest.ID != "snap-latest" {
+		t.Fatalf("FindReadySnapshot latest returned %q, want snap-latest", gotLatest.ID)
+	}
+	if gotLatest.BuiltAt == nil || gotLatest.BuiltAt.IsZero() {
+		t.Fatalf("expected non-zero BuiltAt after UpdateSnapshotStatus, got %+v", gotLatest.BuiltAt)
+	}
+}

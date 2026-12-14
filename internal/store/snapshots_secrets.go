@@ -99,6 +99,11 @@ func (s *Store) CreateSnapshot(ctx context.Context, snap Snapshot) error {
 		commitsB, _ = json.Marshal(snap.RepoCommits)
 	}
 
+	var builtAt any
+	if snap.BuiltAt != nil && !snap.BuiltAt.IsZero() {
+		builtAt = snap.BuiltAt.UTC().Format(time.RFC3339Nano)
+	}
+
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO snapshots (
 			id, project_id, node_id, driver, driver_snapshot_ref, incus_snapshot_name,
@@ -106,7 +111,7 @@ func (s *Store) CreateSnapshot(ctx context.Context, snap Snapshot) error {
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, snap.ID, snap.ProjectID, snap.NodeID, snap.Driver, ref, incusName,
 		snap.BlueprintHash, snap.BaseCommitSHA, string(commitsB), snap.Status,
-		snap.SizeBytes, snap.ErrorMessage, snap.BuiltAt)
+		snap.SizeBytes, snap.ErrorMessage, builtAt)
 	return err
 }
 
@@ -122,7 +127,7 @@ func (s *Store) UpdateSnapshotStatus(
 
 	var builtAt any
 	if status == "ready" {
-		builtAt = time.Now().UTC()
+		builtAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
 	commitsStr := ""
 	if len(repoCommits) > 0 {
@@ -181,7 +186,7 @@ func (s *Store) ListReadySnapshotsByProject(ctx context.Context, projectID strin
 		SELECT `+snapshotSelectCols+`
 		FROM snapshots
 		WHERE project_id = ? AND status = 'ready' AND (driver_snapshot_ref != '' OR incus_snapshot_name != '')
-		ORDER BY COALESCE(built_at, created_at) DESC
+		ORDER BY substr(replace(COALESCE(built_at, created_at), 'T', ' '), 1, 19) DESC, COALESCE(built_at, created_at) DESC, rowid DESC
 	`, projectID)
 	if err != nil {
 		return nil, err
@@ -207,7 +212,7 @@ func (s *Store) FindReadySnapshot(ctx context.Context, projectID, nodeID string)
 		SELECT `+snapshotSelectCols+`
 		FROM snapshots
 		WHERE project_id = ? AND node_id = ? AND status = 'ready' AND (driver_snapshot_ref != '' OR incus_snapshot_name != '')
-		ORDER BY COALESCE(built_at, created_at) DESC
+		ORDER BY substr(replace(COALESCE(built_at, created_at), 'T', ' '), 1, 19) DESC, COALESCE(built_at, created_at) DESC, rowid DESC
 		LIMIT 1
 	`, projectID, nodeID)
 	sn, err := scanSnapshot(row)
