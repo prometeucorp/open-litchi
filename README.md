@@ -71,6 +71,16 @@ brew install prometeucorp/tap/open-litchi
 brew services start open-litchi
 ```
 
+#### Option C — Native macOS Desktop App (`Open Litchi.app` + Menu Bar)
+
+Builds and installs a self-contained macOS `.app` (`AppKit` + `WKWebView`, bundled `litchi-server` & `litchi` CLI, automatic token login, and Menu Bar background daemon supervision so Zero-NAT SSH and remote nodes stay online even when the window is closed), plus a drag-and-drop `.dmg` installer:
+
+```bash
+make install-macos   # Builds Open Litchi.app + .dmg, installs into /Applications, and opens it
+# Or build artifacts only into dist/macos/:
+make macos-dmg
+```
+
 > **Pure Environment Hub Mode:** Start `litchi-server --autonomous=false` (or set `LITCHI_AUTONOMOUS=false` in `~/.open-litchi/server.env`) to disable Layer 2 autonomous runs, LLM Proxy, and automations at runtime.
 
 ---
@@ -145,6 +155,10 @@ Open the Control Tower UI at `http://127.0.0.1:8090` (or run `./bin/litchi login
 | `make build-coreonly` | Compile pure Layer 1 binaries (`-tags coreonly`, zero `internal/autonomous` code linked) into `bin/coreonly/` |
 | `make build-linux` | Cross-compile static `linux/amd64` binaries into `dist/linux-amd64/` |
 | `make build-release` | Build multi-platform release archives (`litchi-server`, `litchi`, `litchi-node`), `litchi-vm-bundle`, `checksums.txt`, and `open-litchi.rb` |
+| `make macos-app` | Build native macOS `Open Litchi.app` bundle (signed with Developer ID `6MQT6A482B` + Hardened Runtime when in Keychain) into `dist/macos/` |
+| `make macos-dmg` | Build and sign `Open Litchi.app` + compressed `.dmg` installer into `dist/macos/` |
+| `make macos-notarize` | Build, sign, submit `.dmg` to Apple Notary Service, and staple the ticket (`APPLE_ID` + `APPLE_PASSWORD` or `APPLE_NOTARY_PROFILE`) |
+| `make install-macos` | Build `Open Litchi.app` + `.dmg`, install into `/Applications/Open Litchi.app`, sync CLI/LaunchAgent if present, and launch the app |
 | `make test` | Run Go race tests (`./...`, including `internal/arch_test.go`), verify `-tags coreonly` builds, `litchi-mcp` tests, and `packages/web` full + Hub typechecks & boundary checks |
 
 ---

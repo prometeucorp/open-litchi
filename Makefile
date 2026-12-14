@@ -1,9 +1,10 @@
-.PHONY: all web mcp build build-coreonly build-linux build-release test clean dev-mock
+.PHONY: all web mcp build build-coreonly build-linux build-release macos-app macos-dmg macos-notarize install-macos test clean dev-mock
 
 BIN_DIR := bin
 COREONLY_BIN_DIR := bin/coreonly
 LINUX_DIST := dist/linux-amd64
 RELEASE_DIST := dist/release
+MACOS_DIST := dist/macos
 WEBUI_EMBED := internal/hub/webui/dist
 
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
@@ -55,6 +56,18 @@ build-linux: web mcp
 build-release:
 	VERSION="$(VERSION)" COMMIT="$(COMMIT)" BUILD_DATE="$(BUILD_DATE)" OUT_DIR="$(RELEASE_DIST)" ./scripts/package-release.sh
 
+macos-app:
+	VERSION="$(VERSION)" COMMIT="$(COMMIT)" BUILD_DATE="$(BUILD_DATE)" OUT_DIR="$(MACOS_DIST)" ./packaging/macos/build-app.sh
+
+macos-dmg:
+	VERSION="$(VERSION)" COMMIT="$(COMMIT)" BUILD_DATE="$(BUILD_DATE)" OUT_DIR="$(MACOS_DIST)" ./packaging/macos/build-app.sh --dmg
+
+macos-notarize:
+	VERSION="$(VERSION)" COMMIT="$(COMMIT)" BUILD_DATE="$(BUILD_DATE)" OUT_DIR="$(MACOS_DIST)" ./packaging/macos/build-app.sh --dmg --notarize
+
+install-macos:
+	VERSION="$(VERSION)" COMMIT="$(COMMIT)" BUILD_DATE="$(BUILD_DATE)" OUT_DIR="$(MACOS_DIST)" ./packaging/macos/build-app.sh --dmg --install
+
 test: $(WEBUI_EMBED)/.gitkeep
 	go test -race -count=1 ./...
 	go build -tags coreonly -o /dev/null ./cmd/litchi-server
@@ -74,4 +87,4 @@ dev-mock: web build
 	./$(BIN_DIR)/litchi-node --server-url ws://127.0.0.1:8090/ws/node --node-name mac-local --node-token dev-token --driver mock --vm-agent-bin ./$(BIN_DIR)/litchi-vm-agent
 
 clean:
-	rm -rf $(BIN_DIR) $(LINUX_DIST) $(RELEASE_DIST)
+	rm -rf $(BIN_DIR) $(LINUX_DIST) $(RELEASE_DIST) $(MACOS_DIST)

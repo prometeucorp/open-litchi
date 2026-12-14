@@ -182,8 +182,8 @@ jobs:
             cmp -s scripts/install-node.sh internal/installer/install-node.sh
           fi
 
-  publish:
-    name: Build & Publish Release
+  macos-dmg:
+    name: Build & Sign macOS DMG
     needs:
       - resolve
       - verify
@@ -191,6 +191,143 @@ jobs:
       always() &&
       needs.resolve.result == 'success' &&
       (needs.verify.result == 'success' || needs.verify.result == 'skipped')
+    runs-on: macos-latest
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.target_ref }}
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: packages/web/package-lock.json
+
+      - name: Import Apple Developer ID certificate (Team 6MQT6A482B)
+        id: signing
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$APPLE_CERTIFICATE" || -z "$APPLE_CERTIFICATE_PASSWORD" ]]; then
+            echo "APPLE_CERTIFICATE not configured; building ad-hoc signed macOS DMG."
+            echo "mode=adhoc" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CERTIFICATE_PATH="$RUNNER_TEMP/prometeu-developer-id.p12"
+          KEYCHAIN_PATH="$RUNNER_TEMP/open-litchi-signing.keychain-db"
+          KEYCHAIN_LIST_PATH="$RUNNER_TEMP/open-litchi-keychains.txt"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 32)"
+
+          security list-keychains -d user \
+            | sed -E 's/^[[:space:]]*"//; s/"$//' > "$KEYCHAIN_LIST_PATH"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$CERTIFICATE_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security import "$CERTIFICATE_PATH" -k "$KEYCHAIN_PATH" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          rm -f "$CERTIFICATE_PATH"
+
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH" \
+            | grep -F '"Developer ID Application: Gustavo Brancaglione (6MQT6A482B)"' >/dev/null \
+            || { echo "::error::Imported .p12 does not contain Developer ID Application: Gustavo Brancaglione (6MQT6A482B)"; exit 1; }
+
+          KEYCHAINS=()
+          while IFS= read -r KEYCHAIN; do
+            [[ -e "$KEYCHAIN" ]] && KEYCHAINS+=("$KEYCHAIN")
+          done < "$KEYCHAIN_LIST_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" "${KEYCHAINS[@]}"
+
+          echo "APPLE_BUILD_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+          echo "APPLE_KEYCHAIN_LIST=$KEYCHAIN_LIST_PATH" >> "$GITHUB_ENV"
+
+          if [[ -n "$APPLE_ID" && -n "$APPLE_PASSWORD" ]]; then
+            echo "mode=notarize" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=signed" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build, sign, and optionally notarize Open Litchi DMG
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
+          TARGET_REF: ${{ needs.resolve.outputs.target_ref }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          APPLE_SIGNING_IDENTITY: "Developer ID Application: Gustavo Brancaglione (6MQT6A482B)"
+          APPLE_TEAM_ID: "6MQT6A482B"
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          short_sha="$(git rev-parse --short "$TARGET_REF")"
+          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          extra_flags=(--dmg)
+          if [[ "$SIGNING_MODE" == "notarize" ]]; then
+            extra_flags+=(--notarize)
+          elif [[ "$SIGNING_MODE" == "adhoc" ]]; then
+            extra_flags+=(--adhoc)
+          fi
+
+          ./packaging/macos/build-app.sh \
+            --version "$RELEASE_TAG" \
+            --commit "$short_sha" \
+            --build-date "$build_date" \
+            --out-dir dist/macos \
+            "${extra_flags[@]}"
+
+          rm -f dist/macos/Open-Litchi.dmg
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-dmg
+          path: dist/macos/Open-Litchi-*-darwin-*.dmg
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Clean up temporary Keychain
+        if: always()
+        run: |
+          if [[ -f "${APPLE_KEYCHAIN_LIST:-}" ]]; then
+            KEYCHAINS=()
+            while IFS= read -r KEYCHAIN; do
+              [[ -e "$KEYCHAIN" ]] && KEYCHAINS+=("$KEYCHAIN")
+            done < "$APPLE_KEYCHAIN_LIST"
+            if [[ "${#KEYCHAINS[@]}" -gt 0 ]]; then
+              security list-keychains -d user -s "${KEYCHAINS[@]}"
+            fi
+          fi
+          if [[ -n "${APPLE_BUILD_KEYCHAIN:-}" ]]; then
+            security delete-keychain "$APPLE_BUILD_KEYCHAIN" || true
+          fi
+
+  publish:
+    name: Build & Publish Release
+    needs:
+      - resolve
+      - verify
+      - macos-dmg
+    if: >-
+      always() &&
+      needs.resolve.result == 'success' &&
+      (needs.verify.result == 'success' || needs.verify.result == 'skipped') &&
+      needs.macos-dmg.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout target commit
@@ -235,9 +372,24 @@ jobs:
             --out-dir dist/release \
             --no-repo-homebrew
 
-      - name: Verify packaged artifacts and checksums
+      - name: Download macOS DMG artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: macos-dmg
+          path: dist/release
+
+      - name: Append macOS DMG to checksums.txt and verify packaged artifacts
         run: |
           set -euo pipefail
+          (
+            cd dist/release
+            shopt -s nullglob
+            LC_ALL=C
+            for dmg in *.dmg; do
+              hash="$(sha256sum "$dmg" | awk '{print $1}')"
+              printf '%s  %s\n' "$hash" "$dmg" >> checksums.txt
+            done
+          )
           for f in scripts/install.sh scripts/install-node.sh dist/release/checksums.txt dist/release/open-litchi.rb; do
             [[ -f "$f" ]] || { echo "ERROR: Missing expected release asset: ${f}" >&2; exit 1; }
           done
@@ -289,7 +441,11 @@ jobs:
 
           cat >> dist/release-notes.md <<EOF
 
-          ### Install Control Tower (macOS / Linux)
+          ### Install on macOS (Desktop App)
+
+          Download **\`Open-Litchi-${RELEASE_TAG#v}-darwin-arm64.dmg\`** from Assets below, open it, and drag **Open Litchi.app** to \`/Applications\` (signed & notarized with Apple Developer ID).
+
+          ### Install Control Tower via CLI (macOS / Linux)
 
           \`\`\`bash
           curl -fsSL https://github.com/prometeucorp/open-litchi/releases/download/${RELEASE_TAG}/install.sh | sh -s -- --version ${RELEASE_TAG}
@@ -336,6 +492,7 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             dist/release/*.tar.gz
+            dist/release/*.dmg
             dist/release/checksums.txt
             dist/release/open-litchi.rb
             scripts/install.sh
