@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import Security
 import WebKit
@@ -710,6 +711,1067 @@ final class ServerController {
     }
 }
 
+// MARK: - Native Auto-Updater (GitHub Releases + SHA-256 + Apple Team ID Pinning)
+
+struct SemVer: Comparable, Equatable, CustomStringConvertible {
+    let major: Int
+    let minor: Int
+    let patch: Int
+    let prerelease: String?
+
+    var description: String {
+        if let pre = prerelease, !pre.isEmpty {
+            return "\(major).\(minor).\(patch)-\(pre)"
+        }
+        return "\(major).\(minor).\(patch)"
+    }
+
+    init?(parsing raw: String) {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("v") || cleaned.hasPrefix("V") {
+            cleaned.removeFirst()
+        }
+        if let plusIdx = cleaned.firstIndex(of: "+") {
+            cleaned = String(cleaned[..<plusIdx])
+        }
+        var prePart: String? = nil
+        if let dashIdx = cleaned.firstIndex(of: "-") {
+            let suffix = String(cleaned[cleaned.index(after: dashIdx)...])
+            prePart = suffix.isEmpty ? nil : suffix
+            cleaned = String(cleaned[..<dashIdx])
+        }
+        let comps = cleaned.split(separator: ".")
+        guard comps.count >= 2 && comps.count <= 3 else { return nil }
+        guard let maj = Int(comps[0]), let min = Int(comps[1]) else { return nil }
+        let pat: Int
+        if comps.count == 3 {
+            guard let p = Int(comps[2]) else { return nil }
+            pat = p
+        } else {
+            pat = 0
+        }
+        self.major = maj
+        self.minor = min
+        self.patch = pat
+        self.prerelease = prePart
+    }
+
+    static func < (lhs: SemVer, rhs: SemVer) -> Bool {
+        if lhs.major != rhs.major { return lhs.major < rhs.major }
+        if lhs.minor != rhs.minor { return lhs.minor < rhs.minor }
+        if lhs.patch != rhs.patch { return lhs.patch < rhs.patch }
+        switch (lhs.prerelease, rhs.prerelease) {
+        case (nil, nil):
+            return false
+        case (.some, nil):
+            // Pre-release has lower precedence than normal release (1.0.0-rc1 < 1.0.0)
+            return true
+        case (nil, .some):
+            return false
+        case (.some(let a), .some(let b)):
+            return a.localizedStandardCompare(b) == .orderedAscending
+        }
+    }
+}
+
+struct ReleaseUpdateCandidate {
+    let tagName: String
+    let version: SemVer
+    let htmlURL: URL
+    let releaseNotes: String
+    let dmgName: String
+    let dmgURL: URL
+    let dmgSizeBytes: Int64
+    let checksumsURL: URL?
+}
+
+enum UpdaterError: LocalizedError {
+    case invalidResponse(String)
+    case missingDMGAsset(String)
+    case checksumMismatch(expected: String, actual: String)
+    case checksumEntryMissing(String)
+    case mountFailed(String)
+    case appBundleMissingInDMG
+    case signatureInvalid(String)
+    case teamIDMismatch(expected: String, actual: String)
+    case bundleIDMismatch(expected: String, actual: String)
+    case copyFailed(String)
+    case cancelled
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidResponse(let detail):
+            return "Resposta inválida ao consultar releases no GitHub: \(detail)"
+        case .missingDMGAsset(let arch):
+            return "Esta release ainda não possui um instalador .dmg publicado para macOS (\(arch))."
+        case .checksumMismatch(let expected, let actual):
+            return "Falha na verificação de integridade SHA-256 do .dmg (esperado \(expected.prefix(12))…, recebido \(actual.prefix(12))…)."
+        case .checksumEntryMissing(let name):
+            return "O arquivo checksums.txt da release não contém o hash de '\(name)'."
+        case .mountFailed(let detail):
+            return "Não foi possível montar a imagem de disco (.dmg): \(detail)"
+        case .appBundleMissingInDMG:
+            return "O pacote 'Open Litchi.app' não foi encontrado dentro do .dmg baixado."
+        case .signatureInvalid(let detail):
+            return "Assinatura digital Apple inválida no pacote baixado: \(detail)"
+        case .teamIDMismatch(let expected, let actual):
+            return "Team ID da assinatura Apple divergente (esperado '\(expected)', encontrado '\(actual)'). Atualização bloqueada por segurança."
+        case .bundleIDMismatch(let expected, let actual):
+            return "Bundle Identifier divergente (esperado '\(expected)', encontrado '\(actual)')."
+        case .copyFailed(let detail):
+            return "Falha ao preparar a nova versão do aplicativo: \(detail)"
+        case .cancelled:
+            return "Atualização cancelada."
+        }
+    }
+}
+
+final class UpdateProgressWindowController: NSObject, NSWindowDelegate {
+    let window: NSWindow
+    private let titleLabel: NSTextField
+    private let detailLabel: NSTextField
+    private let progressBar: NSProgressIndicator
+    private let cancelButton: NSButton
+    var onCancel: (() -> Void)?
+
+    override init() {
+        let rect = NSRect(x: 0, y: 0, width: 440, height: 148)
+        self.window = NSWindow(
+            contentRect: rect,
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        self.window.title = "Atualizando Open Litchi"
+        self.window.isReleasedWhenClosed = false
+
+        self.titleLabel = NSTextField(labelWithString: "Preparando atualização…")
+        self.titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        self.titleLabel.frame = NSRect(x: 20, y: 104, width: 400, height: 20)
+
+        self.progressBar = NSProgressIndicator(frame: NSRect(x: 20, y: 74, width: 400, height: 20))
+        self.progressBar.style = .bar
+        self.progressBar.minValue = 0
+        self.progressBar.maxValue = 100
+        self.progressBar.isIndeterminate = true
+
+        self.detailLabel = NSTextField(labelWithString: "Conectando ao GitHub Releases…")
+        self.detailLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        self.detailLabel.textColor = .secondaryLabelColor
+        self.detailLabel.lineBreakMode = .byTruncatingMiddle
+        self.detailLabel.frame = NSRect(x: 20, y: 48, width: 400, height: 18)
+
+        self.cancelButton = NSButton(title: "Cancelar", target: nil, action: nil)
+        self.cancelButton.bezelStyle = .rounded
+        self.cancelButton.frame = NSRect(x: 332, y: 12, width: 92, height: 28)
+
+        super.init()
+
+        self.cancelButton.target = self
+        self.cancelButton.action = #selector(cancelClicked)
+        self.window.delegate = self
+
+        if let content = self.window.contentView {
+            content.addSubview(self.titleLabel)
+            content.addSubview(self.progressBar)
+            content.addSubview(self.detailLabel)
+            content.addSubview(self.cancelButton)
+        }
+        self.window.center()
+    }
+
+    func show() {
+        progressBar.startAnimation(nil)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func close() {
+        progressBar.stopAnimation(nil)
+        window.orderOut(nil)
+    }
+
+    func update(title: String, detail: String, fractionCompleted: Double?, cancellable: Bool) {
+        titleLabel.stringValue = title
+        detailLabel.stringValue = detail
+        cancelButton.isEnabled = cancellable
+        if let frac = fractionCompleted {
+            if progressBar.isIndeterminate {
+                progressBar.stopAnimation(nil)
+                progressBar.isIndeterminate = false
+            }
+            progressBar.doubleValue = max(0, min(100, frac * 100.0))
+        } else {
+            if !progressBar.isIndeterminate {
+                progressBar.isIndeterminate = true
+            }
+            progressBar.startAnimation(nil)
+        }
+    }
+
+    @objc private func cancelClicked() {
+        onCancel?()
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if cancelButton.isEnabled {
+            onCancel?()
+        }
+        return false
+    }
+}
+
+final class AppUpdater: NSObject, URLSessionDownloadDelegate {
+    static let defaultLatestReleaseAPI = "https://api.github.com/repos/prometeucorp/open-litchi/releases/latest"
+    static let expectedBundleID = "co.prometeu.open-litchi"
+    static let pinnedAppleTeamID = "6MQT6A482B"
+
+    private(set) var availableUpdate: ReleaseUpdateCandidate?
+    private(set) var isChecking = false
+    private(set) var isInstalling = false
+
+    var onUpdateStateChanged: (() -> Void)?
+    var currentServerVersionProvider: (() -> String?)?
+
+    private var backgroundTimer: Timer?
+    private var activeDownloadTask: URLSessionDownloadTask?
+    private var activeDownloadSession: URLSession?
+    private var downloadProgressHandler: ((Int64, Int64) -> Void)?
+    private var downloadCompletionHandler: ((Result<URL, Error>) -> Void)?
+    private var isCancelled = false
+    private lazy var progressWindow = UpdateProgressWindowController()
+
+    var currentArch: String {
+        #if arch(arm64)
+        return "arm64"
+        #elseif arch(x86_64)
+        return "amd64"
+        #else
+        return "arm64"
+        #endif
+    }
+
+    var latestReleaseEndpoint: URL {
+        if let override = ProcessInfo.processInfo.environment["LITCHI_UPDATE_API_URL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty,
+           let url = URL(string: override) {
+            return url
+        }
+        return URL(string: Self.defaultLatestReleaseAPI)!
+    }
+
+    var currentVersion: SemVer {
+        if let override = ProcessInfo.processInfo.environment["LITCHI_CURRENT_VERSION_OVERRIDE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           let v = SemVer(parsing: override) {
+            return v
+        }
+        if let srvVer = currentServerVersionProvider?(),
+           let v = SemVer(parsing: srvVer) {
+            return v
+        }
+        if let shortVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+           let v = SemVer(parsing: shortVer) {
+            return v
+        }
+        return SemVer(parsing: "0.0.0")!
+    }
+
+    func startAutomaticChecks() {
+        backgroundTimer?.invalidate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
+            self?.checkForUpdates(userInitiated: false)
+        }
+        backgroundTimer = Timer.scheduledTimer(withTimeInterval: 4.0 * 3600.0, repeats: true) { [weak self] _ in
+            self?.checkForUpdates(userInitiated: false)
+        }
+    }
+
+    func stopAutomaticChecks() {
+        backgroundTimer?.invalidate()
+        backgroundTimer = nil
+    }
+
+    func showProgressWindowIfInstalling() {
+        if isInstalling {
+            progressWindow.show()
+        }
+    }
+
+    func checkForUpdates(userInitiated: Bool) {
+        if isInstalling {
+            showProgressWindowIfInstalling()
+            return
+        }
+        if isChecking {
+            return
+        }
+
+        isChecking = true
+        onUpdateStateChanged?()
+
+        let localVer = currentVersion
+        let endpoint = latestReleaseEndpoint
+        let arch = currentArch
+
+        Self.fetchLatestCandidate(from: endpoint, arch: arch) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.isChecking = false
+
+                switch result {
+                case .success(let candidate):
+                    if candidate.version > localVer {
+                        self.availableUpdate = candidate
+                        self.onUpdateStateChanged?()
+                        if userInitiated {
+                            self.presentUpdateAvailableAlert(candidate, currentVersion: localVer)
+                        }
+                    } else {
+                        self.availableUpdate = nil
+                        self.onUpdateStateChanged?()
+                        if userInitiated {
+                            let alert = NSAlert()
+                            alert.alertStyle = .informational
+                            alert.messageText = "O Open Litchi está atualizado"
+                            alert.informativeText = "Você já está usando a versão mais recente (v\(localVer))."
+                            alert.addButton(withTitle: "OK")
+                            alert.runModal()
+                        }
+                    }
+
+                case .failure(let err):
+                    self.onUpdateStateChanged?()
+                    if userInitiated {
+                        let alert = NSAlert()
+                        alert.alertStyle = .warning
+                        alert.messageText = "Não foi possível verificar atualizações"
+                        alert.informativeText = err.localizedDescription
+                        alert.addButton(withTitle: "OK")
+                        alert.runModal()
+                    }
+                }
+            }
+        }
+    }
+
+    func promptOrCheckForUpdates() {
+        if isInstalling {
+            showProgressWindowIfInstalling()
+            return
+        }
+        if let candidate = availableUpdate, candidate.version > currentVersion {
+            presentUpdateAvailableAlert(candidate, currentVersion: currentVersion)
+        } else {
+            checkForUpdates(userInitiated: true)
+        }
+    }
+
+    private func presentUpdateAvailableAlert(_ candidate: ReleaseUpdateCandidate, currentVersion: SemVer) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Nova versão do Open Litchi disponível (\(candidate.tagName))"
+
+        let trimmedNotes = candidate.releaseNotes
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let summarySnippet: String
+        if trimmedNotes.isEmpty {
+            summarySnippet = ""
+        } else {
+            let lines = trimmedNotes
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty && !$0.hasPrefix("## ") }
+                .prefix(6)
+                .joined(separator: "\n")
+            let capped = lines.count > 420 ? String(lines.prefix(420)) + "…" : lines
+            summarySnippet = capped.isEmpty ? "" : "\n\nNovidades:\n\(capped)"
+        }
+
+        let sizeMB = candidate.dmgSizeBytes > 0
+            ? String(format: " (%.1f MB)", Double(candidate.dmgSizeBytes) / (1024.0 * 1024.0))
+            : ""
+
+        alert.informativeText = "Versão instalada: v\(currentVersion)\nNova versão: \(candidate.tagName)\(sizeMB)\n\nO instalador será verificado (SHA-256 + assinatura Apple Developer ID) e o Open Litchi será atualizado e reaberto automaticamente preservando seus dados em ~/.open-litchi.\(summarySnippet)"
+        alert.addButton(withTitle: "Atualizar e Reiniciar")
+        alert.addButton(withTitle: "Ver Notas no GitHub")
+        alert.addButton(withTitle: "Mais Tarde")
+
+        let resp = alert.runModal()
+        if resp == .alertFirstButtonReturn {
+            beginDownloadAndInstall(candidate: candidate)
+        } else if resp == .alertSecondButtonReturn {
+            NSWorkspace.shared.open(candidate.htmlURL)
+        }
+    }
+
+    private func beginDownloadAndInstall(candidate: ReleaseUpdateCandidate) {
+        guard !isInstalling else { return }
+        isInstalling = true
+        isCancelled = false
+        onUpdateStateChanged?()
+
+        let workDir = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("open-litchi-update-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(atPath: workDir, withIntermediateDirectories: true)
+
+        progressWindow.onCancel = { [weak self] in
+            self?.cancelActiveDownload(workDir: workDir)
+        }
+        progressWindow.update(
+            title: "Baixando Open Litchi \(candidate.tagName)…",
+            detail: "Iniciando download de \(candidate.dmgName)…",
+            fractionCompleted: 0.0,
+            cancellable: true
+        )
+        progressWindow.show()
+
+        downloadFileWithProgress(
+            from: candidate.dmgURL,
+            expectedBytes: candidate.dmgSizeBytes,
+            onProgress: { [weak self] written, total in
+                guard let self = self, !self.isCancelled else { return }
+                let frac: Double? = total > 0 ? Double(written) / Double(total) : nil
+                let mbWritten = Double(written) / (1024.0 * 1024.0)
+                let detail: String
+                if total > 0 {
+                    let mbTotal = Double(total) / (1024.0 * 1024.0)
+                    let pct = Int((Double(written) / Double(total)) * 100.0)
+                    detail = String(format: "%.1f MB de %.1f MB (%d%%)", mbWritten, mbTotal, pct)
+                } else {
+                    detail = String(format: "%.1f MB baixados…", mbWritten)
+                }
+                self.progressWindow.update(
+                    title: "Baixando Open Litchi \(candidate.tagName)…",
+                    detail: detail,
+                    fractionCompleted: frac,
+                    cancellable: true
+                )
+                self.onUpdateStateChanged?()
+            },
+            completion: { [weak self] result in
+                guard let self = self else { return }
+                switch result {
+                case .failure(let err):
+                    try? FileManager.default.removeItem(atPath: workDir)
+                    DispatchQueue.main.async {
+                        self.finishUpdateWithError(err)
+                    }
+                case .success(let downloadedTempURL):
+                    let dmgPath = (workDir as NSString).appendingPathComponent(candidate.dmgName)
+                    do {
+                        if FileManager.default.fileExists(atPath: dmgPath) {
+                            try FileManager.default.removeItem(atPath: dmgPath)
+                        }
+                        try FileManager.default.moveItem(at: downloadedTempURL, to: URL(fileURLWithPath: dmgPath))
+                    } catch {
+                        try? FileManager.default.removeItem(atPath: workDir)
+                        DispatchQueue.main.async {
+                            self.finishUpdateWithError(error)
+                        }
+                        return
+                    }
+                    self.verifyAndStageUpdate(candidate: candidate, dmgPath: dmgPath, workDir: workDir)
+                }
+            }
+        )
+    }
+
+    private func cancelActiveDownload(workDir: String) {
+        isCancelled = true
+        activeDownloadTask?.cancel()
+        activeDownloadTask = nil
+        activeDownloadSession?.invalidateAndCancel()
+        activeDownloadSession = nil
+        try? FileManager.default.removeItem(atPath: workDir)
+        isInstalling = false
+        progressWindow.close()
+        onUpdateStateChanged?()
+    }
+
+    private func finishUpdateWithError(_ error: Error) {
+        isInstalling = false
+        progressWindow.close()
+        onUpdateStateChanged?()
+
+        if let uErr = error as? UpdaterError, case .cancelled = uErr {
+            return
+        }
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+            return
+        }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Falha ao atualizar o Open Litchi"
+        alert.informativeText = error.localizedDescription
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+
+    private func verifyAndStageUpdate(candidate: ReleaseUpdateCandidate, dmgPath: String, workDir: String) {
+        DispatchQueue.main.async {
+            self.progressWindow.update(
+                title: "Verificando integridade e assinatura Apple…",
+                detail: "Validando SHA-256 e certificado Developer ID (\(Self.pinnedAppleTeamID))…",
+                fractionCompleted: nil,
+                cancellable: false
+            )
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            do {
+                let stagedAppPath = try Self.verifyDMGAndStageApp(
+                    candidate: candidate,
+                    dmgPath: dmgPath,
+                    workDir: workDir,
+                    requireTeamID: Self.resolveExpectedTeamID()
+                )
+
+                DispatchQueue.main.async {
+                    self.progressWindow.update(
+                        title: "Instalando Open Litchi \(candidate.tagName)…",
+                        detail: "Substituindo aplicativo e reiniciando serviços…",
+                        fractionCompleted: nil,
+                        cancellable: false
+                    )
+                    self.launchDetachedSwapAndTerminate(stagedAppPath: stagedAppPath, workDir: workDir)
+                }
+            } catch {
+                try? FileManager.default.removeItem(atPath: workDir)
+                DispatchQueue.main.async {
+                    self.finishUpdateWithError(error)
+                }
+            }
+        }
+    }
+
+    private func launchDetachedSwapAndTerminate(stagedAppPath: String, workDir: String) {
+        let fm = FileManager.default
+        let currentBundle = Bundle.main.bundlePath
+        let destAppPath: String
+        if currentBundle.hasSuffix(".app") && !currentBundle.hasPrefix("/Volumes/") {
+            destAppPath = currentBundle
+        } else if fm.isWritableFile(atPath: "/Applications") {
+            destAppPath = "/Applications/Open Litchi.app"
+        } else {
+            let userApps = (fm.homeDirectoryForCurrentUser.path as NSString).appendingPathComponent("Applications")
+            try? fm.createDirectory(atPath: userApps, withIntermediateDirectories: true)
+            destAppPath = (userApps as NSString).appendingPathComponent("Open Litchi.app")
+        }
+
+        let parentDir = (destAppPath as NSString).deletingLastPathComponent
+        let needsAdmin = !fm.isWritableFile(atPath: parentDir) ||
+            (fm.fileExists(atPath: destAppPath) && !fm.isWritableFile(atPath: destAppPath))
+
+        let config = LitchiRuntimeConfig.loadOrInitialize()
+        let updaterLogPath = (config.dataDir as NSString).appendingPathComponent("updater.log")
+        let home = fm.homeDirectoryForCurrentUser.path
+        let plistPath = (home as NSString).appendingPathComponent("Library/LaunchAgents/\(ServerController.launchAgentLabel).plist")
+        let scriptPath = (workDir as NSString).appendingPathComponent("apply-update.sh")
+
+        let swapScript = """
+        #!/bin/sh
+        set -eu
+
+        exec >> "$UPDATER_LOG" 2>&1
+        echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] Starting Open Litchi update swap (pid=$OLD_PID -> $DEST_APP)"
+
+        i=0
+        while kill -0 "$OLD_PID" 2>/dev/null; do
+          i=$((i + 1))
+          if [ "$i" -ge 75 ]; then
+            break
+          fi
+          sleep 0.2
+        done
+
+        BACKUP_APP="${DEST_APP}.backup.$$"
+        rm -rf "$BACKUP_APP"
+
+        replace_bundle() {
+          if [ -d "$DEST_APP" ]; then
+            mv "$DEST_APP" "$BACKUP_APP"
+          fi
+          if /usr/bin/ditto "$STAGED_APP" "$DEST_APP"; then
+            /usr/bin/xattr -cr "$DEST_APP" >/dev/null 2>&1 || true
+            rm -rf "$BACKUP_APP"
+            return 0
+          else
+            rm -rf "$DEST_APP" >/dev/null 2>&1 || true
+            if [ -d "$BACKUP_APP" ]; then
+              mv "$BACKUP_APP" "$DEST_APP" >/dev/null 2>&1 || true
+            fi
+            return 1
+          fi
+        }
+
+        if [ "$NEEDS_ADMIN" = "1" ]; then
+          /usr/bin/osascript - "$STAGED_APP" "$DEST_APP" <<'APPLESCRIPT'
+        on run argv
+          set stagedApp to item 1 of argv
+          set destApp to item 2 of argv
+          set cmd to "/bin/rm -rf " & quoted form of destApp & " && /usr/bin/ditto " & quoted form of stagedApp & " " & quoted form of destApp & " && /usr/bin/xattr -cr " & quoted form of destApp
+          do shell script cmd with administrator privileges
+        end run
+        APPLESCRIPT
+        else
+          replace_bundle
+        fi
+
+        BUNDLED_SERVER="${DEST_APP}/Contents/Resources/bin/litchi-server"
+        BUNDLED_CLI="${DEST_APP}/Contents/Resources/bin/litchi"
+
+        for candidate_dir in "${HOME}/.local/bin" "/usr/local/bin"; do
+          if [ -d "$candidate_dir" ] && [ -w "$candidate_dir" ]; then
+            if [ -e "${candidate_dir}/litchi" ] || [ -L "${candidate_dir}/litchi" ]; then
+              ln -sf "$BUNDLED_CLI" "${candidate_dir}/litchi" || true
+            fi
+            if [ -e "${candidate_dir}/litchi-server" ] || [ -L "${candidate_dir}/litchi-server" ]; then
+              ln -sf "$BUNDLED_SERVER" "${candidate_dir}/litchi-server" || true
+            fi
+          fi
+        done
+
+        if [ -f "$PLIST_PATH" ]; then
+          UID_NUM="$(id -u)"
+          cat > "$PLIST_PATH" <<EOF
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+          <key>Label</key>
+          <string>io.openlitchi.server</string>
+          <key>ProgramArguments</key>
+          <array>
+            <string>/bin/sh</string>
+            <string>-c</string>
+            <string>set -a; [ -f "\\$HOME/.open-litchi/server.env" ] &amp;&amp; . "\\$HOME/.open-litchi/server.env"; set +a; exec "${BUNDLED_SERVER}"</string>
+          </array>
+          <key>EnvironmentVariables</key>
+          <dict>
+            <key>HOME</key>
+            <string>${HOME}</string>
+            <key>PATH</key>
+            <string>${DEST_APP}/Contents/Resources/bin:${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/Applications/Tailscale.app/Contents/MacOS:/usr/bin:/bin:/usr/sbin:/sbin</string>
+          </dict>
+          <key>WorkingDirectory</key>
+          <string>${DATA_DIR}</string>
+          <key>RunAtLoad</key>
+          <true/>
+          <key>KeepAlive</key>
+          <true/>
+          <key>StandardOutPath</key>
+          <string>${LOG_FILE}</string>
+          <key>StandardErrorPath</key>
+          <string>${LOG_FILE}</string>
+        </dict>
+        </plist>
+        EOF
+          /bin/launchctl bootout "gui/${UID_NUM}" "$PLIST_PATH" >/dev/null 2>&1 || /bin/launchctl unload "$PLIST_PATH" >/dev/null 2>&1 || true
+          if ! /bin/launchctl bootstrap "gui/${UID_NUM}" "$PLIST_PATH" >/dev/null 2>&1; then
+            /bin/launchctl load -w "$PLIST_PATH" >/dev/null 2>&1 || true
+          fi
+        fi
+
+        rm -rf "$WORK_DIR" >/dev/null 2>&1 || true
+        echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] Relaunching updated Open Litchi at $DEST_APP"
+        /usr/bin/open "$DEST_APP"
+        """ + "\n"
+
+        do {
+            try swapScript.write(toFile: scriptPath, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptPath)
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/nohup")
+            proc.arguments = ["/bin/sh", scriptPath]
+            var env = ProcessInfo.processInfo.environment
+            env["HOME"] = home
+            env["OLD_PID"] = String(ProcessInfo.processInfo.processIdentifier)
+            env["STAGED_APP"] = stagedAppPath
+            env["DEST_APP"] = destAppPath
+            env["WORK_DIR"] = workDir
+            env["NEEDS_ADMIN"] = needsAdmin ? "1" : "0"
+            env["PLIST_PATH"] = plistPath
+            env["DATA_DIR"] = config.dataDir
+            env["LOG_FILE"] = config.logFilePath
+            env["UPDATER_LOG"] = updaterLogPath
+            proc.environment = env
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            try proc.run()
+
+            NSApp.terminate(nil)
+        } catch {
+            try? fm.removeItem(atPath: workDir)
+            finishUpdateWithError(error)
+        }
+    }
+
+    // MARK: - URLSessionDownloadDelegate
+
+    private func downloadFileWithProgress(
+        from url: URL,
+        expectedBytes: Int64,
+        onProgress: @escaping (Int64, Int64) -> Void,
+        completion: @escaping (Result<URL, Error>) -> Void
+    ) {
+        downloadProgressHandler = onProgress
+        downloadCompletionHandler = completion
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = 1800
+        let session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        activeDownloadSession = session
+
+        var req = URLRequest(url: url)
+        req.setValue("OpenLitchi-macOS-Updater", forHTTPHeaderField: "User-Agent")
+        let task = session.downloadTask(with: req)
+        task.countOfBytesClientExpectsToReceive = expectedBytes > 0 ? expectedBytes : NSURLSessionTransferSizeUnknown
+        activeDownloadTask = task
+        task.resume()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        let handler = downloadProgressHandler
+        DispatchQueue.main.async {
+            handler?(totalBytesWritten, totalBytesExpectedToWrite)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        let completion = downloadCompletionHandler
+        downloadCompletionHandler = nil
+        downloadProgressHandler = nil
+        activeDownloadTask = nil
+
+        if let http = downloadTask.response as? HTTPURLResponse,
+           !(200...299).contains(http.statusCode) {
+            session.finishTasksAndInvalidate()
+            activeDownloadSession = nil
+            completion?(.failure(UpdaterError.invalidResponse("HTTP \(http.statusCode) ao baixar .dmg")))
+            return
+        }
+
+        let preserved = URL(fileURLWithPath: (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("open-litchi-dl-\(UUID().uuidString).dmg"))
+        do {
+            try FileManager.default.moveItem(at: location, to: preserved)
+            session.finishTasksAndInvalidate()
+            activeDownloadSession = nil
+            completion?(.success(preserved))
+        } catch {
+            session.finishTasksAndInvalidate()
+            activeDownloadSession = nil
+            completion?(.failure(error))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let error = error else { return }
+        let completion = downloadCompletionHandler
+        downloadCompletionHandler = nil
+        downloadProgressHandler = nil
+        activeDownloadTask = nil
+        session.finishTasksAndInvalidate()
+        activeDownloadSession = nil
+        completion?(.failure(error))
+    }
+
+    // MARK: - Static Release Discovery & Cryptographic Verification Helpers
+
+    static func resolveExpectedTeamID() -> String? {
+        if let override = ProcessInfo.processInfo.environment["LITCHI_EXPECTED_TEAM_ID"] {
+            let trimmed = override.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        let ownInfo = inspectCodesign(atPath: Bundle.main.bundlePath)
+        if let ownTeam = ownInfo.teamID, !ownTeam.isEmpty, ownTeam != "not set" {
+            return ownTeam
+        }
+        return pinnedAppleTeamID
+    }
+
+    static func fetchLatestCandidate(
+        from endpoint: URL,
+        arch: String,
+        completion: @escaping (Result<ReleaseUpdateCandidate, Error>) -> Void
+    ) {
+        var req = URLRequest(url: endpoint)
+        req.timeoutInterval = 15
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("OpenLitchi-macOS-Updater", forHTTPHeaderField: "User-Agent")
+
+        URLSession.shared.dataTask(with: req) { data, response, error in
+            if let error = error {
+                completion(.failure(error))
+                return
+            }
+            guard let http = response as? HTTPURLResponse else {
+                completion(.failure(UpdaterError.invalidResponse("Sem resposta HTTP")))
+                return
+            }
+            guard (200...299).contains(http.statusCode), let data = data else {
+                completion(.failure(UpdaterError.invalidResponse("HTTP \(http.statusCode)")))
+                return
+            }
+            do {
+                let candidate = try parseReleaseCandidate(from: data, arch: arch)
+                completion(.success(candidate))
+            } catch {
+                completion(.failure(error))
+            }
+        }.resume()
+    }
+
+    static func parseReleaseCandidate(from jsonData: Data, arch: String) throws -> ReleaseUpdateCandidate {
+        guard let obj = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
+            throw UpdaterError.invalidResponse("JSON inválido")
+        }
+        if (obj["draft"] as? Bool) == true {
+            throw UpdaterError.invalidResponse("Release marcada como rascunho (draft)")
+        }
+        guard let tagName = (obj["tag_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let semVer = SemVer(parsing: tagName) else {
+            throw UpdaterError.invalidResponse("Tag SemVer ausente ou inválida")
+        }
+
+        let htmlURLStr = (obj["html_url"] as? String) ?? "https://github.com/prometeucorp/open-litchi/releases/tag/\(tagName)"
+        let htmlURL = URL(string: htmlURLStr) ?? URL(string: "https://github.com/prometeucorp/open-litchi/releases")!
+        let body = (obj["body"] as? String) ?? ""
+        let assets = (obj["assets"] as? [[String: Any]]) ?? []
+
+        let archSuffix = "darwin-\(arch).dmg"
+        var selectedDMG: (name: String, url: URL, size: Int64)?
+        var fallbackDMG: (name: String, url: URL, size: Int64)?
+        var checksumsURL: URL?
+
+        for asset in assets {
+            guard let name = asset["name"] as? String,
+                  let dlStr = asset["browser_download_url"] as? String,
+                  let dlURL = URL(string: dlStr) else {
+                continue
+            }
+            let size = (asset["size"] as? NSNumber)?.int64Value ?? 0
+            if name == "checksums.txt" {
+                checksumsURL = dlURL
+            } else if name.lowercased().hasSuffix(archSuffix.lowercased()) {
+                selectedDMG = (name, dlURL, size)
+            } else if name == "Open-Litchi.dmg" || name.lowercased().hasSuffix("darwin-universal.dmg") {
+                fallbackDMG = (name, dlURL, size)
+            }
+        }
+
+        guard let dmg = selectedDMG ?? fallbackDMG else {
+            throw UpdaterError.missingDMGAsset(arch)
+        }
+
+        return ReleaseUpdateCandidate(
+            tagName: tagName,
+            version: semVer,
+            htmlURL: htmlURL,
+            releaseNotes: body,
+            dmgName: dmg.name,
+            dmgURL: dmg.url,
+            dmgSizeBytes: dmg.size,
+            checksumsURL: checksumsURL
+        )
+    }
+
+    static func verifyDMGAndStageApp(
+        candidate: ReleaseUpdateCandidate,
+        dmgPath: String,
+        workDir: String,
+        requireTeamID: String?
+    ) throws -> String {
+        // 1. Verify SHA-256 against checksums.txt when published in the release
+        if let checksumsURL = candidate.checksumsURL {
+            var req = URLRequest(url: checksumsURL)
+            req.timeoutInterval = 20
+            req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            req.setValue("OpenLitchi-macOS-Updater", forHTTPHeaderField: "User-Agent")
+
+            let sem = DispatchSemaphore(value: 0)
+            var fetchedText: String?
+            var fetchErr: Error?
+            let csSession = URLSession(configuration: .ephemeral)
+            defer { csSession.finishTasksAndInvalidate() }
+            csSession.dataTask(with: req) { data, resp, err in
+                defer { sem.signal() }
+                if let err = err {
+                    fetchErr = err
+                    return
+                }
+                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                      let data = data,
+                      let str = String(data: data, encoding: .utf8) else {
+                    fetchErr = UpdaterError.invalidResponse("Falha ao baixar checksums.txt")
+                    return
+                }
+                fetchedText = str
+            }.resume()
+            sem.wait()
+
+            if let err = fetchErr {
+                throw err
+            }
+            guard let checksumsText = fetchedText,
+                  let expectedHash = parseSHA256(forFilename: candidate.dmgName, inChecksums: checksumsText) else {
+                throw UpdaterError.checksumEntryMissing(candidate.dmgName)
+            }
+
+            let actualHash = try computeFileSHA256(atPath: dmgPath)
+            if actualHash.lowercased() != expectedHash.lowercased() {
+                throw UpdaterError.checksumMismatch(expected: expectedHash, actual: actualHash)
+            }
+        }
+
+        // 2. Mount the DMG privately and read-only
+        let mountDir = (workDir as NSString).appendingPathComponent("mnt")
+        try FileManager.default.createDirectory(atPath: mountDir, withIntermediateDirectories: true)
+
+        let attach = runCaptured(
+            "/usr/bin/hdiutil",
+            ["attach", "-nobrowse", "-readonly", "-mountpoint", mountDir, dmgPath]
+        )
+        guard attach.status == 0 else {
+            throw UpdaterError.mountFailed(attach.stderr.isEmpty ? attach.stdout : attach.stderr)
+        }
+        defer {
+            _ = runCaptured("/usr/bin/hdiutil", ["detach", mountDir, "-force"])
+        }
+
+        let mountedAppPath = (mountDir as NSString).appendingPathComponent("Open Litchi.app")
+        guard FileManager.default.fileExists(atPath: mountedAppPath) else {
+            throw UpdaterError.appBundleMissingInDMG
+        }
+
+        // 3. Verify Apple Code Signature & Team Identifier
+        let verifyRes = runCaptured("/usr/bin/codesign", ["--verify", "--deep", "--strict", mountedAppPath])
+        guard verifyRes.status == 0 else {
+            throw UpdaterError.signatureInvalid(verifyRes.stderr.isEmpty ? verifyRes.stdout : verifyRes.stderr)
+        }
+
+        let sigInfo = inspectCodesign(atPath: mountedAppPath)
+        if let bundleID = sigInfo.identifier, !bundleID.isEmpty, bundleID != expectedBundleID {
+            throw UpdaterError.bundleIDMismatch(expected: expectedBundleID, actual: bundleID)
+        }
+        if let expectedTeam = requireTeamID, !expectedTeam.isEmpty {
+            let actualTeam = sigInfo.teamID ?? "ausente"
+            guard actualTeam == expectedTeam else {
+                throw UpdaterError.teamIDMismatch(expected: expectedTeam, actual: actualTeam)
+            }
+        }
+
+        // 4. Copy verified .app into local staging folder before unmounting
+        let stagedAppPath = (workDir as NSString).appendingPathComponent("Open Litchi.app")
+        let dittoRes = runCaptured("/usr/bin/ditto", [mountedAppPath, stagedAppPath])
+        guard dittoRes.status == 0 else {
+            throw UpdaterError.copyFailed(dittoRes.stderr)
+        }
+        _ = runCaptured("/usr/bin/xattr", ["-cr", stagedAppPath])
+
+        let stagedExec = (stagedAppPath as NSString).appendingPathComponent("Contents/MacOS/OpenLitchi")
+        guard FileManager.default.isExecutableFile(atPath: stagedExec) else {
+            throw UpdaterError.copyFailed("Executável principal ausente no bundle preparado.")
+        }
+
+        return stagedAppPath
+    }
+
+    static func parseSHA256(forFilename target: String, inChecksums text: String) -> String? {
+        for rawLine in text.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") { continue }
+            let parts = trimmed.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" })
+            guard parts.count == 2 else { continue }
+            let hash = String(parts[0]).trimmingCharacters(in: .whitespaces)
+            var file = String(parts[1]).trimmingCharacters(in: .whitespaces)
+            if file.hasPrefix("*") {
+                file.removeFirst()
+            }
+            let baseName = (file as NSString).lastPathComponent
+            if file == target || baseName == target {
+                return hash
+            }
+        }
+        return nil
+    }
+
+    static func computeFileSHA256(atPath path: String) throws -> String {
+        guard let fh = FileHandle(forReadingAtPath: path) else {
+            throw UpdaterError.copyFailed("Não foi possível ler o arquivo \(path) para hash SHA-256.")
+        }
+        defer { try? fh.close() }
+
+        var hasher = SHA256()
+        while autoreleasepool(invoking: {
+            let chunk = fh.readData(ofLength: 1024 * 1024)
+            if chunk.isEmpty { return false }
+            hasher.update(data: chunk)
+            return true
+        }) {}
+
+        let digest = hasher.finalize()
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func inspectCodesign(atPath path: String) -> (identifier: String?, teamID: String?) {
+        let res = runCaptured("/usr/bin/codesign", ["-dv", "--verbose=2", path])
+        let combined = res.stderr + "\n" + res.stdout
+        var identifier: String?
+        var teamID: String?
+        for line in combined.components(separatedBy: .newlines) {
+            if line.hasPrefix("Identifier=") {
+                identifier = String(line.dropFirst("Identifier=".count)).trimmingCharacters(in: .whitespaces)
+            } else if line.hasPrefix("TeamIdentifier=") {
+                teamID = String(line.dropFirst("TeamIdentifier=".count)).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return (identifier, teamID)
+    }
+
+    private static func runCaptured(_ launchPath: String, _ arguments: [String]) -> (status: Int32, stdout: String, stderr: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: launchPath)
+        proc.arguments = arguments
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        do {
+            try proc.run()
+            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            return (
+                proc.terminationStatus,
+                String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+                String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            )
+        } catch {
+            return (-1, "", error.localizedDescription)
+        }
+    }
+}
+
 // MARK: - Secondary Window for Authenticated Previews / Artifacts
 
 final class SecondaryPreviewWindowController: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate {
@@ -803,10 +1865,13 @@ final class SecondaryPreviewWindowController: NSObject, NSWindowDelegate, WKNavi
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     private let server = ServerController()
+    private let updater = AppUpdater()
     private var mainWindow: NSWindow!
     private var webView: WKWebView!
     private var statusItem: NSStatusItem!
     private var statusMenuHeaderItem: NSMenuItem!
+    private var statusUpdateMenuItem: NSMenuItem!
+    private var appMenuUpdateItem: NSMenuItem!
     private var launchAgentMenuItem: NSMenuItem!
     private var secondaryWindows: [SecondaryPreviewWindowController] = []
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
@@ -819,6 +1884,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         setupStatusItem()
         setupMainWindow()
 
+        updater.currentServerVersionProvider = { [weak self] in
+            if case .running(let ver, _) = self?.server.state {
+                return ver
+            }
+            return nil
+        }
+        updater.onUpdateStateChanged = { [weak self] in
+            self?.refreshUpdateMenuItems()
+        }
+
         server.onStateChange = { [weak self] newState in
             self?.handleServerStateChange(newState)
         }
@@ -829,6 +1904,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         renderLoadingScreen(message: "Iniciando Open Litchi Control Tower…", errorDetail: nil)
         showMainWindow()
         server.start()
+        updater.startAutomaticChecks()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -846,6 +1922,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        updater.stopAutomaticChecks()
         server.shutdownForAppQuit()
     }
 
@@ -994,6 +2071,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         statusMenuHeaderItem.isEnabled = false
         menu.addItem(statusMenuHeaderItem)
 
+        statusUpdateMenuItem = NSMenuItem(
+            title: "Verificar Atualizações…",
+            action: #selector(checkForUpdatesAction),
+            keyEquivalent: ""
+        )
+        statusUpdateMenuItem.target = self
+        menu.addItem(statusUpdateMenuItem)
+
         menu.addItem(.separator())
 
         let openItem = NSMenuItem(title: "Abrir Control Tower", action: #selector(showMainWindow), keyEquivalent: "o")
@@ -1052,7 +2137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         statusItem.menu = menu
     }
 
-    private static func makeStatusBarTemplateIcon() -> NSImage {
+    private static func makeStatusBarTemplateIcon(hasUpdateBadge: Bool = false) -> NSImage {
         let size = NSSize(width: 18, height: 18)
         let img = NSImage(size: size, flipped: false) { rect in
             let center = CGPoint(x: rect.midX, y: rect.midY)
@@ -1077,10 +2162,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             let dotRect = NSRect(x: center.x - dotR, y: center.y - dotR, width: dotR * 2, height: dotR * 2)
             NSColor.black.setFill()
             NSBezierPath(ovalIn: dotRect).fill()
+
+            if hasUpdateBadge {
+                let badgeCenter = CGPoint(x: 14.3, y: 14.3)
+                let clearR: CGFloat = 3.1
+                let badgeR: CGFloat = 2.1
+                NSGraphicsContext.current?.compositingOperation = .clear
+                NSBezierPath(ovalIn: NSRect(
+                    x: badgeCenter.x - clearR,
+                    y: badgeCenter.y - clearR,
+                    width: clearR * 2,
+                    height: clearR * 2
+                )).fill()
+                NSGraphicsContext.current?.compositingOperation = .sourceOver
+                NSColor.black.setFill()
+                NSBezierPath(ovalIn: NSRect(
+                    x: badgeCenter.x - badgeR,
+                    y: badgeCenter.y - badgeR,
+                    width: badgeR * 2,
+                    height: badgeR * 2
+                )).fill()
+            }
             return true
         }
         img.isTemplate = true
         return img
+    }
+
+    private func refreshUpdateMenuItems() {
+        let title: String
+        let hasBadge: Bool
+
+        if updater.isInstalling {
+            let tag = updater.availableUpdate?.tagName ?? "nova versão"
+            title = "↻ Atualizando para \(tag)…"
+            hasBadge = true
+        } else if updater.isChecking {
+            title = "Verificando Atualizações…"
+            hasBadge = (updater.availableUpdate != nil)
+        } else if let candidate = updater.availableUpdate, candidate.version > updater.currentVersion {
+            title = "⬆ Atualizar para \(candidate.tagName)…"
+            hasBadge = true
+        } else {
+            title = "Verificar Atualizações…"
+            hasBadge = false
+        }
+
+        statusUpdateMenuItem?.title = title
+        appMenuUpdateItem?.title = title
+
+        if let button = statusItem?.button {
+            button.image = Self.makeStatusBarTemplateIcon(hasUpdateBadge: hasBadge)
+            button.image?.isTemplate = true
+            if hasBadge, let candidate = updater.availableUpdate {
+                button.toolTip = "Open Litchi — Atualização \(candidate.tagName) disponível"
+            }
+        }
     }
 
     private func handleServerStateChange(_ state: ServerState) {
@@ -1092,7 +2229,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             statusItem.button?.toolTip = "Open Litchi — Iniciando servidor…"
         case .running(let version, let mode):
             statusMenuHeaderItem?.title = "● Online · \(version) (:\(server.config.listenPort) · \(mode.label))"
-            statusItem.button?.toolTip = "Open Litchi — Online (\(version))"
+            if let candidate = updater.availableUpdate, candidate.version > updater.currentVersion {
+                statusItem.button?.toolTip = "Open Litchi — Online (\(version)) · Atualização \(candidate.tagName) disponível"
+            } else {
+                statusItem.button?.toolTip = "Open Litchi — Online (\(version))"
+            }
+            refreshUpdateMenuItems()
         case .error(let msg):
             statusMenuHeaderItem?.title = "● Erro no servidor (:\(server.config.listenPort))"
             statusItem.button?.toolTip = "Open Litchi — \(msg)"
@@ -1114,6 +2256,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         appMenuItem.submenu = appMenu
 
         appMenu.addItem(withTitle: "Sobre o Open Litchi", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+
+        appMenuUpdateItem = NSMenuItem(
+            title: "Verificar Atualizações…",
+            action: #selector(checkForUpdatesAction),
+            keyEquivalent: ""
+        )
+        appMenuUpdateItem.target = self
+        appMenu.addItem(appMenuUpdateItem)
+
         appMenu.addItem(.separator())
 
         let hideItem = NSMenuItem(title: "Ocultar Open Litchi", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
@@ -1354,6 +2505,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         NSWorkspace.shared.open(dirURL)
     }
 
+    @objc private func checkForUpdatesAction() {
+        updater.promptOrCheckForUpdates()
+    }
+
     @objc private func quitApp() {
         NSApp.terminate(nil)
     }
@@ -1540,6 +2695,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 }
 
 // MARK: - Entry Point
+
+if CommandLine.arguments.contains("--self-test-updater") {
+    let endpointStr = ProcessInfo.processInfo.environment["LITCHI_UPDATE_API_URL"] ?? AppUpdater.defaultLatestReleaseAPI
+    guard let endpoint = URL(string: endpointStr) else {
+        fputs("Invalid LITCHI_UPDATE_API_URL\n", stderr)
+        exit(2)
+    }
+    let arch: String = {
+        #if arch(arm64)
+        return "arm64"
+        #else
+        return "amd64"
+        #endif
+    }()
+    let sem = DispatchSemaphore(value: 0)
+    var fetchedResult: Result<ReleaseUpdateCandidate, Error>?
+    AppUpdater.fetchLatestCandidate(from: endpoint, arch: arch) { res in
+        fetchedResult = res
+        sem.signal()
+    }
+    sem.wait()
+
+    guard let res = fetchedResult else { exit(1) }
+    switch res {
+    case .failure(let err):
+        fputs("fetch failed: \(err.localizedDescription)\n", stderr)
+        exit(1)
+    case .success(let cand):
+        if CommandLine.arguments.contains("--verify-dmg") {
+            let work = (NSTemporaryDirectory() as NSString).appendingPathComponent("litchi-upd-test-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(atPath: work) }
+            do {
+                try FileManager.default.createDirectory(atPath: work, withIntermediateDirectories: true)
+                let dmgData = try Data(contentsOf: cand.dmgURL)
+                let dmgPath = (work as NSString).appendingPathComponent(cand.dmgName)
+                try dmgData.write(to: URL(fileURLWithPath: dmgPath))
+                let staged = try AppUpdater.verifyDMGAndStageApp(
+                    candidate: cand,
+                    dmgPath: dmgPath,
+                    workDir: work,
+                    requireTeamID: AppUpdater.resolveExpectedTeamID()
+                )
+                print("OK tag=\(cand.tagName) dmg=\(cand.dmgName) staged=\(staged)")
+                exit(0)
+            } catch {
+                fputs("verify failed: \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+        } else {
+            print("OK tag=\(cand.tagName) version=\(cand.version) dmg=\(cand.dmgName)")
+            exit(0)
+        }
+    }
+}
 
 let app = NSApplication.shared
 let delegate = AppDelegate()

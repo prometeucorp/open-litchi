@@ -73,7 +73,7 @@ brew services start open-litchi
 
 #### Option C — Native macOS Desktop App (`Open Litchi.app` + Menu Bar)
 
-Builds and installs a self-contained macOS `.app` (`AppKit` + `WKWebView`, bundled `litchi-server` & `litchi` CLI, automatic token login, and Menu Bar background daemon supervision so Zero-NAT SSH and remote nodes stay online even when the window is closed), plus a drag-and-drop `.dmg` installer:
+Builds and installs a self-contained macOS `.app` (`AppKit` + `WKWebView`, bundled `litchi-server` & `litchi` CLI, automatic token login, Menu Bar background daemon supervision so Zero-NAT SSH and remote nodes stay online even when the window is closed, and a built-in 1-click Auto-Updater against GitHub Releases verified via SHA-256 + Apple Developer ID Team `6MQT6A482B`), plus a drag-and-drop `.dmg` installer:
 
 ```bash
 make install-macos   # Builds Open Litchi.app + .dmg, installs into /Applications, and opens it
