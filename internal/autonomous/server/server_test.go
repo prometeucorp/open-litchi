@@ -431,39 +431,39 @@ func TestRunLifecycleInlineAndAttachLeaseRules(t *testing.T) {
 		t.Fatalf("expected owned environment destroyed on DELETE run, got %q", envCur.State)
 	}
 
-	// 2. Mode A: Attach to existing shared Orca environment -> 409 without force, succeeds with force,
-	//    blocks second autonomous run even with force, and restores Orca lease on stop!
+	// 2. Mode A: Attach to existing shared SSH/client environment -> 409 without force, succeeds with force,
+	//    blocks second autonomous run even with force, and restores shared lease on stop!
 	envResp := s.doJSON(http.MethodPost, "/api/v1/environments", map[string]any{
-		"name":             "Orca Dev",
-		"slug":             "orca-dev",
-		"lease_owner_type": "orca",
-		"lease_owner_id":   "orca-wt-1",
+		"name":             "SSH Dev",
+		"slug":             "ssh-dev",
+		"lease_owner_type": "client",
+		"lease_owner_id":   "client-wt-1",
 		"lease_mode":       "shared",
 		"wait_ready":       true,
 	}, nil)
 	if envResp.StatusCode != http.StatusCreated {
-		t.Fatalf("create orca env status=%d", envResp.StatusCode)
+		t.Fatalf("create shared env status=%d", envResp.StatusCode)
 	}
-	var orcaEnv hub.EnvironmentResponse
-	decodeJSON(t, envResp, &orcaEnv)
+	var sharedEnv hub.EnvironmentResponse
+	decodeJSON(t, envResp, &sharedEnv)
 
 	// Without force_acquire_lease -> 409 environment_leased.
 	conflictResp := s.doJSON(http.MethodPost, "/api/v1/runs", map[string]any{
-		"environment_id": orcaEnv.ID,
+		"environment_id": sharedEnv.ID,
 		"prompt":         "Fix bug",
 	}, nil)
 	if conflictResp.StatusCode != http.StatusConflict {
-		t.Fatalf("expected 409 attaching to shared orca env without force, got %d", conflictResp.StatusCode)
+		t.Fatalf("expected 409 attaching to shared env without force, got %d", conflictResp.StatusCode)
 	}
 	var errBody hub.APIErrorBody
 	decodeJSON(t, conflictResp, &errBody)
-	if errBody.Code != "environment_leased" || errBody.Lease == nil || errBody.Lease.OwnerType != "orca" {
+	if errBody.Code != "environment_leased" || errBody.Lease == nil || errBody.Lease.OwnerType != "client" {
 		t.Fatalf("unexpected 409 lease conflict: %+v", errBody)
 	}
 
-	// With force_acquire_lease=true -> preempts shared Orca lease!
+	// With force_acquire_lease=true -> preempts shared client lease!
 	attachResp := s.doJSON(http.MethodPost, "/api/v1/runs", map[string]any{
-		"environment_id":      orcaEnv.ID,
+		"environment_id":      sharedEnv.ID,
 		"force_acquire_lease": true,
 		"prompt":              "Fix bug",
 	}, nil)
@@ -478,7 +478,7 @@ func TestRunLifecycleInlineAndAttachLeaseRules(t *testing.T) {
 
 	// Second run on same env MUST FAIL 409 EVEN WITH force_acquire_lease=true!
 	secondResp := s.doJSON(http.MethodPost, "/api/v1/runs", map[string]any{
-		"environment_id":      orcaEnv.ID,
+		"environment_id":      sharedEnv.ID,
 		"force_acquire_lease": true,
 		"prompt":              "Second concurrent run",
 	}, nil)
@@ -494,20 +494,20 @@ func TestRunLifecycleInlineAndAttachLeaseRules(t *testing.T) {
 		return len(fn.runStarts) >= 2
 	}, "attached run started")
 
-	// Transition attached run to ready_for_review -> restores shared Orca lease while preserving priorLeases!
+	// Transition attached run to ready_for_review -> restores shared client lease while preserving priorLeases!
 	if err := fn.rpc.Call(context.Background(), autoproto.RPCServerRunState, autoproto.RunStateNotification{
 		RunID: attachedRun.ID,
-		EnvID: orcaEnv.ID,
+		EnvID: sharedEnv.ID,
 		State: autoproto.RunStateReadyForReview,
 	}, nil); err != nil {
 		t.Fatalf("attached run ready_for_review: %v", err)
 	}
-	reviewEnv, _ := s.hub.GetEnvironment(context.Background(), orcaEnv.ID)
-	if reviewEnv.Lease.Mode != l1store.LeaseModeShared || reviewEnv.Lease.OwnerType != "orca" || reviewEnv.Lease.OwnerID != "orca-wt-1" {
-		t.Fatalf("expected shared orca lease restored during ready_for_review, got %+v", reviewEnv.Lease)
+	reviewEnv, _ := s.hub.GetEnvironment(context.Background(), sharedEnv.ID)
+	if reviewEnv.Lease.Mode != l1store.LeaseModeShared || reviewEnv.Lease.OwnerType != "client" || reviewEnv.Lease.OwnerID != "client-wt-1" {
+		t.Fatalf("expected shared client lease restored during ready_for_review, got %+v", reviewEnv.Lease)
 	}
 
-	// Follow-up message after ready_for_review MUST succeed (re-acquiring exclusive lease over remembered Orca lease)!
+	// Follow-up message after ready_for_review MUST succeed (re-acquiring exclusive lease over remembered client lease)!
 	msgResp := s.doJSON(http.MethodPost, "/api/v1/runs/"+attachedRun.ID+"/messages", map[string]any{
 		"message": "Also update docs",
 	}, nil)
@@ -517,7 +517,7 @@ func TestRunLifecycleInlineAndAttachLeaseRules(t *testing.T) {
 		t.Fatalf("expected 200 on follow-up message after ready_for_review, got %d: %s", msgResp.StatusCode, string(raw))
 	}
 	msgResp.Body.Close()
-	reacqEnv, _ := s.hub.GetEnvironment(context.Background(), orcaEnv.ID)
+	reacqEnv, _ := s.hub.GetEnvironment(context.Background(), sharedEnv.ID)
 	if reacqEnv.Lease.Mode != l1store.LeaseModeExclusive || reacqEnv.Lease.OwnerType != l1store.LeaseOwnerAutonomous || reacqEnv.Lease.OwnerID != attachedRun.ID {
 		t.Fatalf("expected exclusive autonomous lease re-acquired on follow-up message, got %+v", reacqEnv.Lease)
 	}
@@ -530,12 +530,12 @@ func TestRunLifecycleInlineAndAttachLeaseRules(t *testing.T) {
 	// follow-up message MUST still fail 409 even with force_acquire_lease=true!
 	if err := fn.rpc.Call(context.Background(), autoproto.RPCServerRunState, autoproto.RunStateNotification{
 		RunID: attachedRun.ID,
-		EnvID: orcaEnv.ID,
+		EnvID: sharedEnv.ID,
 		State: autoproto.RunStateReadyForReview,
 	}, nil); err != nil {
 		t.Fatalf("attached run second ready_for_review: %v", err)
 	}
-	if _, err := s.store.AcquireEnvironmentLease(context.Background(), orcaEnv.ID, l1store.LeaseModeExclusive, l1store.LeaseOwnerAutonomous, "other-run-id", time.Hour, true); err != nil {
+	if _, err := s.store.AcquireEnvironmentLease(context.Background(), sharedEnv.ID, l1store.LeaseModeExclusive, l1store.LeaseOwnerAutonomous, "other-run-id", time.Hour, true); err != nil {
 		t.Fatalf("simulate competing exclusive lease: %v", err)
 	}
 	blockedMsg := s.doJSON(http.MethodPost, "/api/v1/runs/"+attachedRun.ID+"/messages", map[string]any{
@@ -546,8 +546,8 @@ func TestRunLifecycleInlineAndAttachLeaseRules(t *testing.T) {
 		t.Fatalf("expected 409 when competing exclusive lease holds env, got %d", blockedMsg.StatusCode)
 	}
 	blockedMsg.Body.Close()
-	// Release competing lease back to Orca shared lease, re-acquire via follow-up message, then stop.
-	_ = s.store.ReleaseEnvironmentLease(context.Background(), orcaEnv.ID, "other-run-id", "orca", "orca-wt-1")
+	// Release competing lease back to client shared lease, re-acquire via follow-up message, then stop.
+	_ = s.store.ReleaseEnvironmentLease(context.Background(), sharedEnv.ID, "other-run-id", "client", "client-wt-1")
 	msgResp2 := s.doJSON(http.MethodPost, "/api/v1/runs/"+attachedRun.ID+"/messages", map[string]any{
 		"message": "Proceed now",
 	}, nil)
@@ -556,30 +556,30 @@ func TestRunLifecycleInlineAndAttachLeaseRules(t *testing.T) {
 	}
 	msgResp2.Body.Close()
 
-	// Stop attached run -> restores shared Orca lease and clears remembered prior lease!
+	// Stop attached run -> restores shared client lease and clears remembered prior lease!
 	stopResp := s.doJSON(http.MethodPost, "/api/v1/runs/"+attachedRun.ID+"/stop", nil, nil)
 	if stopResp.StatusCode != http.StatusOK {
 		t.Fatalf("stop run status=%d", stopResp.StatusCode)
 	}
 	stopResp.Body.Close()
 
-	restoredEnv, _ := s.hub.GetEnvironment(context.Background(), orcaEnv.ID)
-	if restoredEnv.Lease.Mode != l1store.LeaseModeShared || restoredEnv.Lease.OwnerType != "orca" || restoredEnv.Lease.OwnerID != "orca-wt-1" {
-		t.Fatalf("expected shared orca lease restored after stop, got %+v", restoredEnv.Lease)
+	restoredEnv, _ := s.hub.GetEnvironment(context.Background(), sharedEnv.ID)
+	if restoredEnv.Lease.Mode != l1store.LeaseModeShared || restoredEnv.Lease.OwnerType != "client" || restoredEnv.Lease.OwnerID != "client-wt-1" {
+		t.Fatalf("expected shared client lease restored after stop, got %+v", restoredEnv.Lease)
 	}
 	if _, stillTracked := s.mod.getPriorLease(attachedRun.ID); stillTracked {
 		t.Fatalf("expected priorLeases entry cleared after stop")
 	}
 
-	// Delete attached run (default destroy_environment = false) MUST keep Orca environment running!
+	// Delete attached run (default destroy_environment = false) MUST keep shared environment running!
 	delAttached := s.doJSON(http.MethodDelete, "/api/v1/runs/"+attachedRun.ID, nil, nil)
 	if delAttached.StatusCode != http.StatusOK {
 		t.Fatalf("delete attached run status=%d", delAttached.StatusCode)
 	}
 	delAttached.Body.Close()
-	afterDelEnv, _ := s.hub.GetEnvironment(context.Background(), orcaEnv.ID)
+	afterDelEnv, _ := s.hub.GetEnvironment(context.Background(), sharedEnv.ID)
 	if afterDelEnv.State != l1proto.EnvStateRunning {
-		t.Fatalf("expected attached Orca env to remain running after deleting run, got %q", afterDelEnv.State)
+		t.Fatalf("expected attached shared env to remain running after deleting run, got %q", afterDelEnv.State)
 	}
 }
 
@@ -722,7 +722,7 @@ func TestLLMProxyPerProviderSelectiveAndBudgetCap(t *testing.T) {
 	// 0. Pure-L1 environment creation MUST NOT inject dead 127.0.0.1:9102 LLM proxy
 	//    URLs (no :9102 relay is started during L1 vm.setup/vm.resume).
 	l1EnvResp := s.doJSON(http.MethodPost, "/api/v1/environments", map[string]any{
-		"name":       "Pure L1 Orca Env",
+		"name":       "Pure L1 SSH Env",
 		"slug":       "pure-l1-env",
 		"wait_ready": true,
 	}, nil)

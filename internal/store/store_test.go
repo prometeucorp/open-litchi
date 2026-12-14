@@ -140,7 +140,7 @@ func TestStoreL1LifecycleAndEnvironments(t *testing.T) {
 		ProjectID:      "proj-1",
 		NodeID:         "node-1",
 		SnapshotID:     "snap-1",
-		ExternalID:     "orca-inst-1",
+		ExternalID:     "client-inst-1",
 		Name:           "payments-fix",
 		Slug:           "payments-fix",
 		Provider:       "incus",
@@ -161,7 +161,7 @@ func TestStoreL1LifecycleAndEnvironments(t *testing.T) {
 	// Duplicate external_id on active env returns ErrDuplicateExternalID
 	if err := st.CreateEnvironment(ctx, Environment{
 		ID:         "env-dup-ext",
-		ExternalID: "orca-inst-1",
+		ExternalID: "client-inst-1",
 		Slug:       "other-slug",
 		State:      protocol.EnvStateCreating,
 	}); !errors.Is(err, ErrDuplicateExternalID) {
@@ -185,7 +185,7 @@ func TestStoreL1LifecycleAndEnvironments(t *testing.T) {
 		t.Fatalf("UpdateEnvironmentPublicPreviews: %v", err)
 	}
 
-	env, err := st.GetEnvironmentByExternalID(ctx, "orca-inst-1")
+	env, err := st.GetEnvironmentByExternalID(ctx, "client-inst-1")
 	if err != nil {
 		t.Fatalf("GetEnvironmentByExternalID: %v", err)
 	}
@@ -230,7 +230,7 @@ func TestStoreL1LifecycleAndEnvironments(t *testing.T) {
 	}
 	if err := st.CreateEnvironment(ctx, Environment{
 		ID:         "env-2",
-		ExternalID: "orca-inst-1",
+		ExternalID: "client-inst-1",
 		Slug:       "payments-fix",
 		State:      protocol.EnvStateCreating,
 	}); err != nil {
@@ -270,9 +270,9 @@ func TestEnvironmentLeasesAndIdleHibernation(t *testing.T) {
 		t.Fatalf("CreateEnvironment: %v", err)
 	}
 
-	// Shared Orca lease acquired cleanly
-	l1, err := st.AcquireEnvironmentLease(ctx, "env-lease", LeaseModeShared, LeaseOwnerOrca, "orca-1", 10*time.Minute, false)
-	if err != nil || l1.Mode != LeaseModeShared || l1.OwnerType != LeaseOwnerOrca {
+	// Shared client lease acquired cleanly
+	l1, err := st.AcquireEnvironmentLease(ctx, "env-lease", LeaseModeShared, LeaseOwnerClient, "client-1", 10*time.Minute, false)
+	if err != nil || l1.Mode != LeaseModeShared || l1.OwnerType != LeaseOwnerClient {
 		t.Fatalf("AcquireEnvironmentLease shared: err=%v l=%+v", err, l1)
 	}
 
@@ -281,8 +281,8 @@ func TestEnvironmentLeasesAndIdleHibernation(t *testing.T) {
 		t.Fatalf("expected ErrEnvironmentLeased, got %v", err)
 	} else {
 		var lce *LeaseConflictError
-		if !errors.As(err, &lce) || lce.Current.OwnerType != LeaseOwnerOrca {
-			t.Fatalf("expected LeaseConflictError with orca owner, got %v", err)
+		if !errors.As(err, &lce) || lce.Current.OwnerType != LeaseOwnerClient {
+			t.Fatalf("expected LeaseConflictError with client owner, got %v", err)
 		}
 	}
 
@@ -305,13 +305,13 @@ func TestEnvironmentLeasesAndIdleHibernation(t *testing.T) {
 		t.Fatalf("expected expired exclusive lease env to be eligible for hibernation, got err=%v len=%d", err, len(idlePastLease))
 	}
 
-	// Releasing lease restores shared Orca ownership
-	if err := st.ReleaseEnvironmentLease(ctx, "env-lease", "run-1", LeaseOwnerOrca, "orca-1"); err != nil {
+	// Releasing lease restores shared client ownership
+	if err := st.ReleaseEnvironmentLease(ctx, "env-lease", "run-1", LeaseOwnerClient, "client-1"); err != nil {
 		t.Fatalf("ReleaseEnvironmentLease: %v", err)
 	}
 	env, _ := st.GetEnvironment(ctx, "env-lease")
-	if env.Lease.Mode != LeaseModeShared || env.Lease.OwnerType != LeaseOwnerOrca || env.Lease.OwnerID != "orca-1" {
-		t.Fatalf("expected restored orca shared lease, got %+v", env.Lease)
+	if env.Lease.Mode != LeaseModeShared || env.Lease.OwnerType != LeaseOwnerClient || env.Lease.OwnerID != "client-1" {
+		t.Fatalf("expected restored client shared lease, got %+v", env.Lease)
 	}
 
 	// Now after idle timeout (no exclusive lease), env IS returned for hibernation

@@ -28,7 +28,7 @@ func TestAutonomousStoreRunsLeasesEventsArtifactsAndM3(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Seed L1 Node, Project, Environment (held by shared Orca lease)
+	// Seed L1 Node, Project, Environment (held by shared client lease)
 	if err := base.UpsertNode(ctx, l1store.Node{ID: "node-1", Name: "dell", Status: "online"}); err != nil {
 		t.Fatalf("UpsertNode: %v", err)
 	}
@@ -47,8 +47,8 @@ func TestAutonomousStoreRunsLeasesEventsArtifactsAndM3(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CreateEnvironment: %v", err)
 	}
-	if _, err := base.AcquireEnvironmentLease(ctx, "env-1", l1store.LeaseModeShared, l1store.LeaseOwnerOrca, "orca-1", 10*time.Minute, false); err != nil {
-		t.Fatalf("AcquireEnvironmentLease orca: %v", err)
+	if _, err := base.AcquireEnvironmentLease(ctx, "env-1", l1store.LeaseModeShared, l1store.LeaseOwnerClient, "client-1", 10*time.Minute, false); err != nil {
+		t.Fatalf("AcquireEnvironmentLease client: %v", err)
 	}
 
 	// 1. CreateRunWithLease WITHOUT force fails cleanly AND does not insert an orphaned run row.
@@ -62,7 +62,7 @@ func TestAutonomousStoreRunsLeasesEventsArtifactsAndM3(t *testing.T) {
 		State:           autoproto.RunStateQueued,
 		OwnsEnvironment: false,
 	}, 10*time.Minute, false); !errors.Is(err, l1store.ErrEnvironmentLeased) {
-		t.Fatalf("expected ErrEnvironmentLeased against Orca lease, got %v", err)
+		t.Fatalf("expected ErrEnvironmentLeased against client lease, got %v", err)
 	}
 	if _, err := st.GetRun(ctx, "run-1"); !errors.Is(err, l1store.ErrNotFound) {
 		t.Fatalf("expected failed CreateRunWithLease to rollback insert, got %v", err)

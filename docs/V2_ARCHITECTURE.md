@@ -1,6 +1,6 @@
 # Open Litchi v2 Architecture
 
-Open Litchi v2 separates **isolated dev-environment infrastructure (Layer 1)** from **autonomous coding agent orchestration (Layer 2)** so both can evolve cleanly, deploy independently, and serve **Orca Desktop / SSH workflows** with zero autonomous overhead.
+Open Litchi v2 separates **isolated dev-environment infrastructure (Layer 1)** from **autonomous coding agent orchestration (Layer 2)** so both can evolve cleanly, deploy independently, and serve **Zero-NAT SSH, remote IDE, and CLI workflows** with zero autonomous overhead.
 
 ---
 
@@ -8,7 +8,7 @@ Open Litchi v2 separates **isolated dev-environment infrastructure (Layer 1)** f
 
 ```text
 Layer 1: Environment Hub Core (always compiled; usable standalone via -tags coreonly)
-├── cmd/litchi, internal/cli              Thin CLI (login, orca init, env lifecycle, ssh-proxy, urls)
+├── cmd/litchi, internal/cli              Thin CLI (login, env lifecycle, ssh, ssh-proxy, urls)
 ├── internal/protocol                     L1 RPC & yamux stream wire types (rpc, pty, tcp_dial)
 ├── internal/blueprint                    litchi.yaml v1 & v2 parser (opaque yaml.Node for `agent:`)
 ├── internal/sanitize                     Shared log/base64 truncation & token redaction (stdlib only)
@@ -57,10 +57,10 @@ Layer 2 attaches onto Layer 1 daemons without Layer 1 ever importing Layer 2:
 
 Layer 1 **Environments** (`creating → running ⇄ hibernating/hibernated/resuming → destroying/destroyed`) exist independently of Layer 2 **AgentRuns** (`queued → provisioning → running ⇄ needs_human → verifying → ready_for_review → completed/failed/cancelled`):
 
-- An Environment can be created directly (via Control Tower UI, REST API, or `litchi env create` from Orca Desktop) with **no prompt and no autonomous agent running**.
+- An Environment can be created directly (via Control Tower UI, REST API, or `litchi env create`) with **no prompt and no autonomous agent running**.
 - **Leases (`environments.lease_mode` / `lease_owner_*`):**
-  - Orca / SSH sessions acquire shared or exclusive leases (`POST /api/v1/environments/{id}/lease`).
-  - Autonomous runs atomically acquire an exclusive lease (`CreateRunWithLease`). Conflicting runs return `409 { "code": "environment_leased", "lease": ... }` unless `force_acquire_lease: true` preempts an Orca/SSH lease (another active autonomous run is never preempted).
+  - Interactive SSH / external client sessions acquire shared or exclusive leases (`POST /api/v1/environments/{id}/lease`).
+  - Autonomous runs atomically acquire an exclusive lease (`CreateRunWithLease`). Conflicting runs return `409 { "code": "environment_leased", "lease": ... }` unless `force_acquire_lease: true` preempts a shared client/SSH lease (another active autonomous run is never preempted).
 - **Idle Hibernation:** The Layer 1 idle sweeper respects active WS/PTY/TCP streams (`ActiveStreamCount`) and consults Layer 2's `IdleVeto` hook so VMs never hibernate while an operator is connected over SSH or an autonomous run is in progress.
 - **Stop Isolation:** Stopping a Layer 2 run (`vm.agent.stop`) stops only the coding CLI process and never terminates Layer 1 blueprint services.
 

@@ -19,11 +19,11 @@ import {
   Monitor,
   Pause,
   Play,
+  Plug,
   Plus,
   Square,
   Terminal as TerminalIcon,
   Trash2,
-  Waves,
 } from 'lucide-react';
 import { environmentDisplayName } from '../../hub/format';
 import type { Environment, EnvironmentPreview, Node } from '../../hub/types';
@@ -544,8 +544,8 @@ export function ControlTowerView({
         },
         {
           id: 'connect-env',
-          label: 'Connect (Orca / SSH)',
-          icon: <Waves className="h-3.5 w-3.5" />,
+          label: 'Connect',
+          icon: <Plug className="h-3.5 w-3.5" />,
           onSelect: () => onOpenConnectEnvironment(currentEnv),
         },
       );
@@ -863,9 +863,9 @@ export function ControlTowerView({
                               setInfoOpen(false);
                               onOpenConnectEnvironment(currentEnv);
                             }}
-                            icon={<Waves className="h-3.5 w-3.5" />}
+                            icon={<Plug className="h-3.5 w-3.5" />}
                           >
-                            Orca / SSH
+                            Connect
                           </Button>
                         </div>
                       )}
@@ -1096,7 +1096,7 @@ export function ControlTowerView({
                   Also destroy underlying environment ({environmentDisplayName(currentEnv)})
                 </span>
                 <span className="mt-0.5 block text-[11.5px] text-ink-muted">
-                  Leave unchecked to keep the VM intact for Orca / SSH inspection.
+                  Leave unchecked to keep the VM intact for SSH inspection.
                 </span>
               </span>
             </label>

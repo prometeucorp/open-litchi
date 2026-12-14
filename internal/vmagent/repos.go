@@ -345,8 +345,8 @@ func checkoutGitBranch(ctx context.Context, repoDir string, baseEnv []string, br
 }
 
 // ensureUmbrellaGitRoot initializes a clean local non-bare git repository at
-// /workspace when workspace.orca_root == "workspace" and no repo occupies ".",
-// so Orca Desktop recognizes /workspace as a valid git project root.
+// /workspace when workspace.entry == "workspace" and no repo occupies ".",
+// so remote editors and SSH tools recognize /workspace as a valid git project root.
 func (d *Daemon) ensureUmbrellaGitRoot(ctx context.Context, repos []trackedRepo) error {
 	for _, r := range repos {
 		if r.RelPath == "." {
@@ -699,7 +699,7 @@ func (d *Daemon) rpcGitPush(ctx context.Context, raw json.RawMessage) (any, erro
 // - zero persisted git tokens in .git/config or ~/.git-credentials
 // - zero secret .env* files in workspace (templates .env.example/.sample/.template allowed)
 // - zero symlinks pointing into runDir or /run/litchi
-// - zero ~/.orca-remote, ~/.ssh/authorized_keys, or runtime CLI credentials
+// - zero ~/.ssh/authorized_keys or runtime CLI credentials
 // - zero runtime secret files in runDir (env.sh, git.token, authorized_keys, runtime/, envfiles/)
 func verifyCleanSnapshotWorkspace(workspace, homeDir, runDir string, repoDirs []string, gitToken string) error {
 	checked := make(map[string]struct{})
@@ -757,7 +757,6 @@ func verifyCleanSnapshotWorkspace(workspace, homeDir, runDir string, repoDirs []
 			rel  string
 			desc string
 		}{
-			{".orca-remote", "~/.orca-remote"},
 			{filepath.Join(".ssh", "authorized_keys"), "~/.ssh/authorized_keys"},
 			{filepath.Join(".claude", ".credentials.json"), "~/.claude/.credentials.json"},
 			{".claude.json", "~/.claude.json"},

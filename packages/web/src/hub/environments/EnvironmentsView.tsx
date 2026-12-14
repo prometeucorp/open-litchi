@@ -9,6 +9,7 @@ import {
   Moon,
   Pause,
   Play,
+  Plug,
   Plus,
   RefreshCw,
   Search,
@@ -16,7 +17,6 @@ import {
   Square,
   Terminal,
   Trash2,
-  Waves,
   X,
 } from 'lucide-react';
 import { APIError } from '../../shared/api/client';
@@ -225,7 +225,7 @@ export function EnvironmentsView({
         <div className="min-w-0">
           <h1 className="text-[17px] font-semibold tracking-tight text-ink">Environments</h1>
           <p className="mt-0.5 text-[12.5px] text-ink-secondary">
-            Isolated VMs and multi-repo workspaces ready for Orca Desktop, SSH, and live Review Apps.
+            Isolated VMs and multi-repo workspaces ready for Zero-NAT SSH, remote editors, and live Review Apps.
           </p>
         </div>
 
@@ -434,8 +434,8 @@ export function EnvironmentsView({
                 const overflowItems: DropdownMenuItem[] = [
                   {
                     id: 'connect',
-                    label: 'Connect (Orca / SSH)',
-                    icon: <Waves className="h-3.5 w-3.5" />,
+                    label: 'Connect',
+                    icon: <Plug className="h-3.5 w-3.5" />,
                     onSelect: () => onOpenConnect(env),
                   },
                   {
@@ -611,7 +611,7 @@ export function EnvironmentsView({
                               variant="primary"
                               size="xs"
                               onClick={() => onOpenConnect(env)}
-                              icon={<Waves className="h-3.5 w-3.5" />}
+                              icon={<Plug className="h-3.5 w-3.5" />}
                             >
                               Connect
                             </Button>

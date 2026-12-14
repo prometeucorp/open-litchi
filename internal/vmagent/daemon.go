@@ -781,9 +781,9 @@ func (d *Daemon) rpcSetup(ctx context.Context, raw json.RawMessage) (any, error)
 		}
 	}
 
-	// Initialize clean local umbrella git root when workspace.orca_root == "workspace"
+	// Initialize clean local umbrella git root when workspace.entry == "workspace"
 	// and no repository is cloned directly at ".".
-	if bp.EffectiveOrcaRoot() == blueprint.OrcaRootWorkspace && len(tracked) > 0 {
+	if bp.EffectiveWorkspaceEntry() == blueprint.WorkspaceEntryWorkspace && len(tracked) > 0 {
 		if err := d.ensureUmbrellaGitRoot(ctx, tracked); err != nil {
 			return nil, err
 		}

@@ -16,34 +16,18 @@ import (
 	"github.com/coder/websocket"
 )
 
-// allowedOrcaSSHTargetKeys mirrors stablyai/orca Zod .strict() EphemeralVmRecipeSshTargetSchema.
-var allowedOrcaSSHTargetKeys = map[string]bool{
-	"label":                   true,
-	"host":                    true,
-	"port":                    true,
-	"username":                true,
-	"identityFile":            true,
-	"identityAgent":           true,
-	"identitiesOnly":          true,
-	"proxyCommand":            true,
-	"jumpHost":                true,
-	"configHost":              true,
-	"relayGracePeriodSeconds": true,
-	"portForwards":            true,
-}
-
-func assertStrictOrcaJSON(t *testing.T, stdout []byte, wantSchemaVersion int) OrcaRecipeResult {
+func decodeSingleConnectionJSON(t *testing.T, stdout []byte) EnvConnectionOutput {
 	t.Helper()
 	trimmed := bytes.TrimSpace(stdout)
 	if len(trimmed) == 0 {
 		t.Fatalf("expected single JSON object on stdout, got empty stdout")
 	}
 
-	// Ensure stdout contains strictly ONE JSON object with zero trailing noise.
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	var rawMap map[string]json.RawMessage
-	if err := dec.Decode(&rawMap); err != nil {
-		t.Fatalf("stdout is not valid JSON (%v):\n%s", err, string(stdout))
+	dec.DisallowUnknownFields()
+	var res EnvConnectionOutput
+	if err := dec.Decode(&res); err != nil {
+		t.Fatalf("stdout is not valid EnvConnectionOutput JSON (%v):\n%s", err, string(stdout))
 	}
 	if dec.More() {
 		t.Fatalf("stdout contains extra trailing tokens after first JSON object:\n%s", string(stdout))
@@ -52,50 +36,10 @@ func assertStrictOrcaJSON(t *testing.T, stdout []byte, wantSchemaVersion int) Or
 	if err := dec.Decode(&extra); err == nil {
 		t.Fatalf("stdout contained second JSON value:\n%s", string(stdout))
 	}
-
-	// Verify strict keys on connection.target.
-	var connRaw struct {
-		Type        string                     `json:"type"`
-		ProjectRoot string                     `json:"projectRoot"`
-		Target      map[string]json.RawMessage `json:"target"`
-	}
-	if err := json.Unmarshal(rawMap["connection"], &connRaw); err != nil {
-		t.Fatalf("unmarshal connection: %v", err)
-	}
-	for k := range connRaw.Target {
-		if !allowedOrcaSSHTargetKeys[k] {
-			t.Fatalf("FORBIDDEN unknown key %q in strict Orca connection.target (Zod .strict() violation!)", k)
-		}
-	}
-	if _, hasProxy := connRaw.Target["proxyCommand"]; hasProxy {
-		if _, hasJump := connRaw.Target["jumpHost"]; hasJump {
-			t.Fatalf("connection.target must NEVER set both jumpHost and proxyCommand")
-		}
-	}
-
-	if wantSchemaVersion == 1 {
-		if _, hasCheckout := rawMap["checkoutMode"]; hasCheckout {
-			t.Fatalf("schemaVersion=1 must NOT include checkoutMode:\n%s", string(stdout))
-		}
-	}
-
-	var res OrcaRecipeResult
-	if err := json.Unmarshal(trimmed, &res); err != nil {
-		t.Fatalf("unmarshal OrcaRecipeResult: %v", err)
-	}
-	if res.SchemaVersion != wantSchemaVersion {
-		t.Fatalf("schemaVersion = %d, want %d", res.SchemaVersion, wantSchemaVersion)
-	}
-	if wantSchemaVersion == 2 && res.CheckoutMode != "provisioned-root" {
-		t.Fatalf("checkoutMode = %q, want provisioned-root", res.CheckoutMode)
-	}
-	if res.Connection.Target.RelayGracePeriodSeconds < 60 || res.Connection.Target.RelayGracePeriodSeconds > 604800 {
-		t.Fatalf("relayGracePeriodSeconds = %d out of [60,604800]", res.Connection.Target.RelayGracePeriodSeconds)
-	}
 	return res
 }
 
-func TestEnvCreateOrcaV2StrictSchema202EventsAndKnownHosts(t *testing.T) {
+func TestEnvCreateJSON202EventsPortForwardsAndKnownHosts(t *testing.T) {
 	t.Parallel()
 	hostPubKey := mustGenerateTestHostPubKey(t)
 
@@ -202,6 +146,7 @@ func TestEnvCreateOrcaV2StrictSchema202EventsAndKnownHosts(t *testing.T) {
 				SSHHost:          slug + ".litchi.internal",
 				SSHHostPublicKey: hostPubKey,
 				WorkspaceRoot:    "/workspace",
+				ProjectRoot:      "/workspace/web",
 			})
 
 		default:
@@ -221,12 +166,8 @@ func TestEnvCreateOrcaV2StrictSchema202EventsAndKnownHosts(t *testing.T) {
 	}
 
 	envVars := map[string]string{
-		EnvServerURL:          srv.URL,
-		EnvAuthToken:          "test-tok",
-		"ORCA_VM_INSTANCE_ID": "orca-inst-1234",
-		"ORCA_WORKSPACE_NAME": "feat-api",
-		"ORCA_REPO_URL":       "git@github.com:acme/api.git",
-		"ORCA_REPO_BRANCH":    "feat/payments",
+		EnvServerURL: srv.URL,
+		EnvAuthToken: "test-tok",
 	}
 
 	var stdout, stderr bytes.Buffer
@@ -250,16 +191,19 @@ func TestEnvCreateOrcaV2StrictSchema202EventsAndKnownHosts(t *testing.T) {
 	code := Run(context.Background(), []string{
 		"env", "create",
 		"--project", "acme-platform",
-		"--orca-json",
+		"--name", "feat-api",
+		"--external-id", "ext-inst-1234",
+		"--json",
 		"--forward-ports",
 		"--sync-local-auth",
 		"--branch", "web=develop",
+		"--branch", "api=feat/payments",
 	}, rt)
 	if code != 0 {
 		t.Fatalf("env create failed (code=%d): stderr=%s\nstdout=%s", code, stderr.String(), stdout.String())
 	}
 
-	res := assertStrictOrcaJSON(t, stdout.Bytes(), 2)
+	res := decodeSingleConnectionJSON(t, stdout.Bytes())
 
 	// Verify WS streaming occurred and logged to stderr (not stdout!).
 	mu.Lock()
@@ -277,13 +221,13 @@ func TestEnvCreateOrcaV2StrictSchema202EventsAndKnownHosts(t *testing.T) {
 	}
 
 	// Verify create request payload invariants.
-	if req.ProjectSlug != "acme-platform" || req.ExternalID != "orca-inst-1234" {
-		t.Fatalf("unexpected project/external_id: %+v", req)
+	if req.ProjectSlug != "acme-platform" || req.ExternalID != "ext-inst-1234" || req.Name != "feat-api" {
+		t.Fatalf("unexpected project/external_id/name: %+v", req)
 	}
 	if req.PublicPreviews {
 		t.Fatalf("public_previews must default to false")
 	}
-	if req.LeaseOwnerType != "orca" || req.LeaseMode != "shared" {
+	if req.LeaseOwnerType != "ssh" || req.LeaseMode != "shared" {
 		t.Fatalf("unexpected lease fields: owner=%q mode=%q", req.LeaseOwnerType, req.LeaseMode)
 	}
 	if len(req.SSHPublicKeys) != 1 || !strings.HasPrefix(req.SSHPublicKeys[0], "ssh-ed25519 ") {
@@ -296,34 +240,31 @@ func TestEnvCreateOrcaV2StrictSchema202EventsAndKnownHosts(t *testing.T) {
 		t.Fatalf("unexpected branch_overrides: %+v", req.BranchOverrides)
 	}
 
-	// Verify Orca v2 JSON details.
-	if res.Connection.ProjectRoot != "/workspace/api" {
-		t.Fatalf("expected ORCA_REPO_URL SSH->HTTPS match to /workspace/api, got %q", res.Connection.ProjectRoot)
+	// Verify neutral connection JSON details.
+	if res.ProjectRoot != "/workspace/web" {
+		t.Fatalf("project_root = %q, want /workspace/web", res.ProjectRoot)
 	}
-	if res.Connection.Target.Host != "env-0194f1a2.litchi.internal" {
-		t.Fatalf("target.host = %q", res.Connection.Target.Host)
+	if res.Host != "env-0194f1a2.litchi.internal" {
+		t.Fatalf("host = %q", res.Host)
 	}
 	wantProxy := "/opt/homebrew/bin/litchi env ssh-proxy --env " + envID
-	if res.Connection.Target.ProxyCommand != wantProxy {
-		t.Fatalf("target.proxyCommand = %q, want %q", res.Connection.Target.ProxyCommand, wantProxy)
+	if res.ProxyCommand != wantProxy {
+		t.Fatalf("proxy_command = %q, want %q", res.ProxyCommand, wantProxy)
 	}
-	if !res.Connection.Target.IdentitiesOnly {
-		t.Fatalf("expected identitiesOnly=true")
+	if len(res.PortForwards) != 2 {
+		t.Fatalf("expected 2 port_forwards (3000 & 8080, excluding reserved 9222), got %+v", res.PortForwards)
 	}
-	if len(res.Connection.Target.PortForwards) != 2 {
-		t.Fatalf("expected 2 portForwards (3000 & 8080, excluding reserved 9222), got %+v", res.Connection.Target.PortForwards)
-	}
-	if res.Connection.Target.PortForwards[0].RemotePort != 3000 || res.Connection.Target.PortForwards[1].RemotePort != 8080 {
-		t.Fatalf("unexpected portForwards: %+v", res.Connection.Target.PortForwards)
+	if res.PortForwards[0].RemotePort != 3000 || res.PortForwards[1].RemotePort != 8080 {
+		t.Fatalf("unexpected port_forwards: %+v", res.PortForwards)
 	}
 
-	// Verify local private key exists with mode 0600 at identityFile.
-	keyInfo, err := os.Stat(res.Connection.Target.IdentityFile)
+	// Verify local private key exists with mode 0600 at identity_file.
+	keyInfo, err := os.Stat(res.IdentityFile)
 	if err != nil {
-		t.Fatalf("stat identityFile %s: %v", res.Connection.Target.IdentityFile, err)
+		t.Fatalf("stat identity_file %s: %v", res.IdentityFile, err)
 	}
 	if keyInfo.Mode().Perm() != 0o600 {
-		t.Fatalf("identityFile perm = %o, want 0600", keyInfo.Mode().Perm())
+		t.Fatalf("identity_file perm = %o, want 0600", keyInfo.Mode().Perm())
 	}
 
 	// Verify known_hosts pinned env-0194f1a2.litchi.internal.
@@ -336,7 +277,7 @@ func TestEnvCreateOrcaV2StrictSchema202EventsAndKnownHosts(t *testing.T) {
 	}
 }
 
-func TestEnvCreateSchemaV1FallbackAndPublicPreviewsOptIn(t *testing.T) {
+func TestEnvCreateIdempotentAndPublicPreviewsOptIn(t *testing.T) {
 	t.Parallel()
 	hostPubKey := mustGenerateTestHostPubKey(t)
 	var gotReq CreateEnvironmentRequest
@@ -344,7 +285,6 @@ func TestEnvCreateSchemaV1FallbackAndPublicPreviewsOptIn(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/environments" {
 			_ = json.NewDecoder(r.Body).Decode(&gotReq)
-			// 200 OK idempotent response.
 			_ = json.NewEncoder(w).Encode(Environment{
 				ID:               "env-v1-id",
 				Slug:             "env-v1",
@@ -359,15 +299,14 @@ func TestEnvCreateSchemaV1FallbackAndPublicPreviewsOptIn(t *testing.T) {
 
 	homeDir := t.TempDir()
 	envVars := map[string]string{
-		EnvServerURL:                       srv.URL,
-		"ORCA_RECIPE_RESULT_SCHEMA_VERSION": "1",
+		EnvServerURL: srv.URL,
 	}
 
 	var stdout, stderr bytes.Buffer
 	code := Run(context.Background(), []string{
 		"env", "create",
 		"--external-id", "ext-idempotent-1",
-		"--orca-json",
+		"--json",
 		"--public-previews",
 	}, Runtime{
 		Stdout:         &stdout,
@@ -378,7 +317,7 @@ func TestEnvCreateSchemaV1FallbackAndPublicPreviewsOptIn(t *testing.T) {
 		HTTPClient:     srv.Client(),
 	})
 	if code != 0 {
-		t.Fatalf("env create v1 failed (code=%d): stderr=%s", code, stderr.String())
+		t.Fatalf("env create failed (code=%d): stderr=%s", code, stderr.String())
 	}
 	if !gotReq.PublicPreviews {
 		t.Fatalf("expected public_previews=true when --public-previews passed")
@@ -386,9 +325,9 @@ func TestEnvCreateSchemaV1FallbackAndPublicPreviewsOptIn(t *testing.T) {
 	if gotReq.ExternalID != "ext-idempotent-1" {
 		t.Fatalf("external_id = %q", gotReq.ExternalID)
 	}
-	res := assertStrictOrcaJSON(t, stdout.Bytes(), 1)
-	if res.Connection.ProjectRoot != "/workspace" {
-		t.Fatalf("single-repo projectRoot = %q, want /workspace", res.Connection.ProjectRoot)
+	res := decodeSingleConnectionJSON(t, stdout.Bytes())
+	if res.ProjectRoot != "/workspace" {
+		t.Fatalf("single-repo project_root = %q, want /workspace", res.ProjectRoot)
 	}
 }
 
@@ -441,7 +380,7 @@ func TestEnvSuspendResumeAndIdempotentDestroyLifecycle(t *testing.T) {
 				SSHHostPublicKey: newHostKey,
 			})
 
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/environments/orca-ext-99" && r.URL.Query().Get("by") == "external_id":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/environments/ext-key-99" && r.URL.Query().Get("by") == "external_id":
 			if envDeleted {
 				w.WriteHeader(http.StatusNotFound)
 				_ = json.NewEncoder(w).Encode(map[string]string{"error": "not found"})
@@ -472,8 +411,7 @@ func TestEnvSuspendResumeAndIdempotentDestroyLifecycle(t *testing.T) {
 	knownHostsPath := DefaultKnownHostsPath(homeDir)
 
 	// Seed local keypair, known_hosts, and local codex auth.
-	kp, err := GenerateEd25519Keypair(keysDir, slug)
-	if err != nil {
+	if _, err := GenerateEd25519Keypair(keysDir, slug); err != nil {
 		t.Fatal(err)
 	}
 	if err := PinKnownHost(knownHostsPath, slug+".litchi.internal", oldHostKey); err != nil {
@@ -483,16 +421,14 @@ func TestEnvSuspendResumeAndIdempotentDestroyLifecycle(t *testing.T) {
 	_ = os.MkdirAll(codexDir, 0o700)
 	_ = os.WriteFile(filepath.Join(codexDir, "auth.json"), []byte(`{"token":"codex-sub"}`), 0o600)
 
-	stdinLifecycle := `{"instanceId":"orca-ext-99","recipeResult":{"schemaVersion":2,"connection":{"type":"ssh","projectRoot":"/workspace","target":{"host":"env-life.litchi.internal","username":"litchi","identityFile":"` + filepath.ToSlash(kp.PrivateKeyPath) + `"}},"userData":{"environmentId":"` + envID + `","slug":"` + slug + `","sshHost":"env-life.litchi.internal"}}}`
-
-	baseRT := func(stdin string) (Runtime, *bytes.Buffer, *bytes.Buffer) {
+	baseRT := func() (Runtime, *bytes.Buffer, *bytes.Buffer) {
 		var out, errBuf bytes.Buffer
 		return Runtime{
-			Stdin:          strings.NewReader(stdin),
-			Stdout:         &out,
-			Stderr:         &errBuf,
-			HomeDir:        func() (string, error) { return homeDir, nil },
-			Getenv:         func(k string) string {
+			Stdin:   strings.NewReader(""),
+			Stdout:  &out,
+			Stderr:  &errBuf,
+			HomeDir: func() (string, error) { return homeDir, nil },
+			Getenv: func(k string) string {
 				if k == EnvServerURL {
 					return srv.URL
 				}
@@ -504,8 +440,8 @@ func TestEnvSuspendResumeAndIdempotentDestroyLifecycle(t *testing.T) {
 	}
 
 	// 1. Suspend hits 409 leased -> fails with --force hint on stderr.
-	rt, out, errBuf := baseRT(stdinLifecycle)
-	if code := Run(context.Background(), []string{"env", "suspend"}, rt); code == 0 {
+	rt, out, errBuf := baseRT()
+	if code := Run(context.Background(), []string{"env", "suspend", "--env", envID}, rt); code == 0 {
 		t.Fatalf("expected non-zero on 409 lease conflict")
 	}
 	if !strings.Contains(errBuf.String(), "--force") {
@@ -513,8 +449,8 @@ func TestEnvSuspendResumeAndIdempotentDestroyLifecycle(t *testing.T) {
 	}
 
 	// 2. Suspend with --force succeeds and emits {} on stdout.
-	rt, out, errBuf = baseRT(stdinLifecycle)
-	if code := Run(context.Background(), []string{"env", "suspend", "--force"}, rt); code != 0 {
+	rt, out, errBuf = baseRT()
+	if code := Run(context.Background(), []string{"env", "suspend", "--external-id", "ext-key-99", "--force"}, rt); code != 0 {
 		t.Fatalf("suspend --force failed: %s", errBuf.String())
 	}
 	if strings.TrimSpace(out.String()) != "{}" {
@@ -526,14 +462,14 @@ func TestEnvSuspendResumeAndIdempotentDestroyLifecycle(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// 3. Resume rotates key, re-sends local auth, updates known_hosts, emits strict Orca v2 JSON.
-	rt, out, errBuf = baseRT(stdinLifecycle)
-	if code := Run(context.Background(), []string{"env", "resume", "--orca-json", "--sync-local-auth"}, rt); code != 0 {
+	// 3. Resume rotates key, re-sends local auth, updates known_hosts, emits clean JSON.
+	rt, out, errBuf = baseRT()
+	if code := Run(context.Background(), []string{"env", "resume", "--env", envID, "--json", "--sync-local-auth"}, rt); code != 0 {
 		t.Fatalf("resume failed: %s", errBuf.String())
 	}
-	resumed := assertStrictOrcaJSON(t, out.Bytes(), 2)
-	if resumed.UserData == nil || resumed.UserData.EnvironmentID != envID {
-		t.Fatalf("unexpected resumed userData: %+v", resumed.UserData)
+	resumed := decodeSingleConnectionJSON(t, out.Bytes())
+	if resumed.Environment.ID != envID {
+		t.Fatalf("unexpected resumed environment: %+v", resumed.Environment)
 	}
 	mu.Lock()
 	if len(resumeReq.SSHPublicKeys) != 1 || !strings.HasPrefix(resumeReq.SSHPublicKeys[0], "ssh-ed25519 ") {
@@ -552,10 +488,9 @@ func TestEnvSuspendResumeAndIdempotentDestroyLifecycle(t *testing.T) {
 		t.Fatalf("expected known_hosts updated with rotated host key:\n%s", string(khAfterResume))
 	}
 
-	// 4. Destroy with missing recipeResult (failed-create case) resolves via instanceId -> external_id.
-	failedCreateStdin := `{"instanceId":"orca-ext-99"}`
-	rt, out, errBuf = baseRT(failedCreateStdin)
-	if code := Run(context.Background(), []string{"env", "destroy"}, rt); code != 0 {
+	// 4. Destroy resolves via --external-id.
+	rt, out, errBuf = baseRT()
+	if code := Run(context.Background(), []string{"env", "destroy", "--external-id", "ext-key-99"}, rt); code != 0 {
 		t.Fatalf("destroy failed: %s", errBuf.String())
 	}
 	if strings.TrimSpace(out.String()) != "{}" {
@@ -572,11 +507,11 @@ func TestEnvSuspendResumeAndIdempotentDestroyLifecycle(t *testing.T) {
 	}
 
 	// 5. Second destroy against 404 (both external_id and direct --env) succeeds idempotently.
-	rt, out, errBuf = baseRT(failedCreateStdin)
-	if code := Run(context.Background(), []string{"env", "destroy"}, rt); code != 0 {
+	rt, out, errBuf = baseRT()
+	if code := Run(context.Background(), []string{"env", "destroy", "--external-id", "ext-key-99"}, rt); code != 0 {
 		t.Fatalf("idempotent external_id 404 destroy failed: %s", errBuf.String())
 	}
-	rt, out, errBuf = baseRT("")
+	rt, out, errBuf = baseRT()
 	if code := Run(context.Background(), []string{"env", "destroy", "--env", envID}, rt); code != 0 {
 		t.Fatalf("idempotent DELETE 404 destroy failed: %s", errBuf.String())
 	}
@@ -616,10 +551,10 @@ func TestEnvURLsAndEnvList(t *testing.T) {
 	newRT := func() (Runtime, *bytes.Buffer, *bytes.Buffer) {
 		var out, errBuf bytes.Buffer
 		return Runtime{
-			Stdout:     &out,
-			Stderr:     &errBuf,
-			HomeDir:    func() (string, error) { return homeDir, nil },
-			Getenv:     func(k string) string {
+			Stdout:  &out,
+			Stderr:  &errBuf,
+			HomeDir: func() (string, error) { return homeDir, nil },
+			Getenv: func(k string) string {
 				if k == EnvServerURL {
 					return srv.URL
 				}
@@ -674,11 +609,10 @@ func TestResolveProjectRootRepoPaths(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name        string
-		env         Environment
-		conn        *EnvironmentConnectionInfo
-		orcaRepoURL string
-		want        string
+		name string
+		env  Environment
+		conn *EnvironmentConnectionInfo
+		want string
 	}{
 		{
 			name: "absolute single-repo /workspace",
@@ -687,19 +621,17 @@ func TestResolveProjectRootRepoPaths(t *testing.T) {
 					{Name: "app", URL: "https://github.com/acme/app.git", Path: "/workspace", Primary: true},
 				},
 			},
-			orcaRepoURL: "https://github.com/acme/app.git",
-			want:        "/workspace",
+			want: "/workspace",
 		},
 		{
-			name: "absolute multi-repo /workspace/api",
+			name: "multi-repo primary subpath",
 			env: Environment{
 				Repos: []EnvironmentRepo{
 					{Name: "web", URL: "https://github.com/acme/web.git", Path: "/workspace/web", Primary: true},
 					{Name: "api", URL: "https://github.com/acme/api.git", Path: "/workspace/api"},
 				},
 			},
-			orcaRepoURL: "git@github.com:acme/api.git",
-			want:        "/workspace/api",
+			want: "/workspace/web",
 		},
 		{
 			name: "umbrella dot path",
@@ -709,36 +641,23 @@ func TestResolveProjectRootRepoPaths(t *testing.T) {
 					{Name: "api", URL: "https://github.com/acme/api.git", Path: "api"},
 				},
 			},
-			orcaRepoURL: "https://github.com/acme/umbrella",
-			want:        "/workspace",
+			want: "/workspace",
 		},
 		{
-			name: "relative subpath api",
+			name: "workspace entry overrides primary repo path",
 			env: Environment{
-				Repos: []EnvironmentRepo{
-					{Name: "web", URL: "https://github.com/acme/web.git", Path: "web", Primary: true},
-					{Name: "api", URL: "https://github.com/acme/api.git", Path: "api"},
-				},
-			},
-			orcaRepoURL: "https://github.com/acme/api.git",
-			want:        "/workspace/api",
-		},
-		{
-			name: "workspace orca_root overrides repo matching",
-			env: Environment{
-				OrcaRoot: "workspace",
+				WorkspaceEntry: "workspace",
 				Repos: []EnvironmentRepo{
 					{Name: "api", URL: "https://github.com/acme/api.git", Path: "/workspace/api", Primary: true},
 				},
 			},
-			orcaRepoURL: "https://github.com/acme/api.git",
-			want:        "/workspace",
+			want: "/workspace",
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := ResolveProjectRoot(tc.env, tc.conn, tc.orcaRepoURL); got != tc.want {
+			if got := ResolveProjectRoot(tc.env, tc.conn); got != tc.want {
 				t.Fatalf("ResolveProjectRoot() = %q, want %q", got, tc.want)
 			}
 		})

@@ -51,9 +51,9 @@ class OpenLitchi < Formula
       Then open the Control Tower UI:
         http://127.0.0.1:8090
 
-      Configure the CLI & Orca Desktop integration:
+      Configure the CLI:
         litchi login --server http://127.0.0.1:8090
-        litchi orca init --project <project-slug>
+        litchi env create --project <project-slug>
 
       Run in pure Environment Hub mode (disables Layer 2 Autonomous Runner):
         litchi-server --autonomous=false

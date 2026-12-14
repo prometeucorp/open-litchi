@@ -308,7 +308,7 @@ export function CreateEnvironmentModal({
       closeOnBackdrop={!submitting}
       size="lg"
       title="New Environment"
-      description="Provision an isolated VM or container ready for Orca Desktop, SSH, Web Terminal, and live Review Apps."
+      description="Provision an isolated VM or container ready for SSH, remote editors, Web Terminal, and live Review Apps."
       footer={
         <>
           <Button variant="secondary" size="md" onClick={onClose} disabled={submitting}>

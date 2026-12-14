@@ -1,8 +1,8 @@
 # Open Litchi
 
-> Self-hosted, open-source **Environment Hub** for isolated Linux dev VMs — built for **Orca Desktop** (`stablyai/orca`), SSH/IDE workflows, multi-repo `litchi.yaml` v2 workspaces, and Heroku-style Review App previews, with an optional **Autonomous Agent Runner** built in.
+> Self-hosted, open-source **Environment Hub** for isolated Linux dev VMs — built for **Zero-NAT SSH**, remote editors/IDEs, multi-repo `litchi.yaml` v2 workspaces, and Heroku-style Review App previews, with an optional **Autonomous Agent Runner** built in.
 
-Instead of sharing host OS state, ports, databases, and credentials across local checkouts or git worktrees, Open Litchi v2 provisions dedicated **Incus KVM virtual machines** (with cloud-ready sandbox drivers) from pre-warmed **Golden Snapshots**, connects **Orca Desktop** and SSH over zero-NAT outbound tunnels, exposes running services via **wildcard Review App URLs**, and optionally orchestrates autonomous coding runs (**Claude Code**, **Codex**, **OpenCode**, **Antigravity**) with Playwright browser takeover.
+Instead of sharing host OS state, ports, databases, and credentials across local checkouts or git worktrees, Open Litchi v2 provisions dedicated **Incus KVM virtual machines** (with cloud-ready sandbox drivers) from pre-warmed **Golden Snapshots**, tunnels SSH and remote editors over zero-NAT outbound connections, exposes running services via **wildcard Review App URLs**, and optionally orchestrates autonomous coding runs (**Claude Code**, **Codex**, **OpenCode**, **Antigravity**) with Playwright browser takeover.
 
 ---
 
@@ -12,7 +12,7 @@ Open Litchi v2 enforces a strict compile-time and runtime boundary between its t
 
 | Layer | Purpose | Modes |
 |---|---|---|
-| **Layer 1 — Environment Hub Core** (`internal/hub`, `internal/node`, `internal/vmagent`, `cmd/litchi`) | Prompt-less isolated Linux VMs, multi-repo `litchi.yaml` v2 workspaces, Golden Snapshots, hibernation/resume, exclusive/shared leases, encrypted Vault secrets, loopback-only zero-NAT SSH tunnel, `litchi` CLI (`orca init`), and wildcard Review App preview proxy | Always included; run pure Hub via `--autonomous=false` (`LITCHI_AUTONOMOUS=false`) or compile without L2 using `-tags coreonly` |
+| **Layer 1 — Environment Hub Core** (`internal/hub`, `internal/node`, `internal/vmagent`, `cmd/litchi`) | Prompt-less isolated Linux VMs, multi-repo `litchi.yaml` v2 workspaces, Golden Snapshots, hibernation/resume, exclusive/shared leases, encrypted Vault secrets, loopback-only zero-NAT SSH tunnel, `litchi` CLI, and wildcard Review App preview proxy | Always included; run pure Hub via `--autonomous=false` (`LITCHI_AUTONOMOUS=false`) or compile without L2 using `-tags coreonly` |
 | **Layer 2 — Autonomous Agent Runner** (`internal/autonomous/*`) | Coding CLI adapters (Claude Code, Codex, OpenCode, Antigravity), lazy-start Xvfb/VNC/Chromium Playwright browser + Human Takeover, per-provider selective LLM Proxy with spend caps, GitHub webhooks, and scheduled automations | Enabled by default (`--autonomous=true`); attaches cleanly via IoC hooks and hides completely in the Web UI when disabled |
 
 See [`docs/V2_ARCHITECTURE.md`](docs/V2_ARCHITECTURE.md) for full module boundaries and extension hooks.
@@ -40,7 +40,7 @@ curl -fsSL https://raw.githubusercontent.com/prometeucorp/open-litchi/main/scrip
 litchi-server --open
 ```
 
-On a **developer laptop** connecting to an existing remote Control Tower (installs only the thin `litchi` CLI for Orca Desktop / SSH):
+On a **developer laptop** connecting to an existing remote Control Tower (installs only the thin `litchi` CLI for Zero-NAT SSH):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/prometeucorp/open-litchi/main/scripts/install.sh | sh -s -- --cli-only
@@ -94,27 +94,28 @@ The node installer (`scripts/install-node.sh`) configures Incus + KVM, a size-ca
 
 ---
 
-### 3. Connect Orca Desktop (`stablyai/orca`)
+### 3. Provision & Connect via Zero-NAT SSH (`litchi` CLI)
 
-Open Litchi v2 works as a first-class remote VM provider for **Orca Desktop** via Orca's native `environmentRecipes` protocol — nothing Orca-specific is baked into VM snapshots (`~/.orca-remote` auto-installs over SSH on first connect):
+Open Litchi v2 exposes clean, client-agnostic CLI and JSON primitives (`litchi env create --json`, `litchi ssh`, `litchi ssh-proxy`, `litchi env urls`) so any terminal, Remote-SSH IDE (VS Code, Cursor, Zed), or external script can manage isolated dev VMs with zero inbound firewall ports:
 
 ```bash
 # 1. Authenticate the thin CLI against your Control Tower
 litchi login --server https://litchi.example.com --token-stdin
 
-# 2. Scaffold orca.yaml + executable .orca/litchi-{create,suspend,resume,destroy}.sh
-litchi orca init --project my-project
+# 2. Provision (or idempotently re-attach via --external-id) a VM from a Golden Snapshot
+litchi env create --project my-project --json
 
 # Optional: forward local Claude/Codex/OpenCode OAuth into VM RAM (tmpfs only)
-# litchi orca init --project my-project --sync-local-auth
+# litchi env create --project my-project --sync-local-auth
 
-# 3. Inspect live Review App URLs (or mint a single-use authenticated URL for Orca's browser)
-litchi env urls <env-id> --auth
+# 3. Open interactive SSH or inspect live Review App URLs
+litchi ssh <env-slug-or-id>
+litchi env urls <env-slug-or-id> --auth
 ```
 
 Full walkthrough, multi-repo `litchi.yaml` v2 reference, and wildcard Review App domain setup (Caddy, Cloudflare Tunnel, Tailscale, `nip.io`):
-- [`docs/ORCA_AND_PREVIEWS.md`](docs/ORCA_AND_PREVIEWS.md)
-- [`examples/multi-repo-orca/`](examples/multi-repo-orca/)
+- [`docs/CONNECT_AND_PREVIEWS.md`](docs/CONNECT_AND_PREVIEWS.md)
+- [`examples/multi-repo/`](examples/multi-repo/)
 
 ---
 
@@ -151,7 +152,7 @@ Open the Control Tower UI at `http://127.0.0.1:8090` (or run `./bin/litchi login
 ## Architecture
 
 ```text
-Orca Desktop / IDE / Laptop (`litchi` CLI)          Browser / Mobile (Control Tower UI)
+SSH / Remote IDE / Laptop (`litchi` CLI)            Browser / Mobile (Control Tower UI)
    │  SSH ProxyCommand -> WSS /ws/v1/environments/{id}/tcp?port=22        │  HTTPS / WSS (REST, Events,
    │  Review App URLs  -> https://<slug>-<port>.<preview-domain>          │  PTY, Previews, optional L2 noVNC)
    └───────────────────────────────┬──────────────────────────────────────┘
@@ -172,7 +173,7 @@ Incus Sandbox VM (isolated WAN-only `litchi-br0` ACL, bounded storage & CPU/RAM 
 Key v2 design principles:
 - **Zero-NAT SSH & Preview Tunneling:** Both SSH (`127.0.0.1:22`) and Review App HTTP/WebSocket traffic flow over the existing outbound `litchi-node` WebSocket + `yamux` tunnel — zero inbound firewall rules on homelabs or VMs.
 - **Multi-Repo `litchi.yaml` v2 & Golden Snapshots:** Clone multiple interconnected repositories under `/workspace/<name>` with deterministic `blueprint_hash` snapshot invalidation and zero secrets baked into disk images.
-- **Lazy-Start Display Stack:** Xvfb, Openbox, x11vnc, and Chromium stay disabled at VM boot (saving ~350 MiB RAM for SSH/Orca environments) and start on demand only when an autonomous browser run launches.
+- **Lazy-Start Display Stack:** Xvfb, Openbox, x11vnc, and Chromium stay disabled at VM boot (saving ~350 MiB RAM for interactive SSH environments) and start on demand only when an autonomous browser run launches.
 
 ---
 
@@ -180,7 +181,7 @@ Key v2 design principles:
 
 | Path | Description |
 |---|---|
-| `cmd/litchi`, `internal/cli` | Thin user-facing CLI (`login`, `orca init`, `env create/suspend/resume/destroy/ssh-proxy/urls/list`, `ssh`) |
+| `cmd/litchi`, `internal/cli` | Thin user-facing CLI (`login`, `env create/suspend/resume/destroy/ssh-proxy/urls/list`, `ssh`) |
 | `cmd/litchi-server`, `internal/hub` | Layer 1 Control Plane Hub, wildcard/path Review App preview proxy + per-origin ticket auth, NodeHub, scheduler, AES-256-GCM Vault, SSH provisioner, embedded Web UI (`internal/hub/webui`) |
 | `cmd/litchi-node`, `internal/node`, `internal/sandbox` | Layer 1 Node daemon, cloud-ready `Driver`/`Snapshotter`/`ImageManager` abstractions (`incus`, `mock`), enrollment & self-update |
 | `cmd/litchi-vm-agent`, `internal/vmagent` | Layer 1 In-VM daemon/bridge, multi-repo git & guardrails, RAM-only tmpfs env/SSH/runtime files, health-gated services, PTY & loopback TCP dialer |
@@ -191,18 +192,18 @@ Key v2 design principles:
 | `packages/litchi-mcp` | MCP server exposing Playwright browser tools (`Xvfb :99`) and human-in-the-loop orchestration |
 | `packages/web` | Modular React + Vite + Tailwind UI split strictly into `src/shared/`, `src/hub/`, and lazy-loaded `src/autonomous/` |
 | `vm-image/` | Reproducible secret-free Incus base image builder (`build-base.sh`), loopback OpenSSH drop-in (`ssh-10-litchi.conf`), lazy display helper, and VM `systemd` units |
-| `examples/` | [`smoke-app/`](examples/smoke-app/) (v1 single-repo smoke test) and [`multi-repo-orca/`](examples/multi-repo-orca/) (v2 multi-repo + Orca Desktop + wildcard preview reference) |
+| `examples/` | [`smoke-app/`](examples/smoke-app/) (v1 single-repo smoke test) and [`multi-repo/`](examples/multi-repo/) (v2 multi-repo + Zero-NAT SSH + wildcard preview reference) |
 
 ---
 
 ## Documentation
 
 - **v2 Modular Architecture & Layer Boundaries:** [`docs/V2_ARCHITECTURE.md`](docs/V2_ARCHITECTURE.md)
-- **Orca Desktop, Agent Auth & Wildcard Preview Setup:** [`docs/ORCA_AND_PREVIEWS.md`](docs/ORCA_AND_PREVIEWS.md)
+- **Zero-NAT SSH, Agent Auth & Wildcard Preview Setup:** [`docs/CONNECT_AND_PREVIEWS.md`](docs/CONNECT_AND_PREVIEWS.md)
 - **Security Policy & Isolation Model:** [`SECURITY.md`](SECURITY.md)
 - **Original Product Specification:** [`docs/SPEC.md`](docs/SPEC.md)
 - **Bare-Metal Linux Production Runbook:** [`deploy/dell/README.md`](deploy/dell/README.md)
-- **Multi-Repo + Orca Reference Example:** [`examples/multi-repo-orca/README.md`](examples/multi-repo-orca/README.md)
+- **Multi-Repo Reference Example:** [`examples/multi-repo/README.md`](examples/multi-repo/README.md)
 - **Smoke Test App:** [`examples/smoke-app/README.md`](examples/smoke-app/README.md)
 
 ## License

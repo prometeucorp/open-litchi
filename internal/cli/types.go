@@ -86,7 +86,7 @@ type Environment struct {
 	SSHPubkeyFingerprint string            `json:"ssh_pubkey_fingerprint,omitempty"`
 	WorkspaceRoot        string            `json:"workspace_root,omitempty"`
 	ProjectRoot          string            `json:"project_root,omitempty"`
-	OrcaRoot             string            `json:"orca_root,omitempty"`
+	WorkspaceEntry       string            `json:"workspace_entry,omitempty"`
 	Lease                *EnvironmentLease `json:"lease,omitempty"`
 	CreatedAt            *time.Time        `json:"created_at,omitempty"`
 	UpdatedAt            *time.Time        `json:"updated_at,omitempty"`
@@ -169,10 +169,9 @@ type EnvironmentConnectionInfo struct {
 	SSHConfigBlock   string            `json:"ssh_config_block,omitempty"`
 	WorkspaceRoot    string            `json:"workspace_root,omitempty"`
 	ProjectRoot      string            `json:"project_root,omitempty"`
-	OrcaRoot         string            `json:"orca_root,omitempty"`
+	WorkspaceEntry   string            `json:"workspace_entry,omitempty"`
 	Repos            []EnvironmentRepo `json:"repos,omitempty"`
-	OrcaInitCommand  string            `json:"orca_init_command,omitempty"`
-	OrcaRecipeYAML   string            `json:"orca_recipe_yaml,omitempty"`
+	CLICreateCommand string            `json:"cli_create_command,omitempty"`
 	VSCodeURI        string            `json:"vscode_uri,omitempty"`
 	CursorURI        string            `json:"cursor_uri,omitempty"`
 	Previews         []Preview         `json:"previews,omitempty"`

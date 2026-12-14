@@ -20,8 +20,8 @@ const (
 	DefaultRuntimeTimeout      = 60 * time.Minute
 	DefaultWorkspaceRoot       = "/workspace"
 
-	OrcaRootPrimary   = "primary"
-	OrcaRootWorkspace = "workspace"
+	WorkspaceEntryPrimary   = "primary"
+	WorkspaceEntryWorkspace = "workspace"
 )
 
 // Blueprint defines the Layer 1 Environment Hub specification parsed from litchi.yaml (v1 or v2).
@@ -42,18 +42,18 @@ type Blueprint struct {
 }
 
 type RuntimeSpec struct {
-	Type        string   `yaml:"type" json:"type"`                                     // "vm" | "container" | "microvm"
+	Type        string   `yaml:"type" json:"type"` // "vm" | "container" | "microvm"
 	VCPU        int      `yaml:"vcpu" json:"vcpu"`
-	Memory      string   `yaml:"memory" json:"memory"`                                 // e.g. "4GiB" or "4096MiB"
-	Disk        string   `yaml:"disk" json:"disk"`                                     // e.g. "25GiB"
+	Memory      string   `yaml:"memory" json:"memory"` // e.g. "4GiB" or "4096MiB"
+	Disk        string   `yaml:"disk" json:"disk"`     // e.g. "25GiB"
 	NodeTags    []string `yaml:"node_tags,omitempty" json:"node_tags,omitempty"`
 	Timeout     string   `yaml:"timeout,omitempty" json:"timeout,omitempty"`           // e.g. "60m"
 	IdleTimeout string   `yaml:"idle_timeout,omitempty" json:"idle_timeout,omitempty"` // e.g. "30m"
 }
 
 type WorkspaceSpec struct {
-	Root     string        `yaml:"root,omitempty" json:"root,omitempty"`           // default "/workspace"
-	OrcaRoot string        `yaml:"orca_root,omitempty" json:"orca_root,omitempty"` // "primary" | "workspace"
+	Root     string        `yaml:"root,omitempty" json:"root,omitempty"`   // default "/workspace"
+	Entry    string        `yaml:"entry,omitempty" json:"entry,omitempty"` // "primary" | "workspace"
 	EnvFiles []EnvFileSpec `yaml:"env_files,omitempty" json:"env_files,omitempty"`
 }
 
@@ -282,8 +282,8 @@ func Default() Blueprint {
 			Timeout: "60m",
 		},
 		Workspace: WorkspaceSpec{
-			Root:     DefaultWorkspaceRoot,
-			OrcaRoot: OrcaRootPrimary,
+			Root:  DefaultWorkspaceRoot,
+			Entry: WorkspaceEntryPrimary,
 		},
 	}
 }
@@ -327,9 +327,9 @@ func Parse(data []byte) (Blueprint, error) {
 	if bp.Workspace.Root == "" {
 		bp.Workspace.Root = DefaultWorkspaceRoot
 	}
-	bp.Workspace.OrcaRoot = strings.ToLower(strings.TrimSpace(bp.Workspace.OrcaRoot))
-	if bp.Workspace.OrcaRoot == "" {
-		bp.Workspace.OrcaRoot = OrcaRootPrimary
+	bp.Workspace.Entry = strings.ToLower(strings.TrimSpace(bp.Workspace.Entry))
+	if bp.Workspace.Entry == "" {
+		bp.Workspace.Entry = WorkspaceEntryPrimary
 	}
 
 	for i := range bp.Repos {
@@ -378,9 +378,9 @@ func (b Blueprint) Validate() error {
 	if root := strings.TrimSpace(b.Workspace.Root); root != "" && root != DefaultWorkspaceRoot {
 		return fmt.Errorf("invalid workspace.root %q (only %q is supported)", root, DefaultWorkspaceRoot)
 	}
-	if orcaRoot := strings.ToLower(strings.TrimSpace(b.Workspace.OrcaRoot)); orcaRoot != "" &&
-		orcaRoot != OrcaRootPrimary && orcaRoot != OrcaRootWorkspace {
-		return fmt.Errorf("invalid workspace.orca_root %q (expected %q or %q)", b.Workspace.OrcaRoot, OrcaRootPrimary, OrcaRootWorkspace)
+	if wsEntry := strings.ToLower(strings.TrimSpace(b.Workspace.Entry)); wsEntry != "" &&
+		wsEntry != WorkspaceEntryPrimary && wsEntry != WorkspaceEntryWorkspace {
+		return fmt.Errorf("invalid workspace.entry %q (expected %q or %q)", b.Workspace.Entry, WorkspaceEntryPrimary, WorkspaceEntryWorkspace)
 	}
 
 	seenEnvFiles := make(map[string]struct{}, len(b.Workspace.EnvFiles))
@@ -584,17 +584,17 @@ func (b Blueprint) OrderedRepos() []RepoSpec {
 	return out
 }
 
-// EffectiveOrcaRoot returns the resolved Orca checkout root mode ("primary" or "workspace").
-func (b Blueprint) EffectiveOrcaRoot() string {
-	if strings.EqualFold(strings.TrimSpace(b.Workspace.OrcaRoot), OrcaRootWorkspace) {
-		return OrcaRootWorkspace
+// EffectiveWorkspaceEntry returns the resolved default workspace entry mode ("primary" or "workspace").
+func (b Blueprint) EffectiveWorkspaceEntry() string {
+	if strings.EqualFold(strings.TrimSpace(b.Workspace.Entry), WorkspaceEntryWorkspace) {
+		return WorkspaceEntryWorkspace
 	}
 	if p := b.PrimaryRepo(); p != nil {
 		if clean, err := ValidateWorkspaceRelPath(p.EffectivePath(), true); err == nil && clean == "." {
-			return OrcaRootWorkspace
+			return WorkspaceEntryWorkspace
 		}
 	}
-	return OrcaRootPrimary
+	return WorkspaceEntryPrimary
 }
 
 // BlueprintHash returns a deterministic SHA-256 hex digest over the snapshot-affecting

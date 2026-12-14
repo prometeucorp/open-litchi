@@ -4,16 +4,16 @@ import type { ProjectRepo } from '../types';
 
 export interface MultiRepoEditorProps {
   repos: ProjectRepo[];
-  orcaRoot: 'primary' | 'workspace';
+  workspaceEntry: 'primary' | 'workspace';
   onChangeRepos: (next: ProjectRepo[]) => void;
-  onChangeOrcaRoot: (next: 'primary' | 'workspace') => void;
+  onChangeWorkspaceEntry: (next: 'primary' | 'workspace') => void;
 }
 
 export function MultiRepoEditor({
   repos,
-  orcaRoot,
+  workspaceEntry,
   onChangeRepos,
-  onChangeOrcaRoot,
+  onChangeWorkspaceEntry,
 }: MultiRepoEditorProps) {
   const handleAdd = () => {
     const idx = repos.length + 1;
@@ -153,15 +153,15 @@ export function MultiRepoEditor({
 
       {repos.length > 1 && (
         <Field
-          label="Orca workspace root (workspace.orca_root)"
-          htmlFor="project-orca-root"
-          hint="Primary mounts the matched/primary repo as Orca's projectRoot; Workspace initializes a local root over /workspace."
+          label="Default workspace root (workspace.entry)"
+          htmlFor="project-workspace-entry"
+          hint="Primary opens remote editors in the primary repository; Workspace opens /workspace across all repos with a shared local git root."
         >
           <Select
-            id="project-orca-root"
-            value={orcaRoot}
+            id="project-workspace-entry"
+            value={workspaceEntry}
             onChange={(e) =>
-              onChangeOrcaRoot(e.target.value === 'workspace' ? 'workspace' : 'primary')
+              onChangeWorkspaceEntry(e.target.value === 'workspace' ? 'workspace' : 'primary')
             }
           >
             <option value="primary">Primary repository (/workspace/&lt;primary&gt;)</option>

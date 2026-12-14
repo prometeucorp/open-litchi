@@ -11,7 +11,7 @@ export type EnvironmentState =
   | 'destroyed';
 
 export type LeaseMode = 'none' | 'shared' | 'exclusive';
-export type LeaseOwnerType = '' | 'ssh' | 'orca' | 'autonomous' | 'automation';
+export type LeaseOwnerType = '' | 'ssh' | 'client' | 'autonomous' | 'automation';
 
 export interface EnvironmentLease {
   mode: LeaseMode;
@@ -215,9 +215,9 @@ export interface EnvironmentConnectionInfo {
   ssh_config_block: string;
   workspace_root: string;
   project_root?: string;
+  workspace_entry?: 'primary' | 'workspace';
   repos?: EnvironmentRepo[];
-  orca_init_command: string;
-  orca_recipe_yaml?: string;
+  cli_create_command?: string;
   vscode_uri?: string;
   cursor_uri?: string;
   previews: EnvironmentPreview[];

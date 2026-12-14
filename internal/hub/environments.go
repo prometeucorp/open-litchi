@@ -55,11 +55,11 @@ type EnvironmentServiceView struct {
 // live stream count, and preview URL metadata.
 type EnvironmentResponse struct {
 	store.Environment
-	SSHHost       string            `json:"ssh_host,omitempty"`
-	WorkspaceRoot string            `json:"workspace_root"`
-	ProjectRoot   string            `json:"project_root"`
-	OrcaRoot      string            `json:"orca_root"`
-	Previews      []PreviewResponse `json:"previews,omitempty"`
+	SSHHost        string            `json:"ssh_host,omitempty"`
+	WorkspaceRoot  string            `json:"workspace_root"`
+	ProjectRoot    string            `json:"project_root"`
+	WorkspaceEntry string            `json:"workspace_entry"`
+	Previews       []PreviewResponse `json:"previews,omitempty"`
 }
 
 // EnvironmentDetailResponse is returned by GET /api/v1/environments/{id}.
@@ -84,10 +84,9 @@ type EnvironmentConnectionInfo struct {
 	SSHConfigBlock   string                  `json:"ssh_config_block"`
 	WorkspaceRoot    string                  `json:"workspace_root"`
 	ProjectRoot      string                  `json:"project_root"`
-	OrcaRoot         string                  `json:"orca_root"`
+	WorkspaceEntry   string                  `json:"workspace_entry"`
 	Repos            []store.EnvironmentRepo `json:"repos"`
-	OrcaInitCommand  string                  `json:"orca_init_command"`
-	OrcaRecipeYAML   string                  `json:"orca_recipe_yaml"`
+	CLICreateCommand string                  `json:"cli_create_command,omitempty"`
 	VSCodeURI        string                  `json:"vscode_uri"`
 	CursorURI        string                  `json:"cursor_uri"`
 	Previews         []PreviewResponse       `json:"previews"`
@@ -427,7 +426,7 @@ func (h *Hub) handleGetEnvironmentConnection(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
-	workspaceRoot, projectRoot, orcaRoot := computeEnvironmentRoots(env)
+	workspaceRoot, projectRoot, workspaceEntry := computeEnvironmentRoots(env)
 	slug := env.Slug
 	if slug == "" {
 		slug = env.ID
@@ -456,8 +455,7 @@ func (h *Hub) handleGetEnvironmentConnection(w http.ResponseWriter, r *http.Requ
 	} else if proj != nil && strings.TrimSpace(proj.ID) != "" {
 		projectRef = proj.ID
 	}
-	orcaInitCmd := fmt.Sprintf("litchi orca init --project %s", projectRef)
-	orcaRecipe := buildOrcaRecipeSnippet(projectRef)
+	cliCreateCmd := fmt.Sprintf("litchi env create --project %s --json", projectRef)
 
 	previews := h.listEnrichedPreviews(r.Context(), env, requestBaseURL(r))
 
@@ -475,10 +473,9 @@ func (h *Hub) handleGetEnvironmentConnection(w http.ResponseWriter, r *http.Requ
 		SSHConfigBlock:   sshConfigBlock,
 		WorkspaceRoot:    workspaceRoot,
 		ProjectRoot:      projectRoot,
-		OrcaRoot:         orcaRoot,
+		WorkspaceEntry:   workspaceEntry,
 		Repos:            env.Repos,
-		OrcaInitCommand:  orcaInitCmd,
-		OrcaRecipeYAML:   orcaRecipe,
+		CLICreateCommand: cliCreateCmd,
 		VSCodeURI:        fmt.Sprintf("vscode://vscode-remote/ssh-remote+%s%s", sshAlias, projectRoot),
 		CursorURI:        fmt.Sprintf("cursor://vscode-remote/ssh-remote+%s%s", sshAlias, projectRoot),
 		Previews:         previews,
@@ -930,7 +927,7 @@ func (h *Hub) CreateEnvironment(ctx context.Context, req CreateEnvironmentReques
 		return nil, false, &envOpError{status: http.StatusBadRequest, body: APIErrorBody{Error: err.Error()}}
 	}
 
-	// Idempotent external_id lookup (e.g. Orca worktree binding).
+	// Idempotent external_id lookup (e.g. external worktree or CI job binding).
 	extID := strings.TrimSpace(req.ExternalID)
 	if extID != "" {
 		existing, err := h.store.GetEnvironmentByExternalID(ctx, extID)
@@ -1142,7 +1139,7 @@ func (h *Hub) CreateEnvironment(ctx context.Context, req CreateEnvironmentReques
 		return nil, false, err
 	}
 
-	// Acquire optional initial lease (e.g. shared Orca lease or exclusive run lease).
+	// Acquire optional initial lease (e.g. shared client/SSH lease or exclusive run lease).
 	if strings.TrimSpace(req.LeaseOwnerType) != "" || strings.TrimSpace(req.LeaseMode) != "" {
 		leaseMode := strings.ToLower(strings.TrimSpace(req.LeaseMode))
 		if leaseMode == "" {
@@ -1150,7 +1147,7 @@ func (h *Hub) CreateEnvironment(ctx context.Context, req CreateEnvironmentReques
 		}
 		ownerType := strings.TrimSpace(req.LeaseOwnerType)
 		if ownerType == "" {
-			ownerType = store.LeaseOwnerOrca
+			ownerType = store.LeaseOwnerSSH
 		}
 		ownerID := strings.TrimSpace(req.LeaseOwnerID)
 		if ownerID == "" {
@@ -1817,7 +1814,7 @@ func (h *Hub) buildEnvironmentResponse(ctx context.Context, env *store.Environme
 	cp := *env
 	cp.Lease.ActiveSSHConnections = h.ActiveStreamCount(env.ID)
 
-	workspaceRoot, projectRoot, orcaRoot := computeEnvironmentRoots(&cp)
+	workspaceRoot, projectRoot, workspaceEntry := computeEnvironmentRoots(&cp)
 	sshHost := ""
 	if cp.Slug != "" {
 		sshHost = cp.Slug + ".litchi.internal"
@@ -1832,12 +1829,12 @@ func (h *Hub) buildEnvironmentResponse(ctx context.Context, env *store.Environme
 	previews := h.listEnrichedPreviews(ctx, &cp, baseURL)
 
 	return EnvironmentResponse{
-		Environment:   cp,
-		SSHHost:       sshHost,
-		WorkspaceRoot: workspaceRoot,
-		ProjectRoot:   projectRoot,
-		OrcaRoot:      orcaRoot,
-		Previews:      previews,
+		Environment:    cp,
+		SSHHost:        sshHost,
+		WorkspaceRoot:  workspaceRoot,
+		ProjectRoot:    projectRoot,
+		WorkspaceEntry: workspaceEntry,
+		Previews:       previews,
 	}
 }
 
@@ -1951,10 +1948,10 @@ func (h *Hub) buildServiceView(env *store.Environment, svc protocol.VMServiceSta
 	return view
 }
 
-func computeEnvironmentRoots(env *store.Environment) (workspaceRoot, projectRoot, orcaRoot string) {
+func computeEnvironmentRoots(env *store.Environment) (workspaceRoot, projectRoot, workspaceEntry string) {
 	workspaceRoot = "/workspace"
 	projectRoot = workspaceRoot
-	orcaRoot = blueprint.OrcaRootPrimary
+	workspaceEntry = blueprint.WorkspaceEntryPrimary
 
 	if env != nil && strings.TrimSpace(env.BlueprintYAML) != "" {
 		if bp, err := blueprint.Parse([]byte(env.BlueprintYAML)); err == nil {
@@ -1962,12 +1959,12 @@ func computeEnvironmentRoots(env *store.Environment) (workspaceRoot, projectRoot
 				workspaceRoot = wsRoot
 				projectRoot = workspaceRoot
 			}
-			orcaRoot = bp.EffectiveOrcaRoot()
+			workspaceEntry = bp.EffectiveWorkspaceEntry()
 		}
 	}
 
-	if orcaRoot == blueprint.OrcaRootWorkspace {
-		return workspaceRoot, workspaceRoot, orcaRoot
+	if workspaceEntry == blueprint.WorkspaceEntryWorkspace {
+		return workspaceRoot, workspaceRoot, workspaceEntry
 	}
 
 	if env != nil && len(env.Repos) > 0 {
@@ -1989,26 +1986,7 @@ func computeEnvironmentRoots(env *store.Environment) (workspaceRoot, projectRoot
 		}
 	}
 
-	return workspaceRoot, projectRoot, orcaRoot
-}
-
-func buildOrcaRecipeSnippet(projectRef string) string {
-	return fmt.Sprintf(`environmentRecipes:
-  - id: open-litchi
-    name: Open Litchi VM (%s)
-    create: ./.orca/litchi-create.sh
-    suspend: ./.orca/litchi-suspend.sh
-    resume: ./.orca/litchi-resume.sh
-    destroy: ./.orca/litchi-destroy.sh
-    passEnv:
-      - LITCHI_*
-      - SSH_AUTH_SOCK
-    timeoutSeconds:
-      create: 900
-      suspend: 60
-      resume: 360
-      destroy: 60
-`, projectRef)
+	return workspaceRoot, projectRoot, workspaceEntry
 }
 
 func resolveEnvironmentRepos(

@@ -101,7 +101,7 @@ func (p *LLMProxy) IssueRunToken(runID, envID, projectID string, providers autop
 }
 
 // IssueEnvToken creates or rotates an ephemeral LLM proxy token bound to an L1
-// Environment (for interactive SSH/Orca sessions without an active AgentRun).
+// Environment (for interactive SSH sessions without an active AgentRun).
 func (p *LLMProxy) IssueEnvToken(envID, projectID string, providers autoproto.LLMProxyProviders) string {
 	b := make([]byte, 24)
 	_, _ = io.ReadFull(rand.Reader, b)

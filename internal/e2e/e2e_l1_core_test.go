@@ -25,13 +25,13 @@ import (
 // Environment Hub stack with ZERO Layer 2 autonomous packages attached:
 //   - /api/v1/server/info (autonomous_enabled: false), 501 on /api/v1/runs, 404 on /api/v1/sessions
 //   - Multi-repo Project + Golden Snapshot build (repo_commits, blueprint_hash, zero secrets/.env baked)
-//   - CLI login, env create --orca-json --sync-local-auth, strict Orca v2 JSON, known_hosts pinning, external_id idempotency
+//   - CLI login, env create --json --sync-local-auth, structured connection JSON, known_hosts pinning, external_id idempotency
 //   - CLI env ssh-proxy binary full-duplex tunnel over /ws/v1/environments/{id}/tcp
 //   - TCP tunnel security: Bearer-only auth, anti-CSWSH Origin check, blocked ports 9101/9102/9222
 //   - Wildcard Review App proxy (<slug>-<port>.<preview_domain>), 60s single-use HMAC auth-url,
 //     host-only __Host-litchi_preview cookie, RFC 6265 cookie & master litchi_token stripping,
 //     blocked preview ports 22/5900/9222, public_previews opt-in via PATCH
-//   - Full suspend -> 409 hibernated -> resume --orca-json / ssh-proxy --auto-resume -> destroy + local cleanup
+//   - Full suspend -> 409 hibernated -> resume --json / ssh-proxy --auto-resume -> destroy + local cleanup
 func TestPureLayer1HubE2E(t *testing.T) {
 	// Start mock SSH echo server and Ed25519 host keypair for vmagent SSH verification.
 	sshEchoAddr, sshEchoPort := startTCPEchoServer(t)
@@ -127,7 +127,7 @@ runtime:
   disk: 10GiB
 workspace:
   root: /workspace
-  orca_root: primary
+  entry: primary
   env_files:
     - path: backend/.env.local
       keys:
@@ -242,7 +242,7 @@ services:
 		t.Fatalf("expected build command artifact prepared.txt inside Golden Snapshot %s", snapRoot)
 	}
 
-	// 3. CLI login + env create --orca-json --sync-local-auth + known_hosts + external_id idempotency.
+	// 3. CLI login + env create --json --sync-local-auth + known_hosts + external_id idempotency.
 	cliHome := t.TempDir()
 	cliConfigDir := filepath.Join(cliHome, ".config", "litchi")
 	// Seed a local auth file to verify --sync-local-auth forwards it transiently to tmpfs.
@@ -265,56 +265,47 @@ services:
 		t.Fatalf("expected config.json mode 0600, err=%v mode=%v", err, cfgInfo)
 	}
 
-	const externalID = "orca-vm-inst-e2e-1"
-	orcaEnv := map[string]string{
-		"ORCA_VM_INSTANCE_ID": externalID,
-	}
-	code, stdout, stderr = runCLICommand(ctx, cliHome, cliConfigDir, orcaEnv, "",
+	const externalID = "ext-vm-inst-e2e-1"
+	code, stdout, stderr = runCLICommand(ctx, cliHome, cliConfigDir, nil, "",
 		"env", "create",
 		"--project", proj.Slug,
-		"--name", "orca-feature-1",
+		"--name", "client-feature-1",
 		"--external-id", externalID,
-		"--orca-json",
+		"--json",
 		"--sync-local-auth",
 	)
 	if code != 0 {
 		t.Fatalf("litchi env create failed (code=%d): stdout=%s stderr=%s", code, stdout, stderr)
 	}
 
-	// Strict decode (DisallowUnknownFields) verifying zero stdout noise and strict Orca v2 schema.
-	var orcaRes cli.OrcaRecipeResult
+	// Strict decode (DisallowUnknownFields) verifying zero stdout noise and clean connection JSON.
+	var connRes cli.EnvConnectionOutput
 	dec := json.NewDecoder(strings.NewReader(stdout))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&orcaRes); err != nil {
-		t.Fatalf("strict decode OrcaRecipeResult failed: %v\nstdout=%q\nstderr=%q", err, stdout, stderr)
+	if err := dec.Decode(&connRes); err != nil {
+		t.Fatalf("strict decode EnvConnectionOutput failed: %v\nstdout=%q\nstderr=%q", err, stdout, stderr)
 	}
-	if orcaRes.SchemaVersion != 2 || orcaRes.CheckoutMode != "provisioned-root" {
-		t.Fatalf("unexpected Orca schema/checkoutMode: %+v", orcaRes)
+	if connRes.ProjectRoot != "/workspace/backend" {
+		t.Fatalf("unexpected project_root: %+v", connRes)
 	}
-	if orcaRes.Connection.Type != "ssh" || orcaRes.Connection.ProjectRoot != "/workspace/backend" {
-		t.Fatalf("unexpected Orca connection: %+v", orcaRes.Connection)
+	if connRes.Environment.ID == "" || connRes.Environment.Slug == "" {
+		t.Fatalf("expected populated environment: %+v", connRes.Environment)
 	}
-	if orcaRes.Connection.Target.JumpHost != "" {
-		t.Fatalf("jumpHost must NEVER be set with proxyCommand: %+v", orcaRes.Connection.Target)
-	}
-	if orcaRes.UserData == nil || orcaRes.UserData.EnvironmentID == "" || orcaRes.UserData.Slug == "" {
-		t.Fatalf("expected populated userData: %+v", orcaRes.UserData)
-	}
-	envID := orcaRes.UserData.EnvironmentID
-	envSlug := orcaRes.UserData.Slug
+	envID := connRes.Environment.ID
+	envSlug := connRes.Environment.Slug
 	expectedSSHHost := envSlug + ".litchi.internal"
-	if orcaRes.Connection.Target.Host != expectedSSHHost {
-		t.Fatalf("target.host = %q, want %q", orcaRes.Connection.Target.Host, expectedSSHHost)
+	if connRes.Host != expectedSSHHost {
+		t.Fatalf("host = %q, want %q", connRes.Host, expectedSSHHost)
 	}
 	expectedProxyCmd := fmt.Sprintf("/usr/local/bin/litchi env ssh-proxy --env %s", envID)
-	if orcaRes.Connection.Target.ProxyCommand != expectedProxyCmd {
-		t.Fatalf("unexpected proxyCommand: got %q, want %q", orcaRes.Connection.Target.ProxyCommand, expectedProxyCmd)
+	if connRes.ProxyCommand != expectedProxyCmd {
+		t.Fatalf("unexpected proxy_command: got %q, want %q", connRes.ProxyCommand, expectedProxyCmd)
 	}
 
 	// Verify managed Ed25519 key (0600) and ~/.ssh/known_hosts pinning.
-	keyInfo, err := os.Stat(orcaRes.Connection.Target.IdentityFile)
+	keyInfo, err := os.Stat(connRes.IdentityFile)
 	if err != nil || keyInfo.Mode().Perm() != 0o600 {
-		t.Fatalf("expected private identity file %q mode 0600, err=%v", orcaRes.Connection.Target.IdentityFile, err)
+		t.Fatalf("expected private identity file %q mode 0600, err=%v", connRes.IdentityFile, err)
 	}
 	knownHostsPath := filepath.Join(cliHome, ".ssh", "known_hosts")
 	khBytes, err := os.ReadFile(knownHostsPath)
@@ -326,21 +317,21 @@ services:
 	}
 
 	// Verify idempotency via --external-id: second create returns the exact same environment ID.
-	code2, stdout2, stderr2 := runCLICommand(ctx, cliHome, cliConfigDir, orcaEnv, "",
+	code2, stdout2, stderr2 := runCLICommand(ctx, cliHome, cliConfigDir, nil, "",
 		"env", "create",
 		"--project", proj.Slug,
 		"--external-id", externalID,
-		"--orca-json",
+		"--json",
 	)
 	if code2 != 0 {
 		t.Fatalf("idempotent env create failed (code=%d): stderr=%s", code2, stderr2)
 	}
-	var orcaRes2 cli.OrcaRecipeResult
-	if err := json.Unmarshal([]byte(stdout2), &orcaRes2); err != nil {
+	var connRes2 cli.EnvConnectionOutput
+	if err := json.Unmarshal([]byte(stdout2), &connRes2); err != nil {
 		t.Fatalf("decode idempotent create output: %v", err)
 	}
-	if orcaRes2.UserData == nil || orcaRes2.UserData.EnvironmentID != envID {
-		t.Fatalf("external_id idempotency broken: first=%s second=%+v", envID, orcaRes2.UserData)
+	if connRes2.Environment.ID != envID {
+		t.Fatalf("external_id idempotency broken: first=%s second=%+v", envID, connRes2.Environment)
 	}
 
 	// 4. Zero-NAT CLI env ssh-proxy full-duplex binary splice + /ws/v1/environments/{id}/tcp security.
@@ -578,18 +569,9 @@ services:
 		}
 	})
 
-	// 6. Suspend -> 409 hibernated -> Resume --orca-json -> ssh-proxy --auto-resume -> Destroy + local cleanup.
-	lifecyclePayloadBytes, err := json.Marshal(cli.OrcaLifecyclePayload{
-		InstanceID:   externalID,
-		RecipeResult: &orcaRes,
-	})
-	if err != nil {
-		t.Fatalf("marshal lifecycle payload: %v", err)
-	}
-	lifecyclePayload := string(lifecyclePayloadBytes)
-
-	// 6a. Suspend via CLI stdin lifecycle JSON.
-	code, stdout, stderr = runCLICommand(ctx, cliHome, cliConfigDir, orcaEnv, lifecyclePayload, "env", "suspend")
+	// 6. Suspend -> 409 hibernated -> Resume --json -> ssh-proxy --auto-resume -> Destroy + local cleanup.
+	// 6a. Suspend via CLI --external-id.
+	code, stdout, stderr = runCLICommand(ctx, cliHome, cliConfigDir, nil, "", "env", "suspend", "--external-id", externalID)
 	if code != 0 || strings.TrimSpace(stdout) != "{}" {
 		t.Fatalf("litchi env suspend failed (code=%d): stdout=%q stderr=%q", code, stdout, stderr)
 	}
@@ -606,24 +588,24 @@ services:
 		t.Fatalf("expected code=environment_hibernated, got %s", string(hibBody))
 	}
 
-	// 6b. Resume via CLI `env resume --orca-json --sync-local-auth` with Orca stdin JSON.
-	code, stdout, stderr = runCLICommand(ctx, cliHome, cliConfigDir, orcaEnv, lifecyclePayload,
-		"env", "resume", "--orca-json", "--sync-local-auth")
+	// 6b. Resume via CLI `env resume --external-id ... --json --sync-local-auth`.
+	code, stdout, stderr = runCLICommand(ctx, cliHome, cliConfigDir, nil, "",
+		"env", "resume", "--external-id", externalID, "--json", "--sync-local-auth")
 	if code != 0 {
 		t.Fatalf("litchi env resume failed (code=%d): stdout=%q stderr=%q", code, stdout, stderr)
 	}
-	var resumedRes cli.OrcaRecipeResult
+	var resumedRes cli.EnvConnectionOutput
 	resDec := json.NewDecoder(strings.NewReader(stdout))
 	resDec.DisallowUnknownFields()
 	if err := resDec.Decode(&resumedRes); err != nil {
-		t.Fatalf("strict decode resumed OrcaRecipeResult failed: %v; stdout=%q", err, stdout)
+		t.Fatalf("strict decode resumed EnvConnectionOutput failed: %v; stdout=%q", err, stdout)
 	}
-	if resumedRes.UserData == nil || resumedRes.UserData.EnvironmentID != envID {
-		t.Fatalf("resumed env ID mismatch: %+v", resumedRes.UserData)
+	if resumedRes.Environment.ID != envID {
+		t.Fatalf("resumed env ID mismatch: %+v", resumedRes.Environment)
 	}
 
 	// 6c. Hibernate again and verify `litchi env ssh-proxy --auto-resume` transparently resumes & echoes!
-	code, _, stderr = runCLICommand(ctx, cliHome, cliConfigDir, orcaEnv, lifecyclePayload, "env", "suspend")
+	code, _, stderr = runCLICommand(ctx, cliHome, cliConfigDir, nil, "", "env", "suspend", "--env", envID)
 	if code != 0 {
 		t.Fatalf("second suspend failed (code=%d): stderr=%s", code, stderr)
 	}
@@ -670,13 +652,13 @@ services:
 		<-done
 	}
 
-	// 6d. Destroy via CLI stdin lifecycle JSON -> verifies local key & known_hosts cleaned up.
-	code, stdout, stderr = runCLICommand(ctx, cliHome, cliConfigDir, orcaEnv, lifecyclePayload, "env", "destroy")
+	// 6d. Destroy via CLI --external-id -> verifies local key & known_hosts cleaned up.
+	code, stdout, stderr = runCLICommand(ctx, cliHome, cliConfigDir, nil, "", "env", "destroy", "--external-id", externalID)
 	if code != 0 || strings.TrimSpace(stdout) != "{}" {
 		t.Fatalf("litchi env destroy failed (code=%d): stdout=%q stderr=%q", code, stdout, stderr)
 	}
-	if _, err := os.Stat(orcaRes.Connection.Target.IdentityFile); !os.IsNotExist(err) {
-		t.Fatalf("expected managed identity file %q to be deleted after destroy", orcaRes.Connection.Target.IdentityFile)
+	if _, err := os.Stat(connRes.IdentityFile); !os.IsNotExist(err) {
+		t.Fatalf("expected managed identity file %q to be deleted after destroy", connRes.IdentityFile)
 	}
 	if khAfter, err := os.ReadFile(knownHostsPath); err == nil && strings.Contains(string(khAfter), expectedSSHHost) {
 		t.Fatalf("expected %q to be removed from known_hosts after destroy; content:\n%s", expectedSSHHost, string(khAfter))

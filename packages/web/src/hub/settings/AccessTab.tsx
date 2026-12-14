@@ -183,7 +183,7 @@ export function AccessTab({ onRefresh }: AccessTabProps) {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-[12px] text-ink-secondary">
               <Terminal className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
-              <span>Authenticate the local CLI &amp; Orca bridge:</span>
+              <span>Authenticate the local CLI &amp; SSH tunnel:</span>
               <code className="rounded bg-elevated px-1.5 py-0.5 font-mono text-[11.5px] text-ink select-all">
                 {cliLoginCmd}
               </code>

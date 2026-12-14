@@ -18,7 +18,7 @@ export interface HubBlueprintConfig {
   memoryGb: number;
   diskGb: number;
   idleTimeoutMinutes: number;
-  orcaRoot: 'primary' | 'workspace';
+  workspaceEntry: 'primary' | 'workspace';
   repos: ProjectRepo[];
   buildCommands: string;
   startCommands: string;
@@ -33,7 +33,7 @@ export const DEFAULT_HUB_BLUEPRINT_CONFIG: HubBlueprintConfig = {
   memoryGb: 4,
   diskGb: 25,
   idleTimeoutMinutes: 30,
-  orcaRoot: 'primary',
+  workspaceEntry: 'primary',
   repos: [],
   buildCommands: '',
   startCommands: '',
@@ -49,7 +49,7 @@ runtime:
   disk: 25GiB
   idle_timeout: 30m
 workspace:
-  orca_root: primary
+  entry: primary
 build:
   commands:
     - "npm ci"
@@ -326,9 +326,9 @@ export function parseHubBlueprintConfig(
       }
     } else if (block.key === 'workspace') {
       for (const entry of splitMapChildEntries(block.lines)) {
-        if (entry.key === 'orca_root') {
+        if (entry.key === 'entry') {
           const val = unquoteYamlScalar(entry.lines[0].replace(/^[^:]*:\s*/, '')).toLowerCase();
-          if (val === 'workspace' || val === 'primary') cfg.orcaRoot = val;
+          if (val === 'workspace' || val === 'primary') cfg.workspaceEntry = val;
         }
       }
     } else if (block.key === 'repos') {
@@ -414,11 +414,11 @@ function buildWorkspaceBlock(
   cfg: HubBlueprintConfig,
 ): string[] | null {
   const existingEntries = existingLines ? splitMapChildEntries(existingLines) : [];
-  const otherEntries = existingEntries.filter((e) => e.key !== 'orca_root');
-  if (cfg.repos.length <= 1 && otherEntries.every((e) => e.key === null) && cfg.orcaRoot === 'primary') {
+  const otherEntries = existingEntries.filter((e) => e.key !== 'entry');
+  if (cfg.repos.length <= 1 && otherEntries.every((e) => e.key === null) && cfg.workspaceEntry === 'primary') {
     return null;
   }
-  const out: string[] = ['workspace:', `  orca_root: ${cfg.orcaRoot}`];
+  const out: string[] = ['workspace:', `  entry: ${cfg.workspaceEntry}`];
   for (const entry of otherEntries) out.push(...entry.lines);
   return out;
 }

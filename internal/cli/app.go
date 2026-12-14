@@ -133,8 +133,6 @@ func Execute(ctx context.Context, args []string, rt Runtime) error {
 		return nil
 	case "login":
 		return runLogin(ctx, rt, overrides, subArgs)
-	case "orca":
-		return runOrca(ctx, rt, overrides, subArgs)
 	case "env":
 		return runEnv(ctx, rt, overrides, subArgs)
 	case "ssh":
@@ -153,7 +151,6 @@ Usage:
 
 Commands:
   login       Authenticate against a Litchi Control Plane and save credentials
-  orca        Scaffold Orca Desktop environmentRecipes (litchi orca init)
   env         Manage cloud/homelab environments (create, suspend, resume, destroy, ssh-proxy, urls, list)
   ssh         Open an interactive SSH session into an environment
   ssh-proxy   Alias for ` + "`litchi env ssh-proxy`" + `
@@ -165,16 +162,13 @@ Flags:
   --token <tok>   Bearer auth token (env: LITCHI_AUTH_TOKEN)
   --config <path> Config file path (default: ~/.config/litchi/config.json)`
 
-const orcaUsageText = `Usage:
-  litchi orca init --project <slug-or-id> [--dir .] [--recipe-id open-litchi] [--name <name>] [--sync-local-auth] [--forward-ports]`
-
 const envUsageText = `Usage:
   litchi env <subcommand> [flags]
 
 Subcommands:
-  create     Provision (or idempotently attach to) an environment
-  suspend    Hibernate an environment (reads optional Orca lifecycle JSON from stdin)
-  resume     Resume a hibernated environment and refresh SSH keys/known_hosts
+  create     Provision (or idempotently attach to) an environment (supports --json)
+  suspend    Hibernate an environment (supports --env or --external-id)
+  resume     Resume a hibernated environment and refresh SSH keys/known_hosts (supports --json)
   destroy    Destroy an environment idempotently and clean up local SSH artifacts
   ssh-proxy  OpenSSH ProxyCommand stdio<->WSS TCP tunnel
   urls       List Review App preview URLs (supports --auth and --json)

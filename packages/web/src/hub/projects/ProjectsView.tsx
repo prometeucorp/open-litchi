@@ -588,7 +588,7 @@ export function ProjectsView({
                   <form onSubmit={(e) => void handleSaveConfig(e)} className="max-w-3xl space-y-6">
                     <MultiRepoEditor
                       repos={visualConfig.repos}
-                      orcaRoot={visualConfig.orcaRoot}
+                      workspaceEntry={visualConfig.workspaceEntry}
                       onChangeRepos={(nextRepos) =>
                         updateVisualConfig((prev) => ({
                           ...prev,
@@ -596,8 +596,8 @@ export function ProjectsView({
                           repos: nextRepos,
                         }))
                       }
-                      onChangeOrcaRoot={(nextRoot) =>
-                        updateVisualConfig((prev) => ({ ...prev, orcaRoot: nextRoot }))
+                      onChangeWorkspaceEntry={(nextEntry) =>
+                        updateVisualConfig((prev) => ({ ...prev, workspaceEntry: nextEntry }))
                       }
                     />
 

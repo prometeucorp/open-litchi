@@ -78,8 +78,8 @@ func TestParseEmptyUsesPureL1Defaults(t *testing.T) {
 	if bp.Version != 1 || bp.Runtime.Type != "vm" || bp.MemoryMB() != 4096 || bp.DiskGB() != 25 {
 		t.Fatalf("unexpected defaults: %+v", bp)
 	}
-	if bp.WorkspaceRoot() != "/workspace" || bp.EffectiveOrcaRoot() != OrcaRootPrimary {
-		t.Fatalf("unexpected workspace defaults: root=%q orca=%q", bp.WorkspaceRoot(), bp.EffectiveOrcaRoot())
+	if bp.WorkspaceRoot() != "/workspace" || bp.EffectiveWorkspaceEntry() != WorkspaceEntryPrimary {
+		t.Fatalf("unexpected workspace defaults: root=%q entry=%q", bp.WorkspaceRoot(), bp.EffectiveWorkspaceEntry())
 	}
 	if bp.AgentRaw.Kind != 0 {
 		t.Fatalf("expected empty AgentRaw on L1 default blueprint, got kind=%d", bp.AgentRaw.Kind)
@@ -99,7 +99,7 @@ runtime:
   timeout: 120m
   idle_timeout: 45m
 workspace:
-  orca_root: workspace
+  entry: workspace
   env_files:
     - path: api/.env.local
       keys: [DATABASE_URL, REDIS_URL]
@@ -161,8 +161,8 @@ verify:
 	if bp.Runtime.Type != "microvm" || bp.IdleTimeoutDuration() != 45*time.Minute {
 		t.Fatalf("unexpected runtime: %+v", bp.Runtime)
 	}
-	if bp.EffectiveOrcaRoot() != OrcaRootWorkspace {
-		t.Fatalf("expected orca_root=workspace, got %q", bp.EffectiveOrcaRoot())
+	if bp.EffectiveWorkspaceEntry() != WorkspaceEntryWorkspace {
+		t.Fatalf("expected entry=workspace, got %q", bp.EffectiveWorkspaceEntry())
 	}
 	if len(bp.Repos) != 2 {
 		t.Fatalf("expected 2 repos, got %d", len(bp.Repos))
@@ -198,7 +198,7 @@ verify:
 	}
 }
 
-func TestUmbrellaRepoOrderedFirstAndEffectiveOrcaRoot(t *testing.T) {
+func TestUmbrellaRepoOrderedFirstAndEffectiveWorkspaceEntry(t *testing.T) {
 	raw := `
 repos:
   - name: api
@@ -216,8 +216,8 @@ repos:
 	if bp.Version != 2 {
 		t.Fatalf("expected omitted version with repos to default to 2, got %d", bp.Version)
 	}
-	if bp.EffectiveOrcaRoot() != OrcaRootWorkspace {
-		t.Fatalf("expected umbrella primary repo to resolve orca_root=workspace, got %q", bp.EffectiveOrcaRoot())
+	if bp.EffectiveWorkspaceEntry() != WorkspaceEntryWorkspace {
+		t.Fatalf("expected umbrella primary repo to resolve entry=workspace, got %q", bp.EffectiveWorkspaceEntry())
 	}
 	ordered := bp.OrderedRepos()
 	if len(ordered) != 2 || ordered[0].Name != "umbrella" || ordered[1].Name != "api" {
@@ -346,8 +346,8 @@ func TestBlueprintValidationRejectsInvalidConfigs(t *testing.T) {
 			yaml: "workspace:\n  root: /etc\n",
 		},
 		{
-			name: "invalid orca_root",
-			yaml: "workspace:\n  orca_root: invalid\n",
+			name: "invalid workspace entry",
+			yaml: "workspace:\n  entry: invalid\n",
 		},
 		{
 			name: "env_files traversal",

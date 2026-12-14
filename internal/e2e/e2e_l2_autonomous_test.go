@@ -30,9 +30,9 @@ import (
 //   - /api/v1/server/info reports autonomous_enabled: true & llm_proxy_enabled: true
 //   - Lazy-start display helper is NOT called during pure Layer 1 vm.setup and IS called
 //     ONLY when a browser-enabled autonomous run starts
-//   - Attach-to-Orca-env escalation: 409 environment_leased -> force_acquire_lease: true ->
-//     ready_for_review restores Orca lease -> follow-up message re-acquires -> stop restores
-//     Orca lease AND keeps Layer 1 blueprint services running (exact same PID)
+//   - Attach-to-shared-env escalation: 409 environment_leased -> force_acquire_lease: true ->
+//     ready_for_review restores shared lease -> follow-up message re-acquires -> stop restores
+//     shared lease AND keeps Layer 1 blueprint services running (exact same PID)
 //   - Selective per-provider LLMProxy + Vault secret injection + spent_usd accounting + budget_usd cap (429)
 //   - GET /ws/v1/runs/{id}/vnc binary WebSocket stream reusing Hub.OpenEnvTCP(5900)
 //   - Hibernated run auto-resume on follow-up message preserving cli_adapter (codex)
@@ -171,24 +171,24 @@ agent:
 	}
 
 	// -------------------------------------------------------------------------
-	// Subtest A: Lazy-start display + Attach-to-Orca escalation + Lease restore
+	// Subtest A: Lazy-start display + Attach-to-shared-env escalation + Lease restore
 	//            + Stop preserves L1 blueprint services + VNC WebSocket (:5900)
 	// -------------------------------------------------------------------------
-	t.Run("attach_to_orca_lease_lazy_display_stop_and_vnc", func(t *testing.T) {
-		// Create a pure Layer 1 Orca-leased environment.
-		orcaEnv := apiJSON[hub.EnvironmentResponse](t, stack.HTTPClient, http.MethodPost,
+	t.Run("attach_to_shared_lease_lazy_display_stop_and_vnc", func(t *testing.T) {
+		// Create a pure Layer 1 shared client-leased environment.
+		sharedEnv := apiJSON[hub.EnvironmentResponse](t, stack.HTTPClient, http.MethodPost,
 			stack.Server.URL+"/api/v1/environments", stack.AuthToken, map[string]any{
-				"name":             "orca-shared-env",
+				"name":             "client-shared-env",
 				"project_id":       proj.ID,
 				"node_id":          stack.NodeID,
 				"wait_ready":       true,
 				"lease_mode":       "shared",
-				"lease_owner_type": "orca",
-				"lease_owner_id":   "orca-dev-1",
+				"lease_owner_type": "client",
+				"lease_owner_id":   "client-dev-1",
 				"lease_ttl_sec":    3600,
 			}, http.StatusCreated)
-		if orcaEnv.State != protocol.EnvStateRunning {
-			t.Fatalf("expected running Orca env, got %+v", orcaEnv)
+		if sharedEnv.State != protocol.EnvStateRunning {
+			t.Fatalf("expected running shared env, got %+v", sharedEnv)
 		}
 
 		// INVARIANT 1: Lazy display helper MUST NOT have been invoked on pure Layer 1 vm.setup.
@@ -197,12 +197,12 @@ agent:
 		}
 
 		// Record the running Layer 1 blueprint service PID before any autonomous run attaches.
-		pidBefore := fetchServicePID(t, orcaEnv.ID)
+		pidBefore := fetchServicePID(t, sharedEnv.ID)
 
-		// Attach without force_acquire_lease -> MUST return 409 environment_leased with Orca lease metadata.
+		// Attach without force_acquire_lease -> MUST return 409 environment_leased with shared lease metadata.
 		conflictResp, conflictBody := apiDo(t, stack.HTTPClient, http.MethodPost,
 			stack.Server.URL+"/api/v1/runs", stack.AuthToken, map[string]any{
-				"environment_id": orcaEnv.ID,
+				"environment_id": sharedEnv.ID,
 				"prompt":         "try attach without force",
 			})
 		if conflictResp.StatusCode != http.StatusConflict {
@@ -210,14 +210,14 @@ agent:
 		}
 		var conflictErr hub.APIErrorBody
 		if err := json.Unmarshal(conflictBody, &conflictErr); err != nil || conflictErr.Code != "environment_leased" ||
-			conflictErr.Lease == nil || conflictErr.Lease.OwnerType != "orca" || conflictErr.Lease.OwnerID != "orca-dev-1" {
+			conflictErr.Lease == nil || conflictErr.Lease.OwnerType != "client" || conflictErr.Lease.OwnerID != "client-dev-1" {
 			t.Fatalf("unexpected 409 lease conflict payload: %s", string(conflictBody))
 		}
 
 		// Attach WITH force_acquire_lease: true -> acquires exclusive autonomous lease & runs agent.
 		attachedRun := apiJSON[autostore.AgentRun](t, stack.HTTPClient, http.MethodPost,
 			stack.Server.URL+"/api/v1/runs", stack.AuthToken, map[string]any{
-				"environment_id":      orcaEnv.ID,
+				"environment_id":      sharedEnv.ID,
 				"force_acquire_lease": true,
 				"prompt":              "escalated browser run",
 				"cli_adapter":         "claude-code",
@@ -242,16 +242,16 @@ agent:
 			}
 		}
 
-		// INVARIANT 3: Once ready_for_review, Orca's shared lease is restored automatically!
+		// INVARIANT 3: Once ready_for_review, shared client lease is restored automatically!
 		envDetail := apiJSON[hub.EnvironmentDetailResponse](t, stack.HTTPClient, http.MethodGet,
-			stack.Server.URL+"/api/v1/environments/"+orcaEnv.ID, stack.AuthToken, nil, http.StatusOK)
+			stack.Server.URL+"/api/v1/environments/"+sharedEnv.ID, stack.AuthToken, nil, http.StatusOK)
 		if envDetail.Environment.Lease.Mode != store.LeaseModeShared ||
-			envDetail.Environment.Lease.OwnerType != "orca" ||
-			envDetail.Environment.Lease.OwnerID != "orca-dev-1" {
-			t.Fatalf("expected Orca shared lease restored on ready_for_review, got %+v", envDetail.Environment.Lease)
+			envDetail.Environment.Lease.OwnerType != "client" ||
+			envDetail.Environment.Lease.OwnerID != "client-dev-1" {
+			t.Fatalf("expected client shared lease restored on ready_for_review, got %+v", envDetail.Environment.Lease)
 		}
 
-		// Follow-up message HOLD_OPEN re-acquires exclusive autonomous lease over remembered Orca lease.
+		// Follow-up message HOLD_OPEN re-acquires exclusive autonomous lease over remembered client lease.
 		apiJSON[map[string]any](t, stack.HTTPClient, http.MethodPost,
 			stack.Server.URL+"/api/v1/runs/"+attachedRun.ID+"/messages", stack.AuthToken, map[string]any{
 				"message": "HOLD_OPEN stay alive until stopped",
@@ -270,7 +270,7 @@ agent:
 
 		// Confirm exclusive autonomous lease is held while running.
 		envWhileRunning := apiJSON[hub.EnvironmentDetailResponse](t, stack.HTTPClient, http.MethodGet,
-			stack.Server.URL+"/api/v1/environments/"+orcaEnv.ID, stack.AuthToken, nil, http.StatusOK)
+			stack.Server.URL+"/api/v1/environments/"+sharedEnv.ID, stack.AuthToken, nil, http.StatusOK)
 		if envWhileRunning.Environment.Lease.Mode != store.LeaseModeExclusive ||
 			envWhileRunning.Environment.Lease.OwnerType != store.LeaseOwnerAutonomous ||
 			envWhileRunning.Environment.Lease.OwnerID != attachedRun.ID {
@@ -325,7 +325,7 @@ agent:
 			}
 		})
 
-		// POST /api/v1/runs/{id}/stop -> stops ONLY the agent, restores Orca lease,
+		// POST /api/v1/runs/{id}/stop -> stops ONLY the agent, restores shared lease,
 		// and MUST keep L1 blueprint services running with the exact same PID!
 		stopped := apiJSON[autostore.AgentRun](t, stack.HTTPClient, http.MethodPost,
 			stack.Server.URL+"/api/v1/runs/"+attachedRun.ID+"/stop", stack.AuthToken,
@@ -335,21 +335,21 @@ agent:
 		}
 
 		envAfterStop := apiJSON[hub.EnvironmentDetailResponse](t, stack.HTTPClient, http.MethodGet,
-			stack.Server.URL+"/api/v1/environments/"+orcaEnv.ID, stack.AuthToken, nil, http.StatusOK)
+			stack.Server.URL+"/api/v1/environments/"+sharedEnv.ID, stack.AuthToken, nil, http.StatusOK)
 		if envAfterStop.Environment.Lease.Mode != store.LeaseModeShared ||
-			envAfterStop.Environment.Lease.OwnerType != "orca" ||
-			envAfterStop.Environment.Lease.OwnerID != "orca-dev-1" {
-			t.Fatalf("expected Orca lease restored after run stop, got %+v", envAfterStop.Environment.Lease)
+			envAfterStop.Environment.Lease.OwnerType != "client" ||
+			envAfterStop.Environment.Lease.OwnerID != "client-dev-1" {
+			t.Fatalf("expected client lease restored after run stop, got %+v", envAfterStop.Environment.Lease)
 		}
 
-		pidAfterStop := fetchServicePID(t, orcaEnv.ID)
+		pidAfterStop := fetchServicePID(t, sharedEnv.ID)
 		if pidAfterStop != pidBefore {
 			t.Fatalf("Layer 2 run stop disrupted Layer 1 blueprint service! pidBefore=%d pidAfter=%d", pidBefore, pidAfterStop)
 		}
 
-		// Clean up Orca env so its port is freed for any subsequent subtests.
+		// Clean up shared env so its port is freed for any subsequent subtests.
 		apiJSON[map[string]any](t, stack.HTTPClient, http.MethodDelete,
-			stack.Server.URL+"/api/v1/environments/"+orcaEnv.ID+"?force=true", stack.AuthToken, nil, http.StatusOK)
+			stack.Server.URL+"/api/v1/environments/"+sharedEnv.ID+"?force=true", stack.AuthToken, nil, http.StatusOK)
 	})
 
 	// -------------------------------------------------------------------------

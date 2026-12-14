@@ -107,7 +107,7 @@ export function NewRunModal({
 
   const hasInteractiveLease = Boolean(
     selectedEnv &&
-      (selectedEnv.lease?.owner_type === 'orca' ||
+      (selectedEnv.lease?.owner_type === 'client' ||
         selectedEnv.lease?.owner_type === 'ssh' ||
         (selectedEnv.lease?.active_ssh_connections ?? 0) > 0),
   );
@@ -216,7 +216,7 @@ export function NewRunModal({
       if (err instanceof APIError && err.status === 409) {
         setLeaseConflict(
           err.message ||
-            'This environment currently has an active Orca/SSH lease. Confirm lease acquisition or launch on a fresh environment.',
+            'This environment currently has an active SSH/client lease. Confirm lease acquisition or launch on a fresh environment.',
         );
       } else {
         setError(err instanceof Error ? err.message : 'Failed to start autonomous run.');
@@ -347,10 +347,10 @@ export function NewRunModal({
                   <div className="flex items-start gap-2">
                     <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                     <div className="min-w-0">
-                      <div className="font-semibold">Active Orca / SSH lease detected</div>
+                      <div className="font-semibold">Active SSH / client lease detected</div>
                       <p className="mt-0.5 leading-snug">
                         {leaseConflict ||
-                          'This environment is currently connected via Orca/SSH. Starting an autonomous run will acquire an exclusive agent lease on /workspace.'}
+                          'This environment is currently connected via SSH/client. Starting an autonomous run will acquire an exclusive agent lease on /workspace.'}
                       </p>
                     </div>
                   </div>

@@ -13,9 +13,9 @@ runtime:
   idle_timeout: 45m
 
 workspace:
-  # "primary" opens Orca Desktop directly inside /workspace/web (the primary repo);
+  # "primary" sets project_root to /workspace/web (the primary repo);
   # set to "workspace" to initialize a local umbrella /workspace/.git root spanning all repos.
-  orca_root: primary
+  entry: primary
   # Materialized at runtime as RAM-only tmpfs symlinks under /run/litchi/envfiles/
   # (never written into Golden Snapshots, never overwrites regular or git-tracked files).
   env_files:
@@ -98,4 +98,3 @@ agent:
   instructions: |
     Both repositories are checked out under /workspace/web and /workspace/api.
     Local services are already running at http://127.0.0.1:3000 (web) and http://127.0.0.1:8080 (api).
-    Always verify changes against the local endpoints and run `go test ./...` / `npm run typecheck`.

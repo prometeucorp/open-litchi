@@ -118,7 +118,7 @@ export function Tabs<T extends string = string>({
     );
   }
 
-  // Default: 'underline' (GitHub / Orca style neutral high-contrast ink)
+  // Default: 'underline' (GitHub-style neutral high-contrast ink)
   return (
     <div
       role="tablist"

@@ -138,7 +138,7 @@ func (m *Module) handleRunStateRPC(ctx context.Context, params json.RawMessage) 
 	// Release exclusive lease once the run is no longer actively executing
 	// (ready_for_review or terminal), and revoke run LLM proxy token on terminal states.
 	// Retain priorLeases across non-terminal ready_for_review so follow-up messages
-	// can cleanly re-acquire over the restored shared Orca/SSH lease.
+	// can cleanly re-acquire over the restored shared client/SSH lease.
 	if nextState.IsTerminal() {
 		m.llmProxy.RevokeRun(cur.ID)
 		m.releaseRunLease(ctx, cur.ID, cur.EnvironmentID, true)
@@ -382,7 +382,7 @@ func (m *Module) createAndStartRun(
 				fmt.Errorf("environment %s is exclusively leased by autonomous run %s", env.ID, env.Lease.OwnerID)
 		}
 
-		// Remember prior non-autonomous owner (e.g. "orca" or "ssh") so we restore
+		// Remember prior non-autonomous owner (e.g. "client" or "ssh") so we restore
 		// shared ownership when the attached run finishes.
 		if env.Lease.Mode != l1store.LeaseModeNone && env.Lease.OwnerType != "" && env.Lease.OwnerType != l1store.LeaseOwnerAutonomous {
 			prior = &priorLeaseOwner{
@@ -1011,7 +1011,7 @@ func (m *Module) deliverMessageToRun(ctx context.Context, runID, msg, reqID stri
 	}
 
 	// Re-acquire exclusive autonomous lease if released while idle/ready_for_review.
-	// Allow re-acquiring over the run's remembered shared prior lease (e.g. Orca/SSH)
+	// Allow re-acquiring over the run's remembered shared prior lease (e.g. client/SSH)
 	// or when force_acquire_lease is explicitly passed for a non-autonomous shared lease.
 	forceLease := false
 	prior, hasPrior := m.getPriorLease(run.ID)
@@ -1722,15 +1722,15 @@ func (m *Module) loadRunEnvAndPreviews(ctx context.Context, envID string, r *htt
 	}
 	workspaceRoot := "/workspace"
 	projectRoot := workspaceRoot
-	orcaRoot := corebp.OrcaRootPrimary
+	workspaceEntry := corebp.WorkspaceEntryPrimary
 	if bp, bErr := corebp.Parse([]byte(cp.BlueprintYAML)); bErr == nil {
 		if wsRoot := strings.TrimSpace(bp.Workspace.Root); wsRoot != "" {
 			workspaceRoot = wsRoot
 			projectRoot = workspaceRoot
 		}
-		orcaRoot = bp.EffectiveOrcaRoot()
+		workspaceEntry = bp.EffectiveWorkspaceEntry()
 	}
-	if orcaRoot != corebp.OrcaRootWorkspace && len(cp.Repos) > 0 {
+	if workspaceEntry != corebp.WorkspaceEntryWorkspace && len(cp.Repos) > 0 {
 		primary := cp.Repos[0]
 		for _, repo := range cp.Repos {
 			if repo.Primary {
@@ -1748,12 +1748,12 @@ func (m *Module) loadRunEnvAndPreviews(ctx context.Context, envID string, r *htt
 	}
 
 	return &hub.EnvironmentResponse{
-		Environment:   cp,
-		SSHHost:       sshHost,
-		WorkspaceRoot: workspaceRoot,
-		ProjectRoot:   projectRoot,
-		OrcaRoot:      orcaRoot,
-		Previews:      previews,
+		Environment:    cp,
+		SSHHost:        sshHost,
+		WorkspaceRoot:  workspaceRoot,
+		ProjectRoot:    projectRoot,
+		WorkspaceEntry: workspaceEntry,
+		Previews:       previews,
 	}, previews
 }
 

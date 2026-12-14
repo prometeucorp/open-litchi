@@ -706,7 +706,7 @@ services:
 	<-bridgeDone
 
 	// 8. WriteLeaseFile write & clear.
-	if err := d.WriteLeaseFile(map[string]any{"holder": "orca", "exclusive": true}); err != nil {
+	if err := d.WriteLeaseFile(map[string]any{"holder": "ssh", "exclusive": true}); err != nil {
 		t.Fatalf("WriteLeaseFile: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(runDir, "lease.json")); err != nil {
@@ -766,7 +766,7 @@ func TestDaemonMultiRepoUmbrellaAndPathNormalization(t *testing.T) {
 	}
 
 	// End-to-end multi-repo setup with mixed absolute ("/workspace/web") + relative ("api") paths
-	// and workspace.orca_root: workspace umbrella git initialization.
+	// and workspace.entry: workspace umbrella git initialization.
 	webBare := filepath.Join(tmp, "web.git")
 	apiBare := filepath.Join(tmp, "api.git")
 	createBareGitRepo(t, webBare, "index.tsx", "export const v = 1;\n")
@@ -788,7 +788,7 @@ func TestDaemonMultiRepoUmbrellaAndPathNormalization(t *testing.T) {
 	bpYAML := `version: 2
 name: fullstack-v2
 workspace:
-  orca_root: workspace
+  entry: workspace
   env_files:
     - path: api/.env.local
       keys: [DATABASE_URL]
@@ -827,7 +827,7 @@ start:
 
 	// Verify umbrella /workspace/.git initialized cleanly with .gitignore ignoring web/ and api/.
 	if _, err := os.Stat(filepath.Join(ws, ".git")); err != nil {
-		t.Fatalf("expected umbrella /workspace/.git for orca_root=workspace: %v", err)
+		t.Fatalf("expected umbrella /workspace/.git for entry=workspace: %v", err)
 	}
 	giBytes, err := os.ReadFile(filepath.Join(ws, ".gitignore"))
 	if err != nil || !strings.Contains(string(giBytes), "web/") || !strings.Contains(string(giBytes), "api/") {
@@ -1272,16 +1272,7 @@ build:
 	}
 	_ = os.Remove(filepath.Join(ws, "api", "leaked-link"))
 
-	// 4. Negative check: ~/.orca-remote MUST fail snapshot build!
-	if err := os.MkdirAll(filepath.Join(homeDir, ".orca-remote"), 0o700); err != nil {
-		t.Fatalf("mkdir .orca-remote: %v", err)
-	}
-	if _, err := d.rpcSnapshotBuildSteps(ctx, emptyRaw); err == nil || !strings.Contains(err.Error(), ".orca-remote") {
-		t.Fatalf("expected snapshot build to reject ~/.orca-remote, got: %v", err)
-	}
-	_ = os.RemoveAll(filepath.Join(homeDir, ".orca-remote"))
-
-	// 5. Negative check: ~/.ssh/authorized_keys MUST fail snapshot build!
+	// 4. Negative check: ~/.ssh/authorized_keys MUST fail snapshot build!
 	if err := os.MkdirAll(filepath.Join(homeDir, ".ssh"), 0o700); err != nil {
 		t.Fatalf("mkdir .ssh: %v", err)
 	}

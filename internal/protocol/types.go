@@ -209,7 +209,7 @@ type RepoSpec struct {
 	DefaultBranch   string   `json:"default_branch,omitempty"`   // Upstream default branch
 	Ref             string   `json:"ref,omitempty"`              // Optional commit SHA/tag/ref
 	Path            string   `json:"path,omitempty"`             // Absolute or workspace-relative path (default /workspace/<name>)
-	Primary         bool     `json:"primary,omitempty"`          // Marks the primary repo for Orca projectRoot
+	Primary         bool     `json:"primary,omitempty"`          // Marks the primary repo for default project root
 	Depth           int      `json:"depth,omitempty"`            // Optional shallow clone depth (0 = full clone)
 	ProtectBranches []string `json:"protect_branches,omitempty"` // Extra protected branches for git pre-push guardrail
 }

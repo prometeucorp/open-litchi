@@ -53,7 +53,7 @@ const DRAWER_META: Record<CredentialId, { title: string; description: string }> 
   },
   claude: {
     title: 'Claude Code',
-    description: 'Runtime Vault credentials for Orca/SSH interactive sessions and autonomous runs.',
+    description: 'Runtime Vault credentials for interactive SSH sessions and autonomous runs.',
   },
   openai: {
     title: 'OpenAI Codex',
@@ -296,7 +296,7 @@ export function CredentialsTab({
     {
       id: 'claude',
       name: 'Claude Code',
-      description: 'Subscription OAuth or Anthropic API key (Orca SSH & autonomous)',
+      description: 'Subscription OAuth or Anthropic API key (SSH & autonomous)',
       icon: <Terminal className="h-4 w-4" />,
       statusTone:
         providerSecrets.claudeOAuth || providerSecrets.anthropicApiKey ? 'success' : 'neutral',
@@ -309,7 +309,7 @@ export function CredentialsTab({
     {
       id: 'openai',
       name: 'OpenAI Codex',
-      description: 'ChatGPT Plus/Pro auth.json or OpenAI API key (Orca SSH & autonomous)',
+      description: 'ChatGPT Plus/Pro auth.json or OpenAI API key (SSH & autonomous)',
       icon: <Cpu className="h-4 w-4" />,
       statusTone:
         providerSecrets.codexAuthJson || providerSecrets.openaiApiKey ? 'success' : 'neutral',
@@ -445,7 +445,7 @@ export function CredentialsTab({
         </h2>
         <p className="mt-0.5 text-[12.5px] text-ink-secondary">
           Encrypted credentials injected into RAM-only tmpfs (<code className="font-mono text-ink">/run/litchi/</code>)
-          at environment boot for Git cloning, Orca SSH workflows, and optional autonomous runs.
+          at environment boot for Git cloning, interactive SSH workflows, and optional autonomous runs.
         </p>
       </div>
 

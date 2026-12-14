@@ -81,10 +81,10 @@ export function LeaseBadge({ lease, compact = true, onClick }: LeaseBadgeProps) 
     return content;
   }
 
-  if (owner === 'orca') {
+  if (owner === 'client') {
     return (
       <Badge tone="info" size={compact ? 'sm' : 'md'} dot>
-        Orca{sshCount > 0 ? ` (${sshCount})` : ''}
+        Client{sshCount > 0 ? ` (${sshCount})` : ''}
       </Badge>
     );
   }

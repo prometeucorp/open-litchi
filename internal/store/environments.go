@@ -19,12 +19,12 @@ const (
 	LeaseModeExclusive = "exclusive"
 )
 
-// Canonical LeaseOwnerType values (L1 natively handles ""/"ssh"/"orca" and
+// Canonical LeaseOwnerType values (L1 natively handles ""/"ssh"/"client" and
 // accepts caller-defined owner strings such as "autonomous"/"automation").
 const (
 	LeaseOwnerNone       = ""
 	LeaseOwnerSSH        = "ssh"
-	LeaseOwnerOrca       = "orca"
+	LeaseOwnerClient     = "client"
 	LeaseOwnerAutonomous = "autonomous"
 	LeaseOwnerAutomation = "automation"
 )
@@ -587,10 +587,10 @@ func AcquireEnvironmentLeaseTx(
 	ownerID = strings.TrimSpace(ownerID)
 
 	var (
-		stateStr  string
-		cur       LeaseInfo
-		curAcq    sql.NullTime
-		curExp    sql.NullTime
+		stateStr string
+		cur      LeaseInfo
+		curAcq   sql.NullTime
+		curExp   sql.NullTime
 	)
 	err := tx.QueryRowContext(ctx, `
 		SELECT state, lease_mode, lease_owner_type, lease_owner_id, lease_acquired_at, lease_expires_at
@@ -685,7 +685,7 @@ func (s *Store) RenewEnvironmentLease(ctx context.Context, envID, ownerID string
 
 // ReleaseEnvironmentLease clears the active lease (if ownerID is empty or
 // matches the current lease holder). When restoreOwnerType is non-empty, the
-// environment smoothly reverts to a shared lease (e.g. back to "orca" after an
+// environment smoothly reverts to a shared lease (e.g. back to "ssh" after an
 // attached autonomous run completes).
 func (s *Store) ReleaseEnvironmentLease(ctx context.Context, envID, ownerID, restoreOwnerType, restoreOwnerID string) error {
 	s.writeMu.Lock()

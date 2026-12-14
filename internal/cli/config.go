@@ -19,10 +19,7 @@ const (
 	MaxEnvSlugLen = 57
 )
 
-var (
-	envSlugRegex  = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,55}[a-z0-9])?$`)
-	recipeIDRegex = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
-)
+var envSlugRegex = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,55}[a-z0-9])?$`)
 
 // Config stores persisted CLI credentials at ~/.config/litchi/config.json (0600).
 type Config struct {
@@ -220,14 +217,6 @@ func ValidateEnvSlug(slug string) error {
 	}
 	if !envSlugRegex.MatchString(slug) {
 		return fmt.Errorf("invalid slug %q: must match [a-z0-9] and '-' only (no leading/trailing '-')", slug)
-	}
-	return nil
-}
-
-// ValidateRecipeID checks that an Orca recipe ID is safe for YAML and filenames.
-func ValidateRecipeID(id string) error {
-	if !recipeIDRegex.MatchString(id) {
-		return fmt.Errorf("invalid recipe-id %q: must start with alphanumeric and contain only [a-zA-Z0-9._-]", id)
 	}
 	return nil
 }

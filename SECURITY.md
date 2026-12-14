@@ -82,8 +82,8 @@ Open Litchi is designed for **self-hosted, single-operator** fleets (one operato
 ### 4. RAM-Only Tmpfs Runtime Secrets & Clean Golden Snapshots
 
 - **Zero Secrets in Base Images & Golden Snapshots:**
-  - `vm-image/build-base.sh` scrubs CLI auth directories, SSH host/user keys, `~/.orca-remote`, shell history, and caches before sealing.
-  - `vm.snapshot.build_steps` never stores transient `GitToken` on daemon state, strips secret env vars before `build.commands`, scrubs CLI auth directories, and fails snapshotting if any `.env*` secret file (templates `.env.example`/`.sample`/`.template` exempted), `/run/litchi` symlink, `~/.orca-remote`, `~/.ssh/authorized_keys`, `~/.git-credentials`, embedded `.git/config` credential, or runtime secret file in `/run/litchi/` is present.
+  - `vm-image/build-base.sh` scrubs CLI auth directories, SSH host/user keys, shell history, and caches before sealing.
+  - `vm.snapshot.build_steps` never stores transient `GitToken` on daemon state, strips secret env vars before `build.commands`, scrubs CLI auth directories, and fails snapshotting if any `.env*` secret file (templates `.env.example`/`.sample`/`.template` exempted), `/run/litchi` symlink, `~/.ssh/authorized_keys`, `~/.git-credentials`, embedded `.git/config` credential, or runtime secret file in `/run/litchi/` is present.
 - **Confined Runtime Files & Tmpfs Env Injection:**
   - `/run/litchi/env.sh` (`0600`, RAM-only tmpfs, sourced via OpenSSH `SetEnv BASH_ENV=/run/litchi/env.sh` and login profile) receives Vault/runtime env vars and **never** contains `LITCHI_INTERNAL_TOKEN` or `LITCHI_INTERNAL_URL`.
   - `runtime_files` and `ephemeral_runtime_files` (such as `litchi --sync-local-auth`) are strictly capped at 16 files / 64 KiB each, never written to SQLite/Vault/snapshots, written solely under `/run/litchi/runtime/` (`0600`/`0400`) with symlink-escape protection, and restricted to 5 allowlisted `/home/litchi/` symlink targets (`.claude/.credentials.json`, `.claude.json`, `.codex/auth.json`, `.config/opencode/auth.json`, `.config/gcloud/application_default_credentials.json`).

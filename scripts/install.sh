@@ -30,7 +30,7 @@ Options:
   --install-dir <dir>        Binary install directory (default: /usr/local/bin
                              if writable, else ~/.local/bin)
   --cli-only                 Install ONLY the thin `litchi` CLI (ideal for
-                             laptops connecting to a remote Control Tower / Orca)
+                             laptops connecting to a remote Control Tower via SSH)
   --with-node                Also install the `litchi-node` binary
   --launch-agent             (macOS) Install & load ~/Library/LaunchAgents/io.openlitchi.server.plist
   --local-only               Configure LITCHI_LISTEN=127.0.0.1:8090 without an auth token
@@ -626,7 +626,7 @@ print_summary() {
     fi
     printf '  Next steps:\n'
     printf '    %s login --server https://<your-control-tower> --token-stdin\n' "$_cli_cmd"
-    printf '    %s orca init --project <project-slug>\n' "$_cli_cmd"
+    printf '    %s env create --project <project-slug>\n' "$_cli_cmd"
     printf '==============================================================================\n'
     return 0
   fi
@@ -692,9 +692,9 @@ print_summary() {
   fi
 
   printf '\n'
-  printf '  Orca Desktop CLI quickstart:\n'
+  printf '  CLI quickstart:\n'
   printf '    %s login --server %s\n' "$_cli_cmd" "$_local_base"
-  printf '    %s orca init --project <project-slug>\n' "$_cli_cmd"
+  printf '    %s env create --project <project-slug>\n' "$_cli_cmd"
   printf '  Add a Linux KVM node from the Control Tower -> Nodes -> + Add Node.\n'
   printf '==============================================================================\n'
 }

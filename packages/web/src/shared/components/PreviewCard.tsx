@@ -158,7 +158,7 @@ export function PreviewCard({
               <Copy className="h-3 w-3" />
             )
           }
-          title={needsTicket ? 'Copy signed 60s preview URL (for Orca browser)' : 'Copy preview URL'}
+          title={needsTicket ? 'Copy signed 60s preview URL' : 'Copy preview URL'}
         >
           {copiedSigned ? 'Copied' : needsTicket ? 'Copy signed URL' : 'Copy URL'}
         </Button>

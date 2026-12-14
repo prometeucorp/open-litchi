@@ -46,7 +46,7 @@ runtime:
   memory: 4GiB
   disk: 25GiB
 workspace:
-  orca_root: primary
+  entry: primary
 repos:
   - name: api
     url: https://github.com/acme/api.git
@@ -104,8 +104,8 @@ services:
 	if created.PublicPreviews {
 		t.Fatalf("expected public_previews default false")
 	}
-	if created.ProjectRoot != "/workspace/api" || created.OrcaRoot != "primary" {
-		t.Fatalf("unexpected roots: workspace=%q project=%q orca=%q", created.WorkspaceRoot, created.ProjectRoot, created.OrcaRoot)
+	if created.ProjectRoot != "/workspace/api" || created.WorkspaceEntry != "primary" {
+		t.Fatalf("unexpected roots: workspace=%q project=%q entry=%q", created.WorkspaceRoot, created.ProjectRoot, created.WorkspaceEntry)
 	}
 	if created.SSHHost != "feat-auth.litchi.internal" {
 		t.Fatalf("unexpected ssh_host: %q", created.SSHHost)
@@ -171,24 +171,18 @@ services:
 		t.Fatalf("unexpected wildcard preview url: %q", detail.Previews[0].URL)
 	}
 
-	// GET /api/v1/environments/{id}/connection (verify no orca_deep_link!).
+	// GET /api/v1/environments/{id}/connection returns agnostic SSH/CLI/editor connection metadata.
 	connResp := env.doJSON(http.MethodGet, "/api/v1/environments/"+created.ID+"/connection", nil, nil)
 	if connResp.StatusCode != http.StatusOK {
 		t.Fatalf("connection status=%d", connResp.StatusCode)
 	}
 	var rawConn map[string]any
 	decodeRespJSON(t, connResp, &rawConn)
-	if _, hasLegacy := rawConn["orca_deep_link"]; hasLegacy {
-		t.Fatalf("connection response MUST NOT include orca_deep_link")
+	if rawConn["cli_create_command"] != "litchi env create --project mono --json" {
+		t.Fatalf("unexpected cli_create_command: %v", rawConn["cli_create_command"])
 	}
-	if rawConn["orca_init_command"] != "litchi orca init --project mono" {
-		t.Fatalf("unexpected orca_init_command: %v", rawConn["orca_init_command"])
-	}
-	recipeYAML, _ := rawConn["orca_recipe_yaml"].(string)
-	for _, mustContain := range []string{"- id: open-litchi", "create: ./.orca/litchi-create.sh", "passEnv:", "LITCHI_*", "timeoutSeconds:"} {
-		if !strings.Contains(recipeYAML, mustContain) {
-			t.Fatalf("orca_recipe_yaml missing %q:\n%s", mustContain, recipeYAML)
-		}
+	if rawConn["workspace_entry"] != "primary" {
+		t.Fatalf("unexpected workspace_entry: %v", rawConn["workspace_entry"])
 	}
 	if !strings.Contains(rawConn["ssh_proxy_command"].(string), created.ID) {
 		t.Fatalf("unexpected ssh_proxy_command: %v", rawConn["ssh_proxy_command"])
@@ -253,8 +247,8 @@ func TestEnvironmentExternalIDIdempotencyAndAutoResume(t *testing.T) {
 	}, "")
 
 	r1 := env.doJSON(http.MethodPost, "/api/v1/environments", map[string]any{
-		"name":        "Orca WT",
-		"external_id": "orca:proj:wt-123",
+		"name":        "Client WT",
+		"external_id": "ext:proj:wt-123",
 		"wait_ready":  true,
 	}, nil)
 	if r1.StatusCode != http.StatusCreated {
@@ -265,8 +259,8 @@ func TestEnvironmentExternalIDIdempotencyAndAutoResume(t *testing.T) {
 
 	// Duplicate external_id returns 200 OK reusing existing env.
 	r2 := env.doJSON(http.MethodPost, "/api/v1/environments", map[string]any{
-		"name":        "Orca WT",
-		"external_id": "orca:proj:wt-123",
+		"name":        "Client WT",
+		"external_id": "ext:proj:wt-123",
 		"wait_ready":  true,
 	}, nil)
 	if r2.StatusCode != http.StatusOK {
@@ -279,7 +273,7 @@ func TestEnvironmentExternalIDIdempotencyAndAutoResume(t *testing.T) {
 	}
 
 	// Lookup via ?by=external_id.
-	extResp := env.doJSON(http.MethodGet, "/api/v1/environments/orca:proj:wt-123?by=external_id", nil, nil)
+	extResp := env.doJSON(http.MethodGet, "/api/v1/environments/ext:proj:wt-123?by=external_id", nil, nil)
 	if extResp.StatusCode != http.StatusOK {
 		t.Fatalf("lookup by external_id status=%d", extResp.StatusCode)
 	}
@@ -297,7 +291,7 @@ func TestEnvironmentExternalIDIdempotencyAndAutoResume(t *testing.T) {
 	hibResp.Body.Close()
 
 	r3 := env.doJSON(http.MethodPost, "/api/v1/environments", map[string]any{
-		"external_id": "orca:proj:wt-123",
+		"external_id": "ext:proj:wt-123",
 		"auto_resume": true,
 	}, nil)
 	if r3.StatusCode != http.StatusOK {
@@ -530,7 +524,7 @@ func TestEnvironmentEventsWSAndTerminalPTYAndSSHKeys(t *testing.T) {
 	}
 }
 
-func TestEnvironmentOrcaWorkspaceRootAndEphemeralLimitsAndResumeRedaction(t *testing.T) {
+func TestEnvironmentWorkspaceEntryAndEphemeralLimitsAndResumeRedaction(t *testing.T) {
 	env := newTestHub(t, nil)
 	fn := env.connectFakeNode("node-1", "devbox", nil, protocol.NodeCapabilities{
 		Driver:       "incus",
@@ -557,10 +551,10 @@ func TestEnvironmentOrcaWorkspaceRootAndEphemeralLimitsAndResumeRedaction(t *tes
 		return nil
 	})
 
-	// 1. workspace.orca_root: workspace sets orca_root="workspace" AND project_root="/workspace".
+	// 1. workspace.entry: workspace sets workspace_entry="workspace" AND project_root="/workspace".
 	bpWorkspace := `version: 2
 workspace:
-  orca_root: workspace
+  entry: workspace
 repos:
   - name: api
     url: https://github.com/acme/api.git
@@ -581,8 +575,8 @@ repos:
 	}
 	var created EnvironmentResponse
 	decodeRespJSON(t, cResp, &created)
-	if created.OrcaRoot != "workspace" || created.ProjectRoot != "/workspace" || created.WorkspaceRoot != "/workspace" {
-		t.Fatalf("expected orca_root=workspace & project_root=/workspace, got orca=%q project=%q workspace=%q", created.OrcaRoot, created.ProjectRoot, created.WorkspaceRoot)
+	if created.WorkspaceEntry != "workspace" || created.ProjectRoot != "/workspace" || created.WorkspaceRoot != "/workspace" {
+		t.Fatalf("expected workspace_entry=workspace & project_root=/workspace, got entry=%q project=%q workspace=%q", created.WorkspaceEntry, created.ProjectRoot, created.WorkspaceRoot)
 	}
 
 	// 2. Enforce max 16 ephemeral_runtime_files and max 64 KiB content at Hub edge (400).
@@ -771,7 +765,7 @@ func TestEnvironmentAsync202AndIdempotentSSHKeySyncAndTunnelDrop(t *testing.T) {
 	cResp := env.doJSON(http.MethodPost, "/api/v1/environments", map[string]any{
 		"name":            "Capim Dev",
 		"slug":            "capim-sync",
-		"external_id":     "orca-sync-ext-1",
+		"external_id":     "ext-sync-id-1",
 		"ssh_public_keys": []string{key1},
 		"wait_ready":      false,
 	}, nil)
@@ -837,7 +831,7 @@ func TestEnvironmentAsync202AndIdempotentSSHKeySyncAndTunnelDrop(t *testing.T) {
 
 	// 2. Idempotent POST /api/v1/environments with same external_id & NEW key2 MUST sync key2 via RPCNodeEnvSSHKeys!
 	rResp := env.doJSON(http.MethodPost, "/api/v1/environments", map[string]any{
-		"external_id":     "orca-sync-ext-1",
+		"external_id":     "ext-sync-id-1",
 		"ssh_public_keys": []string{key2},
 		"wait_ready":      false,
 	}, nil)

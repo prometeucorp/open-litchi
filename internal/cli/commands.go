@@ -132,59 +132,6 @@ func runLogin(ctx context.Context, rt Runtime, overrides ConfigOverrides, args [
 	return nil
 }
 
-func runOrca(ctx context.Context, rt Runtime, overrides ConfigOverrides, args []string) error {
-	if len(args) == 0 {
-		return errUsage{msg: "usage: litchi orca init --project <slug-or-id> [--dir .] [--recipe-id open-litchi]"}
-	}
-	switch args[0] {
-	case "init":
-		return runOrcaInit(rt, args[1:])
-	case "-h", "--help", "help":
-		fmt.Fprintln(rt.Stdout, orcaUsageText)
-		return nil
-	default:
-		return errUsage{msg: fmt.Sprintf("unknown `litchi orca` subcommand %q (expected `init`)", args[0])}
-	}
-}
-
-func runOrcaInit(rt Runtime, args []string) error {
-	fs := newFlagSet("litchi orca init", rt.Stderr)
-	project := fs.String("project", "", "Project slug or ID (required)")
-	dir := fs.String("dir", ".", "Repository directory to scaffold orca.yaml and .orca/")
-	recipeID := fs.String("recipe-id", "open-litchi", "Orca environment recipe ID")
-	recipeName := fs.String("name", "", "Display name for the Orca environment recipe")
-	syncLocalAuth := fs.Bool("sync-local-auth", false, "Include --sync-local-auth in generated create/resume wrappers")
-	forwardPorts := fs.Bool("forward-ports", false, "Include --forward-ports in generated create/resume wrappers")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() > 0 {
-		return errUsage{msg: fmt.Sprintf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))}
-	}
-
-	res, err := InitOrcaWorkspace(OrcaInitOptions{
-		Project:       *project,
-		Dir:           *dir,
-		RecipeID:      *recipeID,
-		RecipeName:    *recipeName,
-		SyncLocalAuth: *syncLocalAuth,
-		ForwardPorts:  *forwardPorts,
-	})
-	if err != nil {
-		return err
-	}
-
-	action := "Created"
-	if res.Merged {
-		action = "Updated"
-	}
-	fmt.Fprintf(rt.Stdout, "%s %s\n", action, res.OrcaYAMLPath)
-	for _, p := range res.ScriptPaths {
-		fmt.Fprintf(rt.Stdout, "Wrote %s (0755)\n", p)
-	}
-	return nil
-}
-
 func runEnv(ctx context.Context, rt Runtime, overrides ConfigOverrides, args []string) error {
 	if len(args) == 0 {
 		return errUsage{msg: envUsageText}
@@ -223,9 +170,9 @@ func runEnvCreate(ctx context.Context, rt Runtime, overrides ConfigOverrides, ar
 	var branches stringSliceFlag
 	fs.Var(&branches, "branch", "Branch override (<branch> or <repo>=<branch>); repeatable")
 	nodeID := fs.String("node", "", "Target node ID")
-	externalID := fs.String("external-id", "", "Idempotency key (defaults to ORCA_VM_INSTANCE_ID or new UUID)")
-	orcaJSON := fs.Bool("orca-json", false, "Emit strict Orca v2 JSON on stdout (logs to stderr)")
-	forwardPorts := fs.Bool("forward-ports", false, "Emit collision-free SSH portForwards for service/preview ports")
+	externalID := fs.String("external-id", "", "Optional idempotency key (defaults to a new UUID)")
+	jsonOut := fs.Bool("json", false, "Emit machine-readable environment + SSH connection JSON on stdout (logs to stderr)")
+	forwardPorts := fs.Bool("forward-ports", false, "Include collision-free SSH port_forwards in --json output")
 	syncLocalAuth := fs.Bool("sync-local-auth", false, "Forward local CLI auth credentials transiently to VM tmpfs")
 	publicPreviews := fs.Bool("public-previews", false, "Opt in to unauthenticated Review App previews (default false)")
 	persistent := fs.Bool("persistent", false, "Disable automatic idle hibernation for this environment")
@@ -255,8 +202,7 @@ func runEnvCreate(ctx context.Context, rt Runtime, overrides ConfigOverrides, ar
 		return err
 	}
 
-	orcaInstanceID := strings.TrimSpace(rt.Getenv("ORCA_VM_INSTANCE_ID"))
-	extID := firstNonEmpty(*externalID, orcaInstanceID)
+	extID := strings.TrimSpace(*externalID)
 	if extID == "" {
 		extID = uuid.NewString()
 	}
@@ -274,7 +220,7 @@ func runEnvCreate(ctx context.Context, rt Runtime, overrides ConfigOverrides, ar
 	}()
 
 	req := CreateEnvironmentRequest{
-		Name:           firstNonEmpty(*name, rt.Getenv("ORCA_WORKSPACE_NAME")),
+		Name:           strings.TrimSpace(*name),
 		Slug:           strings.TrimSpace(*slug),
 		NodeID:         strings.TrimSpace(*nodeID),
 		ExternalID:     extID,
@@ -283,6 +229,9 @@ func runEnvCreate(ctx context.Context, rt Runtime, overrides ConfigOverrides, ar
 		Persistent:     *persistent,
 		WaitReady:      false,
 		AutoResume:     true,
+		LeaseOwnerType: "ssh",
+		LeaseOwnerID:   extID,
+		LeaseMode:      "shared",
 	}
 
 	projVal := firstNonEmpty(*project, rt.Getenv("LITCHI_PROJECT"))
@@ -294,18 +243,7 @@ func runEnvCreate(ctx context.Context, rt Runtime, overrides ConfigOverrides, ar
 		}
 	}
 
-	orcaRepoURL := strings.TrimSpace(rt.Getenv("ORCA_REPO_URL"))
-	orcaBranch := firstNonEmpty(rt.Getenv("ORCA_REPO_BRANCH"), rt.Getenv("ORCA_REPO_REF_HEAD"))
-	req.BranchOverrides = buildBranchOverrides(branches, orcaRepoURL, orcaBranch)
-
-	if *orcaJSON || orcaInstanceID != "" {
-		req.LeaseOwnerType = "orca"
-		req.LeaseOwnerID = extID
-		req.LeaseMode = "shared"
-	} else {
-		req.LeaseOwnerType = "ssh"
-		req.LeaseMode = "shared"
-	}
+	req.BranchOverrides = buildBranchOverrides(branches)
 
 	if *syncLocalAuth {
 		authFiles, err := CollectLocalAuthFiles(homeDir, rt.Stderr)
@@ -354,7 +292,7 @@ func runEnvCreate(ctx context.Context, rt Runtime, overrides ConfigOverrides, ar
 		}
 	}
 
-	// Enrich with full detail & connection info when needed for known_hosts / Orca JSON.
+	// Enrich with full detail & connection info when needed for known_hosts / JSON output.
 	if detail, err := client.GetEnvironment(ctx, env.ID); err == nil && detail != nil {
 		if detail.Environment.ID != "" {
 			env = mergeEnvironment(env, detail.Environment)
@@ -389,23 +327,21 @@ func runEnvCreate(ctx context.Context, rt Runtime, overrides ConfigOverrides, ar
 		fmt.Fprintf(rt.Stderr, "litchi: warning: server did not provide ssh_host_public_key; %s was not pinned in known_hosts\n", sshHost)
 	}
 
-	if *orcaJSON {
+	if *jsonOut {
 		exePath, exeErr := rt.ExecutablePath()
 		if exeErr != nil {
 			exePath = "litchi"
 		}
-		res, err := BuildOrcaRecipeResult(OrcaBuildOptions{
-			Environment:   env,
-			Connection:    conn,
-			Previews:      previews,
-			Services:      services,
-			IdentityFile:  kp.PrivateKeyPath,
-			Executable:    exePath,
-			ServerURL:     cfg.ServerURL,
-			OrcaRepoURL:   orcaRepoURL,
-			SchemaVersion: ResolveOrcaSchemaVersion(rt.Getenv),
-			ForwardPorts:  *forwardPorts,
-			PortProber:    rt.PortProber,
+		res, err := BuildEnvConnectionOutput(ConnectionOutputOptions{
+			Environment:  env,
+			Connection:   conn,
+			Previews:     previews,
+			Services:     services,
+			IdentityFile: kp.PrivateKeyPath,
+			Executable:   exePath,
+			ServerURL:    cfg.ServerURL,
+			ForwardPorts: *forwardPorts,
+			PortProber:   rt.PortProber,
 		})
 		if err != nil {
 			return err
@@ -425,13 +361,9 @@ func runEnvSuspend(ctx context.Context, rt Runtime, overrides ConfigOverrides, a
 	fs := newFlagSet("litchi env suspend", rt.Stderr)
 	registerGlobalFlags(fs, &overrides)
 	envFlag := fs.String("env", "", "Environment ID or slug")
+	externalID := fs.String("external-id", "", "Resolve environment by external_id")
 	force := fs.Bool("force", false, "Force hibernation even if an exclusive lease is active")
 	posID, _, err := parseFlagsWithOptionalPositional(fs, args)
-	if err != nil {
-		return err
-	}
-
-	payload, err := ReadOrcaLifecyclePayload(rt.Stdin)
 	if err != nil {
 		return err
 	}
@@ -441,7 +373,7 @@ func runEnvSuspend(ctx context.Context, rt Runtime, overrides ConfigOverrides, a
 		return err
 	}
 
-	envID, _, err := resolveTargetEnvID(ctx, rt, client, firstNonEmpty(*envFlag, posID), payload)
+	envID, _, err := resolveTargetEnvID(ctx, client, firstNonEmpty(*envFlag, posID), *externalID)
 	if err != nil {
 		return err
 	}
@@ -462,16 +394,12 @@ func runEnvResume(ctx context.Context, rt Runtime, overrides ConfigOverrides, ar
 	fs := newFlagSet("litchi env resume", rt.Stderr)
 	registerGlobalFlags(fs, &overrides)
 	envFlag := fs.String("env", "", "Environment ID or slug")
-	orcaJSON := fs.Bool("orca-json", false, "Emit strict Orca v2 JSON on stdout")
-	forwardPorts := fs.Bool("forward-ports", false, "Emit collision-free SSH portForwards for service/preview ports")
+	externalID := fs.String("external-id", "", "Resolve environment by external_id")
+	jsonOut := fs.Bool("json", false, "Emit machine-readable environment + SSH connection JSON on stdout")
+	forwardPorts := fs.Bool("forward-ports", false, "Include collision-free SSH port_forwards in --json output")
 	syncLocalAuth := fs.Bool("sync-local-auth", false, "Re-send local CLI auth credentials transiently to VM tmpfs")
 	waitTimeout := fs.Duration("wait-timeout", defaultWaitTimeout, "Maximum wait duration for resume readiness")
 	posID, _, err := parseFlagsWithOptionalPositional(fs, args)
-	if err != nil {
-		return err
-	}
-
-	payload, err := ReadOrcaLifecyclePayload(rt.Stdin)
 	if err != nil {
 		return err
 	}
@@ -481,7 +409,7 @@ func runEnvResume(ctx context.Context, rt Runtime, overrides ConfigOverrides, ar
 		return err
 	}
 
-	envID, _, err := resolveTargetEnvID(ctx, rt, client, firstNonEmpty(*envFlag, posID), payload)
+	envID, _, err := resolveTargetEnvID(ctx, client, firstNonEmpty(*envFlag, posID), *externalID)
 	if err != nil {
 		return err
 	}
@@ -582,24 +510,21 @@ func runEnvResume(ctx context.Context, rt Runtime, overrides ConfigOverrides, ar
 		fmt.Fprintf(rt.Stderr, "litchi: warning: server did not return refreshed ssh_host_public_key for %s\n", sshHost)
 	}
 
-	emitOrca := *orcaJSON || payload != nil
-	if emitOrca {
+	if *jsonOut {
 		exePath, exeErr := rt.ExecutablePath()
 		if exeErr != nil {
 			exePath = "litchi"
 		}
-		res, err := BuildOrcaRecipeResult(OrcaBuildOptions{
-			Environment:   env,
-			Connection:    conn,
-			Previews:      previews,
-			Services:      services,
-			IdentityFile:  kp.PrivateKeyPath,
-			Executable:    exePath,
-			ServerURL:     cfg.ServerURL,
-			OrcaRepoURL:   strings.TrimSpace(rt.Getenv("ORCA_REPO_URL")),
-			SchemaVersion: ResolveOrcaSchemaVersion(rt.Getenv),
-			ForwardPorts:  *forwardPorts,
-			PortProber:    rt.PortProber,
+		res, err := BuildEnvConnectionOutput(ConnectionOutputOptions{
+			Environment:  env,
+			Connection:   conn,
+			Previews:     previews,
+			Services:     services,
+			IdentityFile: kp.PrivateKeyPath,
+			Executable:   exePath,
+			ServerURL:    cfg.ServerURL,
+			ForwardPorts: *forwardPorts,
+			PortProber:   rt.PortProber,
 		})
 		if err != nil {
 			return err
@@ -615,28 +540,14 @@ func runEnvDestroy(ctx context.Context, rt Runtime, overrides ConfigOverrides, a
 	fs := newFlagSet("litchi env destroy", rt.Stderr)
 	registerGlobalFlags(fs, &overrides)
 	envFlag := fs.String("env", "", "Environment ID or slug")
+	externalID := fs.String("external-id", "", "Resolve environment by external_id")
 	force := fs.Bool("force", false, "Force destroy even if an exclusive lease is active")
 	posID, _, err := parseFlagsWithOptionalPositional(fs, args)
 	if err != nil {
 		return err
 	}
 
-	payload, err := ReadOrcaLifecyclePayload(rt.Stdin)
-	if err != nil {
-		return err
-	}
-
 	var hintSlug, hintHost, hintIdentity string
-	if payload != nil && payload.RecipeResult != nil {
-		hintHost = strings.TrimSpace(payload.RecipeResult.Connection.Target.Host)
-		hintIdentity = strings.TrimSpace(payload.RecipeResult.Connection.Target.IdentityFile)
-		if payload.RecipeResult.UserData != nil {
-			ud := payload.RecipeResult.UserData
-			hintSlug = firstNonEmpty(hintSlug, ud.Slug)
-			hintHost = firstNonEmpty(hintHost, ud.SSHHost)
-			hintIdentity = firstNonEmpty(hintIdentity, ud.IdentityFile)
-		}
-	}
 
 	client, _, err := requireConfiguredClient(rt, overrides)
 	if err != nil {
@@ -646,7 +557,7 @@ func runEnvDestroy(ctx context.Context, rt Runtime, overrides ConfigOverrides, a
 	homeDir, _ := rt.HomeDir()
 	keysDir, _ := ResolveKeysDir(rt, overrides.ConfigPath)
 
-	envID, lookedUpEnv, resolveErr := resolveTargetEnvID(ctx, rt, client, firstNonEmpty(*envFlag, posID), payload)
+	envID, lookedUpEnv, resolveErr := resolveTargetEnvID(ctx, client, firstNonEmpty(*envFlag, posID), *externalID)
 	if resolveErr != nil {
 		if IsNotFound(resolveErr) {
 			fmt.Fprintf(rt.Stderr, "litchi: environment not found on server; cleaning up local artifacts idempotently\n")
@@ -754,6 +665,7 @@ func runEnvURLs(ctx context.Context, rt Runtime, overrides ConfigOverrides, args
 	fs := newFlagSet("litchi env urls", rt.Stderr)
 	registerGlobalFlags(fs, &overrides)
 	envFlag := fs.String("env", "", "Environment ID or slug")
+	externalID := fs.String("external-id", "", "Resolve environment by external_id")
 	jsonOut := fs.Bool("json", false, "Output URLs as JSON")
 	auth := fs.Bool("auth", false, "Mint signed single-use auth URLs via POST .../previews/{pid}/auth-url")
 	posID, _, err := parseFlagsWithOptionalPositional(fs, args)
@@ -761,21 +673,12 @@ func runEnvURLs(ctx context.Context, rt Runtime, overrides ConfigOverrides, args
 		return err
 	}
 
-	var payload *OrcaLifecyclePayload
-	if firstNonEmpty(*envFlag, posID) == "" {
-		var err error
-		payload, err = ReadOrcaLifecyclePayload(rt.Stdin)
-		if err != nil {
-			return err
-		}
-	}
-
 	client, _, err := requireConfiguredClient(rt, overrides)
 	if err != nil {
 		return err
 	}
 
-	envID, _, err := resolveTargetEnvID(ctx, rt, client, firstNonEmpty(*envFlag, posID), payload)
+	envID, _, err := resolveTargetEnvID(ctx, client, firstNonEmpty(*envFlag, posID), *externalID)
 	if err != nil {
 		return err
 	}
@@ -926,25 +829,13 @@ func runSSHCommand(ctx context.Context, rt Runtime, overrides ConfigOverrides, a
 	})
 }
 
-func resolveTargetEnvID(ctx context.Context, rt Runtime, client *Client, explicit string, payload *OrcaLifecyclePayload) (string, *Environment, error) {
+func resolveTargetEnvID(ctx context.Context, client *Client, explicit, externalID string) (string, *Environment, error) {
 	if strings.TrimSpace(explicit) != "" {
 		return strings.TrimSpace(explicit), nil, nil
 	}
-	if payload != nil && payload.RecipeResult != nil && payload.RecipeResult.UserData != nil {
-		if id := strings.TrimSpace(payload.RecipeResult.UserData.EnvironmentID); id != "" {
-			return id, nil, nil
-		}
-	}
-
-	var extID string
-	if payload != nil {
-		extID = strings.TrimSpace(payload.InstanceID)
-	}
+	extID := strings.TrimSpace(externalID)
 	if extID == "" {
-		extID = strings.TrimSpace(rt.Getenv("ORCA_VM_INSTANCE_ID"))
-	}
-	if extID == "" {
-		return "", nil, errUsage{msg: "missing target environment: specify --env <id>, pipe Orca lifecycle JSON on stdin, or set ORCA_VM_INSTANCE_ID"}
+		return "", nil, errUsage{msg: "missing target environment: specify <env-id-or-slug>, --env <id>, or --external-id <key>"}
 	}
 
 	detail, err := client.GetEnvironmentByExternalID(ctx, extID)
@@ -957,7 +848,7 @@ func resolveTargetEnvID(ctx context.Context, rt Runtime, client *Client, explici
 	return detail.Environment.ID, &detail.Environment, nil
 }
 
-func buildBranchOverrides(flags []string, orcaRepoURL, orcaBranch string) map[string]string {
+func buildBranchOverrides(flags []string) map[string]string {
 	overrides := make(map[string]string)
 	bareBranch := ""
 
@@ -977,15 +868,8 @@ func buildBranchOverrides(flags []string, orcaRepoURL, orcaBranch string) map[st
 		}
 	}
 
-	if bareBranch == "" {
-		bareBranch = strings.TrimSpace(orcaBranch)
-	}
 	if bareBranch != "" {
-		if repoName := RepoNameFromGitURL(orcaRepoURL); repoName != "" {
-			if _, exists := overrides[repoName]; !exists {
-				overrides[repoName] = bareBranch
-			}
-		} else if _, exists := overrides["*"]; !exists {
+		if _, exists := overrides["*"]; !exists {
 			overrides["*"] = bareBranch
 		}
 	}
@@ -1027,8 +911,8 @@ func mergeEnvironment(base, fresh Environment) Environment {
 	if fresh.ProjectRoot == "" {
 		fresh.ProjectRoot = base.ProjectRoot
 	}
-	if fresh.OrcaRoot == "" {
-		fresh.OrcaRoot = base.OrcaRoot
+	if fresh.WorkspaceEntry == "" {
+		fresh.WorkspaceEntry = base.WorkspaceEntry
 	}
 	if len(fresh.Repos) == 0 {
 		fresh.Repos = base.Repos

@@ -1,12 +1,10 @@
-# Orca Desktop Integration, Runtime Agent Auth & Review App Previews
+# Zero-NAT SSH, Runtime Agent Auth & Review App Previews
 
-This guide covers connecting **Orca Desktop** (`github.com/stablyai/orca`) to Open Litchi v2 environments over zero-NAT SSH, authenticating coding agents inside those VMs with zero secrets in snapshots, and configuring Heroku-style **Review App wildcard previews**.
+This guide covers provisioning and connecting to Open Litchi v2 environments over zero-NAT SSH from any terminal, Remote-SSH IDE, or automation script, authenticating coding CLIs inside those VMs with zero secrets in snapshots, and configuring Heroku-style **Review App wildcard previews**.
 
 ---
 
-## 1. Orca Desktop `environmentRecipes` Setup
-
-Open Litchi integrates natively with Orca Desktop's `environmentRecipes` lifecycle without baking anything Orca-specific into base images or Golden Snapshots (`~/.orca-remote` is auto-installed by Orca over SSH on connect).
+## 1. Zero-NAT SSH & CLI Lifecycle
 
 ### Install & Authenticate `litchi` CLI
 
@@ -18,79 +16,50 @@ curl -fsSL https://raw.githubusercontent.com/prometeucorp/open-litchi/main/scrip
 litchi login --server https://litchi.example.com --token-stdin
 ```
 
-### Scaffold `orca.yaml` & Wrapper Scripts
-
-From your local repository root:
+### Provision, Connect & Automate with `--json`
 
 ```bash
-litchi orca init --project <project-slug>
-```
+# Create (or idempotently attach/resume via --external-id) and emit structured JSON
+litchi env create --project <project-slug> --external-id my-worktree-1 --json
 
-This creates (or idempotently merges into) `orca.yaml` and writes four executable POSIX scripts under `.orca/`:
+# Open an interactive SSH session directly
+litchi ssh <env-slug-or-id>
 
-- `.orca/litchi-create.sh` → `exec litchi env create --project <slug> --orca-json "$@"`
-- `.orca/litchi-suspend.sh` → `exec litchi env suspend "$@"`
-- `.orca/litchi-resume.sh` → `exec litchi env resume --orca-json "$@"`
-- `.orca/litchi-destroy.sh` → `exec litchi env destroy "$@"`
-
-Resulting `orca.yaml` entry:
-
-```yaml
-environmentRecipes:
-  - id: open-litchi
-    name: Open Litchi VM (<project-slug>)
-    create: ./.orca/litchi-create.sh
-    suspend: ./.orca/litchi-suspend.sh
-    resume: ./.orca/litchi-resume.sh
-    destroy: ./.orca/litchi-destroy.sh
-    passEnv:
-      - LITCHI_*
-      - SSH_AUTH_SOCK
-    timeoutSeconds:
-      create: 300
-      suspend: 60
-      resume: 180
-      destroy: 60
+# Suspend, resume, or destroy
+litchi env suspend --external-id my-worktree-1
+litchi env resume --external-id my-worktree-1 --json
+litchi env destroy --external-id my-worktree-1
 ```
 
 ### How the Zero-NAT SSH Handshake Works
 
-1. **Idempotency:** Orca passes `ORCA_VM_INSTANCE_ID` (and branch/worktree env vars) to `create`. `litchi env create` sends `ORCA_VM_INSTANCE_ID` verbatim as `external_id` with `auto_resume: true` so retries attach cleanly without spawning duplicate VMs.
+1. **Idempotency:** Pass `--external-id <key>` to `litchi env create`. Retries attach cleanly (or auto-resume if hibernated) without spawning duplicate VMs.
 2. **Ephemeral Keys:** `litchi` generates a per-environment Ed25519 keypair under `~/.config/litchi/keys/<slug-or-env-id>_ed25519` (`0600`), injects the public key into VM tmpfs (`/run/litchi/authorized_keys`), and pins the VM's ephemeral host key for `<slug>.litchi.internal` in `~/.ssh/known_hosts` (advisory-locked and pruned automatically on `destroy`).
-3. **Zero-NAT `ProxyCommand`:** `litchi env create --orca-json` returns Orca's SSH connection payload with:
-   - `proxyCommand`: `litchi env ssh-proxy --env <env-id>` (defaults to port `22`)
-   - `projectRoot`: `/workspace/<primary-repo>` (when `workspace.orca_root: primary`) or `/workspace` (when `workspace.orca_root: workspace`, where `vm-agent` initializes a clean local umbrella `/workspace/.git` root)
+3. **Zero-NAT `ProxyCommand`:** `litchi env create --json` returns structured JSON containing:
+   - `host`, `port`, `user`, `identity_file`, `proxy_command` (`litchi env ssh-proxy --env <env-id>`)
+   - `workspace_root` (`/workspace`) and `project_root` (`/workspace/<primary-repo>` when `workspace.entry: primary`, or `/workspace` when `workspace.entry: workspace`, where `vm-agent` initializes a clean local umbrella `/workspace/.git` root)
+   - `previews` and optional `port_forwards` (when `--forward-ports` is passed)
 4. **Tunnel Path:** `litchi env ssh-proxy` dials `wss://<control-tower>/ws/v1/environments/<env-id>/tcp?port=22` with `Authorization: Bearer <token>`, which multiplexes over the outbound `litchi-node` yamux tunnel to `127.0.0.1:22` inside the VM.
-
-### Local Port Forwarding (`--forward-ports`)
-
-If you prefer accessing VM services on `http://127.0.0.1:<port>` locally (or alongside wildcard previews), initialize Orca with `--forward-ports`:
-
-```bash
-litchi orca init --project <project-slug> --forward-ports
-```
-
-`litchi` probes local loopback ports to avoid collisions and includes `ssh -L` port forwards in Orca's connection configuration.
 
 ---
 
-## 2. Runtime Agent Auth Inside Orca SSH VMs (Zero Secrets in Snapshots)
+## 2. Runtime Agent Auth Inside VMs (Zero Secrets in Snapshots)
 
-Because `openssh-server` sets `BASH_ENV=/run/litchi/env.sh` and login profiles source `/run/litchi/env.sh`, any coding CLI launched by Orca over SSH (`claude`, `codex`, `opencode`, `agy`) immediately inherits runtime auth without baking credentials into disk images. Choose whichever strategy fits your subscription or team billing model:
+Because `openssh-server` sets `BASH_ENV=/run/litchi/env.sh` and login profiles source `/run/litchi/env.sh`, any coding CLI launched over SSH (`claude`, `codex`, `opencode`, `agy`) immediately inherits runtime auth without baking credentials into disk images. Choose whichever strategy fits your subscription or team billing model:
 
 ### Option A — Local Subscription Forwarding (`--sync-local-auth`)
 
 Ideal for personal **Claude Pro/Max** or **ChatGPT/Codex** subscriptions on your laptop:
 
 ```bash
-litchi orca init --project <project-slug> --sync-local-auth
+litchi env create --project <project-slug> --sync-local-auth
 ```
 
 On `create` and `resume`, `litchi` reads existing local credentials (`~/.claude/.credentials.json`, `~/.claude.json`, `~/.codex/auth.json`, `~/.config/opencode/auth.json`) and sends them in `ephemeral_runtime_files`. The Control Plane forwards them directly in memory (**never saved to SQLite, Vault, or snapshots**) into VM RAM-only tmpfs (`/run/litchi/runtime/`) symlinked into `/home/litchi/`.
 
 ### Option B — Vault OAuth & API Secrets (Team / Headless)
 
-Store credentials encrypted at rest in the Control Tower AES-256-GCM Vault (**Settings → Secrets** or project secrets):
+Store credentials encrypted at rest in the Control Tower AES-256-GCM Vault (**Settings → Credentials / Secrets** or project secrets):
 
 - **Claude Code OAuth token:** `CLAUDE_CODE_OAUTH_TOKEN` (injected into `/run/litchi/env.sh`).
 - **Codex OAuth auth file:** `CODEX_AUTH_JSON` (materialized into tmpfs and symlinked to `~/.codex/auth.json`).
@@ -109,7 +78,7 @@ Enable `--enable-llm-proxy` on `litchi-server` (with `--autonomous=true`) to rou
 
 Services marked `preview: true` in `litchi.yaml` are accessible in two modes:
 
-1. **Wildcard Subdomain (recommended for Next.js / Vite / SPAs & Orca's embedded browser / Design Mode):**
+1. **Wildcard Subdomain (recommended for Next.js / Vite / SPAs):**
    `https://<env-slug>-<port>.<preview-domain>/`
    Every service gets its own root-path origin (`/`), so SPAs, absolute asset paths, OAuth callbacks, and WebSocket HMR work without base-path rewrites.
 2. **Path-Based Fallback (zero extra DNS required):**
@@ -127,7 +96,7 @@ litchi env urls <env-id>
 litchi env urls <env-id> --auth
 ```
 
-Paste the `--auth` URL into Orca Desktop's embedded browser (or any browser) to authenticate that origin once and use Design Mode / live HMR immediately.
+Open the `--auth` URL in any browser to authenticate that origin once and use live HMR immediately.
 
 ---
 
@@ -197,4 +166,4 @@ litchi-server \
   --preview-scheme http
 ```
 
-Previews resolve immediately to `http://<env-slug>-<port>.127.0.0.1.nip.io:8090/` (or combine with `litchi orca init --forward-ports` for direct `http://127.0.0.1:<port>` access).
+Previews resolve immediately to `http://<env-slug>-<port>.127.0.0.1.nip.io:8090/` (or pass `--forward-ports` to `litchi env create --json` for collision-free local port-forward specs).

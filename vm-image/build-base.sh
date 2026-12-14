@@ -338,7 +338,7 @@ chmod 0644 /etc/cloud/cloud.cfg.d/99-litchi-ssh.cfg
 
 # Harden OpenSSH: bind strictly to 127.0.0.1:22, unprivileged litchi user only,
 # pubkey-only with RAM-only tmpfs host key & authorized_keys, internal-sftp, and
-# BASH_ENV=/run/litchi/env.sh for non-interactive SSH execs (Orca / ~/.orca-remote).
+# BASH_ENV=/run/litchi/env.sh for non-interactive SSH execs.
 # Remove Ubuntu cloud-init drop-ins (first-match-wins could otherwise override
 # PasswordAuthentication) and comment out conflicting directives in main sshd_config
 # (OpenSSH rejects duplicate `Subsystem sftp` and treats `ListenAddress`/`HostKey` additively).
@@ -523,7 +523,7 @@ incus file push --mode 0644 --uid 0 --gid 0 "${SYSTEMD_DIR}/ssh-10-litchi.conf" 
 incus exec "$BUILDER" -- bash -euo pipefail <<'EOF'
 systemctl daemon-reload
 # Disable & mask Ubuntu 24.04 ssh.socket (which overrides ListenAddress with [::]:22)
-# and disable display/browser units at boot so pure-Hub/Orca VMs save ~350-500 MB RAM.
+# and disable display/browser units at boot so pure-Hub VMs save ~350-500 MB RAM.
 systemctl disable --now ssh.socket litchi-xvfb.service litchi-vnc.service litchi-browser.service 2>/dev/null || true
 systemctl mask ssh.socket
 systemctl enable docker.service ssh.service litchi-vm-agent.service
@@ -580,7 +580,7 @@ rm -rf /var/lib/apt/lists/*
 rm -rf /root/.npm /home/litchi/.npm /root/.cache /home/litchi/.cache
 find /tmp /var/tmp -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
 
-# Scrub any auth, credentials, SSH keys, Orca remote artifacts, browser profile, or shell history (NEVER bake secrets!)
+# Scrub any auth, credentials, SSH keys, browser profile, or shell history (NEVER bake secrets!)
 rm -rf \
   /run/litchi /run/litchi-ssh \
   /root/.claude /root/.claude.json \
@@ -593,7 +593,6 @@ rm -rf \
   /root/.config/gcloud /home/litchi/.config/gcloud \
   /root/.cache/antigravity /home/litchi/.cache/antigravity \
   /root/.litchi-chrome-profile /home/litchi/.litchi-chrome-profile \
-  /root/.orca-remote /home/litchi/.orca-remote \
   /root/.ssh /home/litchi/.ssh /etc/ssh/ssh_host_* \
   /root/.aws /home/litchi/.aws \
   /root/.config/gh /home/litchi/.config/gh \
@@ -601,7 +600,7 @@ rm -rf \
   /root/.bash_history /home/litchi/.bash_history \
   /workspace/.env /workspace/.env.* /workspace/*/.env /workspace/*/.env.*
 
-# Guard: verify zero CLI/SSH/Orca/cloud/browser secret artifacts remain
+# Guard: verify zero CLI/SSH/cloud/browser secret artifacts remain
 for forbidden in \
   /root/.claude /root/.claude.json \
   /home/litchi/.claude /home/litchi/.claude.json \
@@ -610,7 +609,6 @@ for forbidden in \
   /root/.config/antigravity /home/litchi/.config/antigravity \
   /root/.config/gcloud /home/litchi/.config/gcloud \
   /home/litchi/.litchi-chrome-profile \
-  /root/.orca-remote /home/litchi/.orca-remote \
   /root/.ssh/authorized_keys /home/litchi/.ssh/authorized_keys \
   /root/.netrc /home/litchi/.netrc \
   /workspace/.env; do

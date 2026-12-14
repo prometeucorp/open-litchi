@@ -279,15 +279,15 @@ func (d *Daemon) isGitTrackedPath(ctx context.Context, absPath string) bool {
 }
 
 // writeWorkspaceMetadata writes <runDir>/workspace.json (mode 0644) describing
-// the workspace root, Orca root mode, and checked-out repositories for SSH/Orca tools.
+// the workspace root, workspace entry mode, and checked-out repositories for SSH tools.
 func (d *Daemon) writeWorkspaceMetadata() error {
 	d.mu.Lock()
 	runDir := d.runDirLocked()
 	envID := d.envID
 	wsRoot := d.cfg.Workspace
-	orcaRoot := blueprint.OrcaRootPrimary
+	wsEntry := blueprint.WorkspaceEntryPrimary
 	if d.blueprint != nil {
-		orcaRoot = d.blueprint.EffectiveOrcaRoot()
+		wsEntry = d.blueprint.EffectiveWorkspaceEntry()
 	}
 	repos := append([]protocol.RepoSpec(nil), d.repos...)
 	d.mu.Unlock()
@@ -296,10 +296,10 @@ func (d *Daemon) writeWorkspaceMetadata() error {
 		return err
 	}
 	doc := map[string]any{
-		"env_id":         envID,
-		"workspace_root": wsRoot,
-		"orca_root":      orcaRoot,
-		"repos":          repos,
+		"env_id":          envID,
+		"workspace_root":  wsRoot,
+		"workspace_entry": wsEntry,
+		"repos":           repos,
 	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {

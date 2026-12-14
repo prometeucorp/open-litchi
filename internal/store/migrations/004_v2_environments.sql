@@ -15,7 +15,7 @@ SET provider = json_extract(capabilities_json, '$.driver')
 WHERE json_valid(capabilities_json)
   AND COALESCE(json_extract(capabilities_json, '$.driver'), '') != '';
 
--- 2. Extend L1 `projects` for multi-repo blueprints & CLI/Orca slug lookup.
+-- 2. Extend L1 `projects` for multi-repo blueprints & CLI slug lookup.
 ALTER TABLE projects ADD COLUMN slug TEXT NOT NULL DEFAULT '';
 ALTER TABLE projects ADD COLUMN repos_json TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE projects ADD COLUMN blueprint_hash TEXT NOT NULL DEFAULT '';

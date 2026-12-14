@@ -12,11 +12,11 @@ import {
   Loader2,
   Pause,
   Play,
+  Plug,
   Server,
   Square,
   Terminal as TerminalIcon,
   Trash2,
-  Waves,
 } from 'lucide-react';
 import { APIError } from '../../shared/api/client';
 import {
@@ -508,7 +508,7 @@ export function EnvironmentDetailView({
                   variant="primary"
                   size="sm"
                   onClick={() => onOpenConnect(env)}
-                  icon={<Waves className="h-3.5 w-3.5" />}
+                  icon={<Plug className="h-3.5 w-3.5" />}
                 >
                   Connect
                 </Button>
