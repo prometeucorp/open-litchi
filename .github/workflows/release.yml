@@ -190,8 +190,9 @@ jobs:
     if: >-
       always() &&
       needs.resolve.result == 'success' &&
+      needs.resolve.outputs.release_tag != 'edge' &&
       (needs.verify.result == 'success' || needs.verify.result == 'skipped')
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - name: Checkout target commit
         uses: actions/checkout@v7
@@ -285,6 +286,7 @@ jobs:
           fi
 
           ./packaging/macos/build-app.sh \
+            --arch arm64 \
             --version "$RELEASE_TAG" \
             --commit "$short_sha" \
             --build-date "$build_date" \
@@ -327,7 +329,7 @@ jobs:
       always() &&
       needs.resolve.result == 'success' &&
       (needs.verify.result == 'success' || needs.verify.result == 'skipped') &&
-      needs.macos-dmg.result == 'success'
+      (needs.macos-dmg.result == 'success' || needs.macos-dmg.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout target commit
@@ -373,19 +375,28 @@ jobs:
             --no-repo-homebrew
 
       - name: Download macOS DMG artifact
+        if: needs.macos-dmg.result == 'success'
         uses: actions/download-artifact@v8
         with:
           name: macos-dmg
           path: dist/release
 
       - name: Append macOS DMG to checksums.txt and verify packaged artifacts
+        id: assets
+        env:
+          EXPECT_DMG: ${{ needs.macos-dmg.result == 'success' }}
         run: |
           set -euo pipefail
           (
             cd dist/release
             shopt -s nullglob
             LC_ALL=C
-            for dmg in *.dmg; do
+            dmgs=(*.dmg)
+            if [[ "$EXPECT_DMG" == "true" && "${#dmgs[@]}" -eq 0 ]]; then
+              echo "ERROR: Expected macOS DMG artifact in dist/release, found none." >&2
+              exit 1
+            fi
+            for dmg in "${dmgs[@]}"; do
               hash="$(sha256sum "$dmg" | awk '{print $1}')"
               printf '%s  %s\n' "$hash" "$dmg" >> checksums.txt
             done
@@ -395,6 +406,19 @@ jobs:
           done
           ruby -c dist/release/open-litchi.rb
           (cd dist/release && sha256sum -c checksums.txt)
+
+          {
+            echo "files<<EOF"
+            echo "dist/release/*.tar.gz"
+            if [[ "$EXPECT_DMG" == "true" ]]; then
+              echo "dist/release/*.dmg"
+            fi
+            echo "dist/release/checksums.txt"
+            echo "dist/release/open-litchi.rb"
+            echo "scripts/install.sh"
+            echo "scripts/install-node.sh"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Ensure release git tag points to target commit
         env:
@@ -421,6 +445,7 @@ jobs:
           RELEASE_TAG: ${{ needs.resolve.outputs.release_tag }}
           TARGET_REF: ${{ needs.resolve.outputs.target_ref }}
           IS_PRERELEASE: ${{ needs.resolve.outputs.is_prerelease }}
+          HAS_DMG: ${{ needs.macos-dmg.result == 'success' }}
         run: |
           set -euo pipefail
           short_sha="$(git rev-parse --short "$TARGET_REF")"
@@ -439,11 +464,16 @@ jobs:
           EOF
           fi
 
-          cat >> dist/release-notes.md <<EOF
+          if [[ "$HAS_DMG" == "true" ]]; then
+            cat >> dist/release-notes.md <<EOF
 
           ### Install on macOS (Desktop App)
 
           Download **\`Open-Litchi-${RELEASE_TAG#v}-darwin-arm64.dmg\`** from Assets below, open it, and drag **Open Litchi.app** to \`/Applications\` (signed & notarized with Apple Developer ID).
+          EOF
+          fi
+
+          cat >> dist/release-notes.md <<EOF
 
           ### Install Control Tower via CLI (macOS / Linux)
 
@@ -490,13 +520,7 @@ jobs:
           prerelease: ${{ needs.resolve.outputs.is_prerelease == 'true' }}
           make_latest: ${{ needs.resolve.outputs.make_latest }}
           fail_on_unmatched_files: true
-          files: |
-            dist/release/*.tar.gz
-            dist/release/*.dmg
-            dist/release/checksums.txt
-            dist/release/open-litchi.rb
-            scripts/install.sh
-            scripts/install-node.sh
+          files: ${{ steps.assets.outputs.files }}
 
       - name: Update Homebrew Tap (prometeucorp/homebrew-tap)
         if: needs.resolve.outputs.is_prerelease == 'false' && env.HOMEBREW_TAP_TOKEN != ''
