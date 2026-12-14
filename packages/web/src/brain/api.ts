@@ -128,16 +128,16 @@ export const brainApi = {
     kind?: string;
     unread_only?: boolean;
     q?: string;
+    cursor?: string;
     limit?: number;
-    offset?: number;
   }) => {
     const qs = new URLSearchParams();
     if (params?.profile && params.profile !== 'all') qs.set('profile', params.profile);
     if (params?.kind && params.kind !== 'all') qs.set('kind', params.kind);
     if (params?.unread_only) qs.set('unread_only', 'true');
     if (params?.q?.trim()) qs.set('q', params.q.trim());
+    if (params?.cursor?.trim()) qs.set('cursor', params.cursor.trim());
     if (params?.limit) qs.set('limit', String(params.limit));
-    if (params?.offset && params.offset > 0) qs.set('offset', String(params.offset));
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return request<ThreadListResponse>(`/api/v1/brain/threads${suffix}`);
   },

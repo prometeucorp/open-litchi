@@ -40,6 +40,13 @@ interface ActiveThreadFilters {
   query: string;
 }
 
+interface InFlightLiveOverlay {
+  seq: number;
+  upserted: Map<string, IncomingThread>;
+  removed: Set<string>;
+  markAllReadScopes: Set<string>; // '' means global, otherwise workspace profile
+}
+
 function sortThreadsDesc(list: IncomingThread[]): IncomingThread[] {
   return [...list].sort((a, b) => {
     const ta = Date.parse(a.last_event_at) || 0;
@@ -101,7 +108,7 @@ export function threadMatchesFilter(
 function buildServerQueryParams(
   filters: ActiveThreadFilters,
   limit: number,
-  offset: number,
+  cursor?: string | null,
 ) {
   return {
     profile: filters.workspaceFilter !== 'all' ? filters.workspaceFilter : undefined,
@@ -113,8 +120,8 @@ function buildServerQueryParams(
         : undefined,
     unread_only: filters.kindFilter === 'unread' ? true : undefined,
     q: filters.query.trim() || undefined,
+    cursor: cursor || undefined,
     limit,
-    offset,
   };
 }
 
@@ -131,6 +138,7 @@ export function BrainModule({
 }: BrainModuleProps) {
   const [slackStatus, setSlackStatus] = useState<SlackStatusResponse | null>(null);
   const [threads, setThreads] = useState<IncomingThread[]>([]);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [loadingThreads, setLoadingThreads] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -183,9 +191,11 @@ export function BrainModule({
   activeSectionRef.current = activeSection;
   const activeFiltersRef = useRef<ActiveThreadFilters>(activeServerFilters);
   activeFiltersRef.current = activeServerFilters;
-  const threadsCountRef = useRef(0);
-  threadsCountRef.current = threads.length;
+  const nextCursorRef = useRef<string | null>(nextCursor);
+  nextCursorRef.current = nextCursor;
+  const loadedPageCountRef = useRef(1);
   const fetchSeqRef = useRef(0);
+  const inFlightOverlayRef = useRef<InFlightLiveOverlay | null>(null);
 
   useEffect(() => {
     if (!selectedThreadId) {
@@ -212,12 +222,70 @@ export function BrainModule({
     [onApiError],
   );
 
+  const evictDeletedThreads = useCallback(
+    (deletedIds: string[], redirectTo?: IncomingThread) => {
+      const removedSet = new Set(
+        deletedIds.filter((id) => Boolean(id) && id !== redirectTo?.id),
+      );
+      if (removedSet.size === 0) return;
+
+      const overlay = inFlightOverlayRef.current;
+      if (overlay) {
+        for (const id of removedSet) {
+          overlay.removed.add(id);
+          overlay.upserted.delete(id);
+        }
+      }
+
+      setThreads((prev) => prev.filter((t) => !removedSet.has(t.id)));
+      setMessagesByThreadId((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of removedSet) {
+          if (id in next) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+
+      const curOpen = selectedThreadIdRef.current;
+      if (curOpen && removedSet.has(curOpen)) {
+        if (redirectTo) {
+          setSelectedThreadSnapshot(redirectTo);
+          onNavigateThreadRef.current(redirectTo.id);
+        } else {
+          setSelectedThreadSnapshot(null);
+          onNavigateThreadRef.current(null);
+        }
+      }
+    },
+    [],
+  );
+
   const upsertThread = useCallback(
-    (incoming: IncomingThread, incomingMsgs?: ThreadMessage[]) => {
+    (
+      incoming: IncomingThread,
+      incomingMsgs?: ThreadMessage[],
+      removedThreadIds?: string[],
+      insertIntoFeed = true,
+    ) => {
       setHasEverHadThreads(true);
+      if (removedThreadIds && removedThreadIds.length > 0) {
+        evictDeletedThreads(removedThreadIds, incoming);
+      }
+
       if (selectedThreadIdRef.current === incoming.id) {
         setSelectedThreadSnapshot(incoming);
       }
+
+      const overlay = inFlightOverlayRef.current;
+      if (overlay && insertIntoFeed) {
+        overlay.removed.delete(incoming.id);
+        overlay.upserted.set(incoming.id, incoming);
+      }
+
       setThreads((prev) => {
         const matches = threadMatchesFilter(incoming, activeFiltersRef.current);
         const idx = prev.findIndex((t) => t.id === incoming.id);
@@ -225,11 +293,15 @@ export function BrainModule({
           if (idx === -1) return prev;
           return prev.filter((t) => t.id !== incoming.id);
         }
-        if (idx === -1) return sortThreadsDesc([incoming, ...prev]);
+        if (idx === -1) {
+          if (!insertIntoFeed) return prev;
+          return sortThreadsDesc([incoming, ...prev]);
+        }
         const next = [...prev];
         next[idx] = incoming;
         return sortThreadsDesc(next);
       });
+
       if (incomingMsgs && incomingMsgs.length > 0) {
         setMessagesByThreadId((prev) => ({
           ...prev,
@@ -237,11 +309,21 @@ export function BrainModule({
         }));
       }
     },
-    [],
+    [evictDeletedThreads],
   );
 
   const applyScopedMarkAllRead = useCallback((scopeProfile?: string) => {
     const cleanScope = scopeProfile && scopeProfile !== 'all' ? scopeProfile : '';
+    const overlay = inFlightOverlayRef.current;
+    if (overlay) {
+      overlay.markAllReadScopes.add(cleanScope);
+      for (const [id, th] of overlay.upserted.entries()) {
+        if (!cleanScope || th.profile === cleanScope) {
+          overlay.upserted.set(id, { ...th, unread_count: 0 });
+        }
+      }
+    }
+
     setSelectedThreadSnapshot((prev) => {
       if (!prev) return prev;
       if (cleanScope && prev.profile !== cleanScope) return prev;
@@ -276,20 +358,72 @@ export function BrainModule({
   );
 
   const fetchThreads = useCallback(
-    async (opts?: { silent?: boolean; minLimit?: number }) => {
+    async (opts?: { silent?: boolean; preservePages?: boolean }) => {
       const silent = opts?.silent ?? true;
+      const targetPages = opts?.preservePages
+        ? Math.max(1, loadedPageCountRef.current)
+        : 1;
       const seq = ++fetchSeqRef.current;
       const filters = activeFiltersRef.current;
-      const limit = Math.min(500, Math.max(PAGE_SIZE, opts?.minLimit ?? PAGE_SIZE));
+      const overlay: InFlightLiveOverlay = {
+        seq,
+        upserted: new Map(),
+        removed: new Set(),
+        markAllReadScopes: new Set(),
+      };
+      inFlightOverlayRef.current = overlay;
       setLoadingThreads(true);
+
       try {
-        const res = await brainApi.listThreads(buildServerQueryParams(filters, limit, 0));
+        const accumulated: IncomingThread[] = [];
+        let cursor: string | null = null;
+        let more = false;
+        let pagesFetched = 0;
+        let latestUnreadTotal = 0;
+
+        for (let pageIdx = 0; pageIdx < targetPages; pageIdx++) {
+          const res = await brainApi.listThreads(
+            buildServerQueryParams(filters, PAGE_SIZE, cursor),
+          );
+          if (seq !== fetchSeqRef.current) return;
+
+          const rows = Array.isArray(res.threads) ? res.threads : [];
+          accumulated.push(...rows);
+          pagesFetched += 1;
+          latestUnreadTotal = res.unread_total ?? 0;
+          more = Boolean(res.has_more) && Boolean(res.next_cursor);
+          cursor = more ? res.next_cursor ?? null : null;
+          if (!more) {
+            break;
+          }
+        }
+
         if (seq !== fetchSeqRef.current) return;
-        const safe = Array.isArray(res.threads) ? deduplicateAndSortThreads(res.threads) : [];
-        setThreads(safe);
-        setHasMore(Boolean(res.has_more));
-        setUnreadTotal(res.unread_total ?? 0);
-        if (safe.length > 0 || (res.unread_total ?? 0) > 0) {
+
+        // Reconcile any live WebSocket events that arrived while HTTP pagination was in flight.
+        let merged = accumulated.filter((t) => !overlay.removed.has(t.id));
+        if (overlay.markAllReadScopes.size > 0) {
+          const globalRead = overlay.markAllReadScopes.has('');
+          merged = merged.map((t) => {
+            if (globalRead || overlay.markAllReadScopes.has(t.profile)) {
+              return t.unread_count === 0 ? t : { ...t, unread_count: 0 };
+            }
+            return t;
+          });
+        }
+        for (const liveThread of overlay.upserted.values()) {
+          merged.push(liveThread);
+        }
+        merged = deduplicateAndSortThreads(merged).filter((t) =>
+          threadMatchesFilter(t, filters),
+        );
+
+        loadedPageCountRef.current = Math.max(1, pagesFetched);
+        setThreads(merged);
+        setHasMore(more);
+        setNextCursor(cursor);
+        setUnreadTotal(latestUnreadTotal);
+        if (merged.length > 0 || latestUnreadTotal > 0) {
           setHasEverHadThreads(true);
         }
       } catch (err) {
@@ -297,6 +431,9 @@ export function BrainModule({
           handleBrainError(err, silent);
         }
       } finally {
+        if (inFlightOverlayRef.current?.seq === seq) {
+          inFlightOverlayRef.current = null;
+        }
         if (seq === fetchSeqRef.current) {
           setLoadingThreads(false);
         }
@@ -306,19 +443,22 @@ export function BrainModule({
   );
 
   const loadMoreThreads = useCallback(async () => {
-    if (loadingMore || !hasMore) return;
+    const cursor = nextCursorRef.current;
+    if (loadingMore || !hasMore || !cursor) return;
     const seq = fetchSeqRef.current;
     const filters = activeFiltersRef.current;
-    const offset = threadsCountRef.current;
     setLoadingMore(true);
     try {
       const res = await brainApi.listThreads(
-        buildServerQueryParams(filters, PAGE_SIZE, offset),
+        buildServerQueryParams(filters, PAGE_SIZE, cursor),
       );
       if (seq !== fetchSeqRef.current) return;
       const page = Array.isArray(res.threads) ? res.threads : [];
+      const more = Boolean(res.has_more) && Boolean(res.next_cursor);
+      loadedPageCountRef.current += 1;
       setThreads((prev) => deduplicateAndSortThreads([...prev, ...page]));
-      setHasMore(Boolean(res.has_more));
+      setHasMore(more);
+      setNextCursor(more ? res.next_cursor ?? null : null);
       setUnreadTotal(res.unread_total ?? 0);
       if (page.length > 0) {
         setHasEverHadThreads(true);
@@ -332,14 +472,18 @@ export function BrainModule({
 
   const fetchThreadsRef = useRef(fetchThreads);
   fetchThreadsRef.current = fetchThreads;
+  const fetchStatusRef = useRef(fetchStatus);
+  fetchStatusRef.current = fetchStatus;
 
-  // Reload server-filtered threads whenever workspace, kind, or debounced search query changes
+  // Reload page 1 from the server whenever workspace, kind, or debounced search query changes
   useEffect(() => {
     if (authRequired) return;
-    void fetchThreads({ silent: true });
+    loadedPageCountRef.current = 1;
+    setNextCursor(null);
+    void fetchThreads({ silent: true, preservePages: false });
   }, [authRequired, activeServerFilters, fetchThreads]);
 
-  // Initial status load + live `/ws/v1/brain/events` subscription with full snapshot sync on reconnect
+  // Live `/ws/v1/brain/events` subscription with unconditional post-subscribe inbox resync
   useEffect(() => {
     if (authRequired) return;
     void fetchStatus(true);
@@ -347,7 +491,38 @@ export function BrainModule({
     let disposed = false;
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
-    let socketCount = 0;
+    let hasSubscribedOnce = false;
+
+    const resyncAfterSubscribe = (isReconnect: boolean) => {
+      if (disposed) return;
+      if (isReconnect) {
+        // Clear cached message transcripts from prior connection so viewing any thread
+        // reloads messages that may have arrived while offline.
+        setMessagesByThreadId({});
+        void fetchStatusRef.current(true);
+      }
+      void fetchThreadsRef.current({
+        silent: true,
+        preservePages: isReconnect,
+      });
+
+      const openId = selectedThreadIdRef.current;
+      if (openId) {
+        void brainApi
+          .getThread(openId)
+          .then((detail) => {
+            if (!disposed) {
+              // Keep open detail up-to-date without disturbing list cursor pagination.
+              upsertThread(detail.thread, detail.messages || [], undefined, false);
+            }
+          })
+          .catch((err) => {
+            if (!disposed && err instanceof APIError && err.status === 404) {
+              evictDeletedThreads([openId]);
+            }
+          });
+      }
+    };
 
     const connectWS = () => {
       if (disposed) return;
@@ -358,8 +533,7 @@ export function BrainModule({
         return;
       }
 
-      const thisSocketIndex = ++socketCount;
-      let syncedOnThisSocket = false;
+      let syncedThisSocket = false;
 
       ws.onmessage = (ev) => {
         if (disposed) return;
@@ -371,36 +545,28 @@ export function BrainModule({
               setHasEverHadThreads(true);
             }
           }
+
+          if (env.kind === 'subscribed') {
+            if (!syncedThisSocket) {
+              syncedThisSocket = true;
+              const isReconnect = hasSubscribedOnce;
+              hasSubscribedOnce = true;
+              resyncAfterSubscribe(isReconnect);
+            }
+            return;
+          }
+
           if (env.kind === 'slack_status' && env.status) {
             setSlackStatus(env.status);
-            // Server sends `slack_status` immediately AFTER subscribing this WebSocket to
-            // BrainBroker. Refreshing threads on reconnect (and open thread detail) here
-            // guarantees zero missed arrivals or clears during a disconnect window.
-            if (!syncedOnThisSocket) {
-              syncedOnThisSocket = true;
-              if (thisSocketIndex > 1) {
-                void fetchThreadsRef.current({
-                  silent: true,
-                  minLimit: threadsCountRef.current,
-                });
-                const openId = selectedThreadIdRef.current;
-                if (openId) {
-                  void brainApi
-                    .getThread(openId)
-                    .then((detail) => {
-                      if (!disposed) {
-                        upsertThread(detail.thread, detail.messages || []);
-                      }
-                    })
-                    .catch(() => {
-                      // Thread may have been cleared while offline
-                    });
-                }
-              }
+            if (!syncedThisSocket) {
+              syncedThisSocket = true;
+              const isReconnect = hasSubscribedOnce;
+              hasSubscribedOnce = true;
+              resyncAfterSubscribe(isReconnect);
             }
           } else if (env.kind === 'thread_upsert' && env.thread) {
             const th = env.thread;
-            upsertThread(th, env.messages);
+            upsertThread(th, env.messages, env.removed_thread_ids, true);
             // If user is currently viewing this exact thread in Brain Inbox, mark new arrivals read
             if (
               activeSectionRef.current === 'brain' &&
@@ -408,13 +574,13 @@ export function BrainModule({
               th.unread_count > 0
             ) {
               void brainApi.markThreadRead(th.id).then((res) => {
-                upsertThread(res.thread);
+                upsertThread(res.thread, undefined, undefined, true);
                 setUnreadTotal(res.unread_total);
               });
             }
           } else if (env.kind === 'threads_read') {
             if (env.thread) {
-              upsertThread(env.thread);
+              upsertThread(env.thread, undefined, undefined, true);
             } else {
               applyScopedMarkAllRead(env.profile);
             }
@@ -427,7 +593,10 @@ export function BrainModule({
                 onNavigateThreadRef.current(null);
               }
             }
-            void fetchThreadsRef.current({ silent: true });
+            if (!clearedScope) {
+              setMessagesByThreadId({});
+            }
+            void fetchThreadsRef.current({ silent: true, preservePages: false });
           }
         } catch {
           // Ignore malformed WS frames
@@ -465,7 +634,7 @@ export function BrainModule({
         }
       }
     };
-  }, [authRequired, fetchStatus, upsertThread, applyScopedMarkAllRead]);
+  }, [authRequired, fetchStatus, upsertThread, applyScopedMarkAllRead, evictDeletedThreads]);
 
   // Report unread count & live WS state to AppShell rail
   useEffect(() => {
@@ -540,9 +709,17 @@ export function BrainModule({
       onLoadMore={() => void loadMoreThreads()}
       onSelectThread={onNavigateThread}
       onOpenSlackSettings={onNavigateSlackSettings}
-      onThreadHydrated={(thread, messages) => upsertThread(thread, messages)}
+      onThreadLoaded={(thread, messages) =>
+        // Loading an existing thread detail (e.g. via deep link) updates detail state and
+        // existing list rows without inserting out-of-page rows into the paged feed.
+        upsertThread(thread, messages, undefined, false)
+      }
+      onThreadHydrated={(thread, messages, removedIds) =>
+        upsertThread(thread, messages, removedIds, true)
+      }
+      onThreadMissing={(missingId) => evictDeletedThreads([missingId])}
       onThreadMarkedRead={(thread, nextUnread) => {
-        upsertThread(thread);
+        upsertThread(thread, undefined, undefined, false);
         setUnreadTotal(nextUnread);
       }}
       onAllMarkedRead={(scopeProfile, nextUnread) => {
@@ -555,10 +732,15 @@ export function BrainModule({
           setSelectedThreadSnapshot(null);
           onNavigateThread(null);
         }
+        if (!cleanScope) {
+          setMessagesByThreadId({});
+        }
         setUnreadTotal(nextUnread);
-        void fetchThreads({ silent: true });
+        loadedPageCountRef.current = 1;
+        setNextCursor(null);
+        void fetchThreads({ silent: true, preservePages: false });
       }}
-      onRefreshThreads={() => fetchThreads({ silent: false, minLimit: threads.length })}
+      onRefreshThreads={() => fetchThreads({ silent: false, preservePages: true })}
     />
   );
 }

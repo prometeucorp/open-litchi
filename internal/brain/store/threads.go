@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -14,6 +15,9 @@ import (
 	"github.com/google/uuid"
 	l1store "github.com/prometeucorp/open-litchi/internal/store"
 )
+
+// ErrInvalidCursor is returned when a pagination cursor cannot be parsed.
+var ErrInvalidCursor = errors.New("invalid thread pagination cursor")
 
 // SlackFileMeta stores lightweight metadata for files attached to a Slack message.
 type SlackFileMeta struct {
@@ -67,6 +71,7 @@ type IncomingThread struct {
 	Permalink        string     `json:"permalink"`
 	FirstSeenAt      time.Time  `json:"first_seen_at"`
 	LastEventAt      time.Time  `json:"last_event_at"`
+	LastEventUnixNs  int64      `json:"-"`
 	HydratedAt       *time.Time `json:"hydrated_at,omitempty"`
 }
 
@@ -115,14 +120,31 @@ type UpsertThreadInput struct {
 	Messages      []ThreadMessage
 }
 
+// UpsertThreadResult reports the surviving thread, full message list, any secondary
+// DM fragment thread IDs deleted during a merge, and newly added non-self message count.
+type UpsertThreadResult struct {
+	Thread           *IncomingThread
+	Messages         []ThreadMessage
+	RemovedThreadIDs []string
+	AddedCount       int
+}
+
 // ThreadFilter filters ListThreads queries.
 type ThreadFilter struct {
 	Profile    string
 	Kind       string // "" | "all" | "channel" | "dm" | "mentions"
 	UnreadOnly bool
 	Query      string
+	Cursor     string // "<last_event_unix_ns>:<thread_id>" keyset cursor
 	Limit      int
 	Offset     int
+}
+
+// ThreadPageResult holds one page of threads along with keyset pagination metadata.
+type ThreadPageResult struct {
+	Threads    []IncomingThread
+	HasMore    bool
+	NextCursor string
 }
 
 const threadSelectCols = `
@@ -130,7 +152,7 @@ const threadSelectCols = `
 	thread_ts, is_actual_thread, capture_reason, mentions_self, participant_names_json,
 	last_author_id, last_author_name, first_message_ts, last_message_ts,
 	preview_text, message_count, unread_count, permalink,
-	first_seen_at, last_event_at, hydrated_at
+	first_seen_at, last_event_at, last_event_unix_ns, hydrated_at
 `
 
 func scanThread(scanner interface{ Scan(dest ...any) error }) (*IncomingThread, error) {
@@ -161,6 +183,7 @@ func scanThread(scanner interface{ Scan(dest ...any) error }) (*IncomingThread, 
 		&t.Permalink,
 		&firstSeenRaw,
 		&lastEventRaw,
+		&t.LastEventUnixNs,
 		&hydratedRaw,
 	); err != nil {
 		return nil, err
@@ -174,6 +197,9 @@ func scanThread(scanner interface{ Scan(dest ...any) error }) (*IncomingThread, 
 	now := time.Now().UTC()
 	t.FirstSeenAt = l1store.ParseSQLiteTime(firstSeenRaw, now)
 	t.LastEventAt = l1store.ParseSQLiteTime(lastEventRaw, t.FirstSeenAt)
+	if t.LastEventUnixNs <= 0 && !t.LastEventAt.IsZero() {
+		t.LastEventUnixNs = t.LastEventAt.UnixNano()
+	}
 	if hydratedRaw != nil {
 		ht := l1store.ParseSQLiteTime(hydratedRaw, time.Time{})
 		if !ht.IsZero() {
@@ -299,11 +325,21 @@ func (s *Store) HasTrackedThread(ctx context.Context, profile, channelID, thread
 // UpsertThreadWithMessages atomically inserts or updates an IncomingThread and merges
 // its messages (deduplicated by message_ts), recomputing summary fields cleanly.
 func (s *Store) UpsertThreadWithMessages(ctx context.Context, in UpsertThreadInput) (*IncomingThread, []ThreadMessage, int, error) {
+	res, err := s.UpsertThreadWithMessagesEx(ctx, in)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	return res.Thread, res.Messages, res.AddedCount, nil
+}
+
+// UpsertThreadWithMessagesEx performs the same atomic upsert as UpsertThreadWithMessages
+// and additionally returns RemovedThreadIDs when secondary DM fragments were merged.
+func (s *Store) UpsertThreadWithMessagesEx(ctx context.Context, in UpsertThreadInput) (*UpsertThreadResult, error) {
 	profile := strings.TrimSpace(in.Profile)
 	channelID := strings.TrimSpace(in.ChannelID)
 	threadTS := strings.TrimSpace(in.ThreadTS)
 	if profile == "" || channelID == "" || threadTS == "" {
-		return nil, nil, 0, errors.New("profile, channel_id, and thread_ts are required")
+		return nil, errors.New("profile, channel_id, and thread_ts are required")
 	}
 
 	var threadID string
@@ -312,6 +348,7 @@ func (s *Store) UpsertThreadWithMessages(ctx context.Context, in UpsertThreadInp
 	mergedUnread := 0
 	mergedMentionsSelf := in.MentionsSelf
 	mergedCaptureReason := strings.TrimSpace(in.CaptureReason)
+	var removedThreadIDs []string
 	now := time.Now().UTC()
 
 	err := s.base.WithWriteTx(ctx, func(tx *sql.Tx) error {
@@ -364,6 +401,7 @@ func (s *Store) UpsertThreadWithMessages(ctx context.Context, in UpsertThreadInp
 					if _, dThrErr := tx.ExecContext(ctx, `DELETE FROM brain_slack_threads WHERE id = ?`, sec.id); dThrErr != nil {
 						return dThrErr
 					}
+					removedThreadIDs = append(removedThreadIDs, sec.id)
 				}
 			}
 		}
@@ -390,8 +428,8 @@ func (s *Store) UpsertThreadWithMessages(ctx context.Context, in UpsertThreadInp
 				INSERT INTO brain_slack_threads (
 					id, profile, workspace_id, workspace_name, channel_id, channel_name, channel_kind,
 					thread_ts, is_actual_thread, capture_reason, mentions_self,
-					permalink, first_seen_at, last_event_at, hydrated_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					permalink, first_seen_at, last_event_at, last_event_unix_ns, hydrated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`,
 				threadID,
 				profile,
@@ -407,6 +445,7 @@ func (s *Store) UpsertThreadWithMessages(ctx context.Context, in UpsertThreadInp
 				strings.TrimSpace(in.Permalink),
 				now,
 				now,
+				now.UnixNano(),
 				hydratedAt,
 			); err != nil {
 				return err
@@ -605,6 +644,7 @@ func (s *Store) UpsertThreadWithMessages(ctx context.Context, in UpsertThreadInp
 			    unread_count = MIN(?, unread_count + ?),
 			    permalink = CASE WHEN ? != '' THEN ? ELSE permalink END,
 			    last_event_at = ?,
+			    last_event_unix_ns = ?,
 			    hydrated_at = COALESCE(?, hydrated_at)
 			WHERE id = ?
 		`,
@@ -625,17 +665,26 @@ func (s *Store) UpsertThreadWithMessages(ctx context.Context, in UpsertThreadInp
 			len(allMsgs), unreadDelta,
 			strings.TrimSpace(in.Permalink), strings.TrimSpace(in.Permalink),
 			lastEventAt,
+			lastEventAt.UnixNano(),
 			hydratedParam,
 			threadID,
 		)
 		return err
 	})
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, err
 	}
 
 	th, msgs, err := s.GetThreadDetail(ctx, threadID)
-	return th, msgs, addedCount, err
+	if err != nil {
+		return nil, err
+	}
+	return &UpsertThreadResult{
+		Thread:           th,
+		Messages:         msgs,
+		RemovedThreadIDs: removedThreadIDs,
+		AddedCount:       addedCount,
+	}, nil
 }
 
 func summarizeMessagePreview(m ThreadMessage) string {
@@ -801,14 +850,53 @@ func escapeLikePattern(s string) string {
 	return r.Replace(s)
 }
 
+// FormatThreadCursor encodes a stable keyset cursor for (last_event_unix_ns, id).
+func FormatThreadCursor(lastEventUnixNs int64, id string) string {
+	if lastEventUnixNs <= 0 || strings.TrimSpace(id) == "" {
+		return ""
+	}
+	return strconv.FormatInt(lastEventUnixNs, 10) + ":" + strings.TrimSpace(id)
+}
+
+// ParseThreadCursor parses a "<last_event_unix_ns>:<id>" keyset cursor.
+func ParseThreadCursor(raw string) (int64, string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, "", false
+	}
+	nsPart, idPart, ok := strings.Cut(raw, ":")
+	if !ok || strings.TrimSpace(idPart) == "" {
+		return 0, "", false
+	}
+	ns, err := strconv.ParseInt(strings.TrimSpace(nsPart), 10, 64)
+	if err != nil || ns <= 0 {
+		return 0, "", false
+	}
+	return ns, strings.TrimSpace(idPart), true
+}
+
 func (s *Store) ListThreads(ctx context.Context, f ThreadFilter) ([]IncomingThread, error) {
-	threads, _, err := s.ListThreadsPage(ctx, f)
-	return threads, err
+	res, err := s.ListThreadsCursor(ctx, f)
+	if err != nil {
+		return nil, err
+	}
+	return res.Threads, nil
 }
 
 // ListThreadsPage returns one filtered page of threads ordered newest-first and reports
-// whether additional older rows match the filter beyond f.Offset + f.Limit.
+// whether additional older rows match the filter.
 func (s *Store) ListThreadsPage(ctx context.Context, f ThreadFilter) ([]IncomingThread, bool, error) {
+	res, err := s.ListThreadsCursor(ctx, f)
+	if err != nil {
+		return nil, false, err
+	}
+	return res.Threads, res.HasMore, nil
+}
+
+// ListThreadsCursor returns one filtered page of threads ordered by
+// (last_event_unix_ns DESC, id DESC), supporting stable keyset cursor pagination
+// so newly arriving or direct-linked threads never shift or skip older rows.
+func (s *Store) ListThreadsCursor(ctx context.Context, f ThreadFilter) (ThreadPageResult, error) {
 	limit := f.Limit
 	if limit <= 0 {
 		limit = 100
@@ -822,6 +910,16 @@ func (s *Store) ListThreadsPage(ctx context.Context, f ThreadFilter) ([]Incoming
 
 	var clauses []string
 	var args []any
+
+	if rawCursor := strings.TrimSpace(f.Cursor); rawCursor != "" {
+		cNs, cID, ok := ParseThreadCursor(rawCursor)
+		if !ok {
+			return ThreadPageResult{}, ErrInvalidCursor
+		}
+		clauses = append(clauses, "(last_event_unix_ns < ? OR (last_event_unix_ns = ? AND id < ?))")
+		args = append(args, cNs, cNs, cID)
+		offset = 0
+	}
 
 	if p := strings.TrimSpace(f.Profile); p != "" && p != "all" {
 		clauses = append(clauses, "profile = ?")
@@ -845,21 +943,26 @@ func (s *Store) ListThreadsPage(ctx context.Context, f ThreadFilter) ([]Incoming
 			LOWER(workspace_name) LIKE ? ESCAPE '\' OR
 			LOWER(preview_text) LIKE ? ESCAPE '\' OR
 			LOWER(last_author_name) LIKE ? ESCAPE '\' OR
-			LOWER(participant_names_json) LIKE ? ESCAPE '\'
+			LOWER(participant_names_json) LIKE ? ESCAPE '\' OR
+			EXISTS (
+				SELECT 1 FROM brain_slack_messages m
+				WHERE m.thread_id = brain_slack_threads.id
+				  AND LOWER(m.rendered_text) LIKE ? ESCAPE '\'
+			)
 		)`)
-		args = append(args, like, like, like, like, like)
+		args = append(args, like, like, like, like, like, like)
 	}
 
 	query := `SELECT ` + threadSelectCols + ` FROM brain_slack_threads`
 	if len(clauses) > 0 {
 		query += ` WHERE ` + strings.Join(clauses, " AND ")
 	}
-	query += ` ORDER BY last_event_at DESC, id DESC LIMIT ? OFFSET ?`
+	query += ` ORDER BY last_event_unix_ns DESC, id DESC LIMIT ? OFFSET ?`
 	args = append(args, limit+1, offset)
 
 	rows, err := s.base.DB().QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, false, err
+		return ThreadPageResult{}, err
 	}
 	defer rows.Close()
 
@@ -867,19 +970,28 @@ func (s *Store) ListThreadsPage(ctx context.Context, f ThreadFilter) ([]Incoming
 	for rows.Next() {
 		th, err := scanThread(rows)
 		if err != nil {
-			return nil, false, err
+			return ThreadPageResult{}, err
 		}
 		out = append(out, *th)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, false, err
+		return ThreadPageResult{}, err
 	}
 	hasMore := false
+	nextCursor := ""
 	if len(out) > limit {
 		hasMore = true
 		out = out[:limit]
 	}
-	return out, hasMore, nil
+	if hasMore && len(out) > 0 {
+		last := out[len(out)-1]
+		nextCursor = FormatThreadCursor(last.LastEventUnixNs, last.ID)
+	}
+	return ThreadPageResult{
+		Threads:    out,
+		HasMore:    hasMore,
+		NextCursor: nextCursor,
+	}, nil
 }
 
 func (s *Store) GetThread(ctx context.Context, id string) (*IncomingThread, error) {

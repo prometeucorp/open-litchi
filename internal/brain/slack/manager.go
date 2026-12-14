@@ -18,7 +18,7 @@ type ManagerOptions struct {
 	Client         *Client
 	DialWS         WSDialFunc
 	OnStatusChange func()
-	OnThreadUpsert func(thread *brainstore.IncomingThread, messages []brainstore.ThreadMessage, stage string)
+	OnThreadUpsert func(thread *brainstore.IncomingThread, messages []brainstore.ThreadMessage, removedThreadIDs []string, stage string)
 }
 
 // Manager supervises concurrent Slack WebSocket listeners across all enabled
@@ -28,7 +28,7 @@ type Manager struct {
 	client         *Client
 	dialWS         WSDialFunc
 	onStatusChange func()
-	onThreadUpsert func(thread *brainstore.IncomingThread, messages []brainstore.ThreadMessage, stage string)
+	onThreadUpsert func(thread *brainstore.IncomingThread, messages []brainstore.ThreadMessage, removedThreadIDs []string, stage string)
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -202,9 +202,9 @@ func (m *Manager) notifyStatusChange() {
 	}
 }
 
-func (m *Manager) notifyThreadUpsert(th *brainstore.IncomingThread, msgs []brainstore.ThreadMessage, stage string) {
+func (m *Manager) notifyThreadUpsert(th *brainstore.IncomingThread, msgs []brainstore.ThreadMessage, removedIDs []string, stage string) {
 	if m.onThreadUpsert != nil && th != nil {
-		m.onThreadUpsert(th, msgs, stage)
+		m.onThreadUpsert(th, msgs, removedIDs, stage)
 	}
 }
 
@@ -237,9 +237,19 @@ func (m *Manager) profileSelfUserID(profile string) string {
 // HydrateThread fetches the full conversation context of an existing thread via
 // `slackcli conversations read --workspace <profile>` and merges all messages & users.
 func (m *Manager) HydrateThread(ctx context.Context, threadID string) (*brainstore.IncomingThread, []brainstore.ThreadMessage, error) {
-	th, existingMsgs, err := m.store.GetThreadDetail(ctx, threadID)
+	res, err := m.HydrateThreadEx(ctx, threadID)
 	if err != nil {
 		return nil, nil, err
+	}
+	return res.Thread, res.Messages, nil
+}
+
+// HydrateThreadEx hydrates threadID and also reports any secondary DM fragment thread IDs
+// removed if hydration merged split DM fragments.
+func (m *Manager) HydrateThreadEx(ctx context.Context, threadID string) (*brainstore.UpsertThreadResult, error) {
+	th, existingMsgs, err := m.store.GetThreadDetail(ctx, threadID)
+	if err != nil {
+		return nil, err
 	}
 
 	isUnthreadedDM := !th.IsActualThread && (th.ChannelKind == brainstore.ChannelKindDM || th.ChannelKind == brainstore.ChannelKindMPIM)
@@ -264,7 +274,7 @@ func (m *Manager) HydrateThread(ctx context.Context, threadID string) (*brainsto
 		readRes, err = m.client.ReadChannel(ctx, th.Profile, th.ChannelID, 60, oldest, latest, true)
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	selfUID := m.profileSelfUserID(th.Profile)
@@ -324,7 +334,7 @@ func (m *Manager) HydrateThread(ctx context.Context, threadID string) (*brainsto
 
 	if len(converted) == 0 {
 		// Still mark hydrated so UI knows hydration settled cleanly.
-		updated, msgs, _, uErr := m.store.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		uRes, uErr := m.store.UpsertThreadWithMessagesEx(ctx, brainstore.UpsertThreadInput{
 			Profile:        th.Profile,
 			WorkspaceID:    th.WorkspaceID,
 			WorkspaceName:  th.WorkspaceName,
@@ -341,13 +351,13 @@ func (m *Manager) HydrateThread(ctx context.Context, threadID string) (*brainsto
 			Messages:       existingMsgs,
 		})
 		if uErr != nil {
-			return nil, nil, uErr
+			return nil, uErr
 		}
-		m.notifyThreadUpsert(updated, msgs, "hydrated")
-		return updated, msgs, nil
+		m.notifyThreadUpsert(uRes.Thread, uRes.Messages, uRes.RemovedThreadIDs, "hydrated")
+		return uRes, nil
 	}
 
-	updated, msgs, _, err := m.store.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+	uRes, err := m.store.UpsertThreadWithMessagesEx(ctx, brainstore.UpsertThreadInput{
 		Profile:         th.Profile,
 		WorkspaceID:     th.WorkspaceID,
 		WorkspaceName:   th.WorkspaceName,
@@ -365,10 +375,10 @@ func (m *Manager) HydrateThread(ctx context.Context, threadID string) (*brainsto
 		Messages:        converted,
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	m.notifyThreadUpsert(updated, msgs, "hydrated")
-	return updated, msgs, nil
+	m.notifyThreadUpsert(uRes.Thread, uRes.Messages, uRes.RemovedThreadIDs, "hydrated")
+	return uRes, nil
 }
 
 // SyncRecent fetches recent threads from followed channels (or one explicit channelID)
@@ -569,7 +579,7 @@ func (m *Manager) syncChannelRecent(ctx context.Context, ws brainstore.Workspace
 				}
 				tMsgs = append(tMsgs, m.rawToThreadMessage(ws.Profile, ch.ChannelID, rm, selfUID, "sync", userLookup))
 			}
-			th, allMsgs, _, uErr := m.store.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+			uRes, uErr := m.store.UpsertThreadWithMessagesEx(ctx, brainstore.UpsertThreadInput{
 				Profile:        ws.Profile,
 				WorkspaceID:    wsID,
 				WorkspaceName:  wsName,
@@ -587,7 +597,7 @@ func (m *Manager) syncChannelRecent(ctx context.Context, ws brainstore.Workspace
 			})
 			if uErr == nil {
 				touched++
-				m.notifyThreadUpsert(th, allMsgs, "sync")
+				m.notifyThreadUpsert(uRes.Thread, uRes.Messages, uRes.RemovedThreadIDs, "sync")
 			}
 		}
 		return touched, nil
@@ -629,7 +639,7 @@ func (m *Manager) syncChannelRecent(ctx context.Context, ws brainstore.Workspace
 			reason = "mention"
 		}
 		lastTS := tMsgs[len(tMsgs)-1].MessageTS
-		th, allMsgs, _, uErr := m.store.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		uRes, uErr := m.store.UpsertThreadWithMessagesEx(ctx, brainstore.UpsertThreadInput{
 			Profile:        ws.Profile,
 			WorkspaceID:    wsID,
 			WorkspaceName:  wsName,
@@ -646,7 +656,7 @@ func (m *Manager) syncChannelRecent(ctx context.Context, ws brainstore.Workspace
 		})
 		if uErr == nil {
 			touched++
-			m.notifyThreadUpsert(th, allMsgs, "sync")
+			m.notifyThreadUpsert(uRes.Thread, uRes.Messages, uRes.RemovedThreadIDs, "sync")
 		}
 	}
 	return touched, nil

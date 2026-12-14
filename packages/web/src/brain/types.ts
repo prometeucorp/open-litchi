@@ -199,20 +199,28 @@ export interface ThreadMessage {
 export interface ThreadDetailResponse {
   thread: IncomingThread;
   messages: ThreadMessage[];
+  removed_thread_ids?: string[];
 }
 
 export interface ThreadListResponse {
   threads: IncomingThread[];
   has_more: boolean;
+  next_cursor?: string;
   unread_total: number;
 }
 
 export interface BrainStreamEnvelope {
-  kind: 'slack_status' | 'thread_upsert' | 'threads_read' | 'threads_cleared';
+  kind:
+    | 'subscribed'
+    | 'slack_status'
+    | 'thread_upsert'
+    | 'threads_read'
+    | 'threads_cleared';
   profile?: string;
   status?: SlackStatusResponse;
   thread?: IncomingThread;
   messages?: ThreadMessage[];
+  removed_thread_ids?: string[];
   stage?: 'ws' | 'hydrated' | 'sync';
   unread_total: number;
 }

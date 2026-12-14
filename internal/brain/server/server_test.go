@@ -466,9 +466,10 @@ func TestMultiWorkspaceSlackRealtimeAndIncomingThreadsFeed(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 
-	// Verify UI WebSocket received real-time envelopes including thread_upsert.
+	// Verify UI WebSocket received initial "subscribed" handshake and live thread_upsert envelopes.
+	sawSubscribed := false
 	sawThreadUpsert := false
-	for i := 0; i < 12; i++ {
+	for i := 0; i < 14; i++ {
 		rCtx, rCancel := context.WithTimeout(wsCtx, 500*time.Millisecond)
 		_, data, rErr := uiWS.Read(rCtx)
 		rCancel()
@@ -476,13 +477,20 @@ func TestMultiWorkspaceSlackRealtimeAndIncomingThreadsFeed(t *testing.T) {
 			break
 		}
 		var env brainserver.BrainStreamEnvelope
-		if json.Unmarshal(data, &env) == nil && env.Kind == "thread_upsert" && env.Thread != nil {
-			sawThreadUpsert = true
-			break
+		if json.Unmarshal(data, &env) == nil {
+			if env.Kind == "subscribed" {
+				sawSubscribed = true
+			}
+			if env.Kind == "thread_upsert" && env.Thread != nil {
+				sawThreadUpsert = true
+			}
+			if sawSubscribed && sawThreadUpsert {
+				break
+			}
 		}
 	}
-	if !sawThreadUpsert {
-		t.Fatalf("expected UI WebSocket /ws/v1/brain/events to receive live thread_upsert envelope")
+	if !sawSubscribed || !sawThreadUpsert {
+		t.Fatalf("expected UI WebSocket /ws/v1/brain/events to receive subscribed (%v) and thread_upsert (%v)", sawSubscribed, sawThreadUpsert)
 	}
 
 	// Verify per-workspace filtering on GET /api/v1/brain/threads?profile=T_PROM.

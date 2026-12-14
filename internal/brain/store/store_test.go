@@ -325,4 +325,82 @@ func TestDMBackfillMergeAndThreadPagination(t *testing.T) {
 	if err != nil || len(escapedMatches) != 1 || escapedMatches[0].ID != liveDM.ID {
 		t.Fatalf("expected literal '100%%' search to match only liveDM, got %+v (err=%v)", escapedMatches, err)
 	}
+
+	// 5. Keyset cursor pagination must not skip or duplicate rows even when newer threads arrive mid-page.
+	curPage1, err := bs.ListThreadsCursor(ctx, brainstore.ThreadFilter{Limit: 1})
+	if err != nil || len(curPage1.Threads) != 1 || !curPage1.HasMore || curPage1.NextCursor == "" {
+		t.Fatalf("unexpected cursor page 1: %+v (err=%v)", curPage1, err)
+	}
+	// Insert a brand-new thread AFTER page 1 was fetched.
+	if _, _, _, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:        "T_CAPIM",
+		WorkspaceID:    "T_CAPIM",
+		WorkspaceName:  "Capim",
+		ChannelID:      "C_NEW",
+		ChannelName:    "announcements",
+		ChannelKind:    brainstore.ChannelKindPublic,
+		ThreadTS:       "1734499000.000100",
+		IsActualThread: true,
+		CaptureReason:  "followed_channel",
+		Messages: []brainstore.ThreadMessage{
+			{MessageTS: "1734499000.000100", AuthorID: "U_A", AuthorName: "Ana", RawText: "New arrival"},
+		},
+	}); err != nil {
+		t.Fatalf("insert new thread mid-pagination: %v", err)
+	}
+	curPage2, err := bs.ListThreadsCursor(ctx, brainstore.ThreadFilter{Limit: 1, Cursor: curPage1.NextCursor})
+	if err != nil || len(curPage2.Threads) != 1 || curPage2.Threads[0].ID != liveDM.ID {
+		t.Fatalf("expected keyset cursor page 2 to return liveDM without skipping, got %+v (err=%v)", curPage2, err)
+	}
+
+	// 6. Bridging two split DM fragments reports the deleted secondary thread ID in RemovedThreadIDs.
+	frag1, err := bs.UpsertThreadWithMessagesEx(ctx, brainstore.UpsertThreadInput{
+		Profile:       "T_PROM",
+		WorkspaceID:   "T_PROM",
+		WorkspaceName: "Prometeu",
+		ChannelID:     "D_BRIDGE",
+		ChannelName:   "DM: Bridge",
+		ChannelKind:   brainstore.ChannelKindDM,
+		ThreadTS:      "1734500000.000100",
+		Messages: []brainstore.ThreadMessage{
+			{MessageTS: "1734500000.000100", AuthorID: "U_1", AuthorName: "Leo", RawText: "Part 1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("frag1: %v", err)
+	}
+	frag2, err := bs.UpsertThreadWithMessagesEx(ctx, brainstore.UpsertThreadInput{
+		Profile:       "T_PROM",
+		WorkspaceID:   "T_PROM",
+		WorkspaceName: "Prometeu",
+		ChannelID:     "D_BRIDGE",
+		ChannelName:   "DM: Bridge",
+		ChannelKind:   brainstore.ChannelKindDM,
+		ThreadTS:      "1734502400.000100", // 40m later (>30m gap initially)
+		Messages: []brainstore.ThreadMessage{
+			{MessageTS: "1734502400.000100", AuthorID: "U_1", AuthorName: "Leo", RawText: "Part 3"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("frag2: %v", err)
+	}
+	bridged, err := bs.UpsertThreadWithMessagesEx(ctx, brainstore.UpsertThreadInput{
+		Profile:       "T_PROM",
+		WorkspaceID:   "T_PROM",
+		WorkspaceName: "Prometeu",
+		ChannelID:     "D_BRIDGE",
+		ChannelName:   "DM: Bridge",
+		ChannelKind:   brainstore.ChannelKindDM,
+		ThreadTS:      "1734501200.000100", // 20m between frag1 and frag2, bridging both!
+		MatchDMWindow: 30 * time.Minute,
+		Messages: []brainstore.ThreadMessage{
+			{MessageTS: "1734501200.000100", AuthorID: "U_1", AuthorName: "Leo", RawText: "Part 2"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("bridged: %v", err)
+	}
+	if bridged.Thread.ID != frag1.Thread.ID || len(bridged.RemovedThreadIDs) != 1 || bridged.RemovedThreadIDs[0] != frag2.Thread.ID {
+		t.Fatalf("expected frag2 (%s) in RemovedThreadIDs after merge into frag1 (%s), got %+v", frag2.Thread.ID, frag1.Thread.ID, bridged)
+	}
 }

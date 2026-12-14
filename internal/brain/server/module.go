@@ -74,18 +74,23 @@ func Attach(h *hub.Hub, cfg Config) (*Module, error) {
 		OnStatusChange: func() {
 			m.requestStatusBroadcast()
 		},
-		OnThreadUpsert: func(thread *brainstore.IncomingThread, messages []brainstore.ThreadMessage, stage string) {
+		OnThreadUpsert: func(thread *brainstore.IncomingThread, messages []brainstore.ThreadMessage, removedThreadIDs []string, stage string) {
 			if thread == nil {
 				return
 			}
 			cp := *thread
+			var removedCopy []string
+			if len(removedThreadIDs) > 0 {
+				removedCopy = append([]string(nil), removedThreadIDs...)
+			}
 			unread, _ := m.store.TotalUnreadCount(h.Context())
 			m.broker.Publish(BrainStreamEnvelope{
-				Kind:        "thread_upsert",
-				Thread:      &cp,
-				Messages:    messages,
-				Stage:       stage,
-				UnreadTotal: unread,
+				Kind:             "thread_upsert",
+				Thread:           &cp,
+				Messages:         messages,
+				RemovedThreadIDs: removedCopy,
+				Stage:            stage,
+				UnreadTotal:      unread,
 			})
 		},
 	})

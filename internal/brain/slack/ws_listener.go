@@ -804,7 +804,7 @@ func (w *workspaceWorker) handleMessageFrame(creds *BrowserWorkspaceCreds, raw [
 		matchWindow = dmGroupingWindow
 	}
 
-	th, allMsgs, _, uErr := w.manager.store.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+	uRes, uErr := w.manager.store.UpsertThreadWithMessagesEx(ctx, brainstore.UpsertThreadInput{
 		Profile:         w.profile,
 		WorkspaceID:     wsID,
 		WorkspaceName:   wsName,
@@ -826,6 +826,6 @@ func (w *workspaceWorker) handleMessageFrame(creds *BrowserWorkspaceCreds, raw [
 		return
 	}
 
-	w.manager.notifyThreadUpsert(th, allMsgs, "ws")
-	w.scheduleHydration(th.ID)
+	w.manager.notifyThreadUpsert(uRes.Thread, uRes.Messages, uRes.RemovedThreadIDs, "ws")
+	w.scheduleHydration(uRes.Thread.ID)
 }

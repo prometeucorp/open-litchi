@@ -8,13 +8,14 @@ import (
 
 // BrainStreamEnvelope is the JSON payload pushed over GET /ws/v1/brain/events.
 type BrainStreamEnvelope struct {
-	Kind        string                     `json:"kind"` // "slack_status" | "thread_upsert" | "threads_read" | "threads_cleared"
-	Profile     string                     `json:"profile,omitempty"`
-	Status      *SlackStatusResponse       `json:"status,omitempty"`
-	Thread      *brainstore.IncomingThread `json:"thread,omitempty"`
-	Messages    []brainstore.ThreadMessage `json:"messages,omitempty"`
-	Stage       string                     `json:"stage,omitempty"` // "ws" | "hydrated" | "sync"
-	UnreadTotal int                        `json:"unread_total"`
+	Kind             string                     `json:"kind"` // "subscribed" | "slack_status" | "thread_upsert" | "threads_read" | "threads_cleared"
+	Profile          string                     `json:"profile,omitempty"`
+	Status           *SlackStatusResponse       `json:"status,omitempty"`
+	Thread           *brainstore.IncomingThread `json:"thread,omitempty"`
+	Messages         []brainstore.ThreadMessage `json:"messages,omitempty"`
+	RemovedThreadIDs []string                   `json:"removed_thread_ids,omitempty"`
+	Stage            string                     `json:"stage,omitempty"` // "ws" | "hydrated" | "sync"
+	UnreadTotal      int                        `json:"unread_total"`
 }
 
 // BrainBroker provides non-blocking broadcast pub/sub for real-time Brain UI updates.

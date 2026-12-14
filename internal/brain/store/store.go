@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS brain_slack_threads (
 	permalink TEXT NOT NULL DEFAULT '',
 	first_seen_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	last_event_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	last_event_unix_ns INTEGER NOT NULL DEFAULT 0,
 	hydrated_at DATETIME,
 	UNIQUE(profile, channel_id, thread_ts)
 );
@@ -150,8 +151,85 @@ CREATE INDEX IF NOT EXISTS idx_brain_slack_messages_thread
 
 func (s *Store) migrate(ctx context.Context) error {
 	return s.base.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, brainSchemaSQL)
-		return err
+		if _, err := tx.ExecContext(ctx, brainSchemaSQL); err != nil {
+			return err
+		}
+
+		// Idempotently add last_event_unix_ns for databases created prior to keyset cursor support.
+		colRows, err := tx.QueryContext(ctx, `PRAGMA table_info(brain_slack_threads)`)
+		if err != nil {
+			return err
+		}
+		hasUnixNs := false
+		for colRows.Next() {
+			var (
+				cid       int
+				name      string
+				colType   string
+				notNull   int
+				dfltValue any
+				pk        int
+			)
+			if sErr := colRows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); sErr != nil {
+				_ = colRows.Close()
+				return sErr
+			}
+			if name == "last_event_unix_ns" {
+				hasUnixNs = true
+			}
+		}
+		_ = colRows.Close()
+
+		if !hasUnixNs {
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE brain_slack_threads ADD COLUMN last_event_unix_ns INTEGER NOT NULL DEFAULT 0`); err != nil {
+				return err
+			}
+		}
+
+		if _, err := tx.ExecContext(ctx, `
+			CREATE INDEX IF NOT EXISTS idx_brain_slack_threads_cursor
+				ON brain_slack_threads(last_event_unix_ns DESC, id DESC)
+		`); err != nil {
+			return err
+		}
+
+		// Backfill any rows with last_event_unix_ns = 0.
+		bfRows, err := tx.QueryContext(ctx, `
+			SELECT id, last_message_ts, thread_ts, last_event_at
+			FROM brain_slack_threads
+			WHERE last_event_unix_ns = 0
+		`)
+		if err != nil {
+			return err
+		}
+		type bfItem struct {
+			id string
+			ns int64
+		}
+		var toBackfill []bfItem
+		now := time.Now().UTC()
+		for bfRows.Next() {
+			var id, lastMsgTS, threadTS string
+			var lastEvRaw any
+			if sErr := bfRows.Scan(&id, &lastMsgTS, &threadTS, &lastEvRaw); sErr != nil {
+				_ = bfRows.Close()
+				return sErr
+			}
+			ts := strings.TrimSpace(lastMsgTS)
+			if ts == "" {
+				ts = strings.TrimSpace(threadTS)
+			}
+			t := SlackTSToTime(ts, l1store.ParseSQLiteTime(lastEvRaw, now))
+			toBackfill = append(toBackfill, bfItem{id: id, ns: t.UnixNano()})
+		}
+		_ = bfRows.Close()
+
+		for _, item := range toBackfill {
+			if _, err := tx.ExecContext(ctx, `UPDATE brain_slack_threads SET last_event_unix_ns = ? WHERE id = ?`, item.ns, item.id); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 

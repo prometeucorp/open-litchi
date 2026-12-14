@@ -18,6 +18,7 @@ import {
   Trash2,
   Users,
 } from 'lucide-react';
+import { APIError } from '../../shared/api/client';
 import {
   Badge,
   Button,
@@ -73,7 +74,13 @@ export interface BrainInboxViewProps {
   onLoadMore: () => void;
   onSelectThread: (threadId: string | null) => void;
   onOpenSlackSettings: () => void;
-  onThreadHydrated: (thread: IncomingThread, messages: ThreadMessage[]) => void;
+  onThreadLoaded: (thread: IncomingThread, messages: ThreadMessage[]) => void;
+  onThreadHydrated: (
+    thread: IncomingThread,
+    messages: ThreadMessage[],
+    removedThreadIds?: string[],
+  ) => void;
+  onThreadMissing: (threadId: string) => void;
   onThreadMarkedRead: (thread: IncomingThread, unreadTotal: number) => void;
   onAllMarkedRead: (scopeProfile: string | undefined, unreadTotal: number) => void;
   onThreadsCleared: (scopeProfile: string | undefined, unreadTotal: number) => void;
@@ -101,7 +108,9 @@ export function BrainInboxView({
   onLoadMore,
   onSelectThread,
   onOpenSlackSettings,
+  onThreadLoaded,
   onThreadHydrated,
+  onThreadMissing,
   onThreadMarkedRead,
   onAllMarkedRead,
   onThreadsCleared,
@@ -215,7 +224,7 @@ export function BrainInboxView({
       try {
         const res = await brainApi.getThread(selectedThreadId);
         if (cancelled) return;
-        onThreadHydrated(res.thread, res.messages || []);
+        onThreadLoaded(res.thread, res.messages || []);
         if (res.thread.unread_count > 0) {
           const readRes = await brainApi.markThreadRead(selectedThreadId);
           if (!cancelled) {
@@ -224,6 +233,10 @@ export function BrainInboxView({
         }
       } catch (err) {
         if (!cancelled) {
+          if (err instanceof APIError && err.status === 404) {
+            onThreadMissing(selectedThreadId);
+            return;
+          }
           setErrorBanner(err instanceof Error ? err.message : 'Failed to load thread messages.');
         }
       } finally {
@@ -261,12 +274,17 @@ export function BrainInboxView({
 
   const handleHydrateSelected = async () => {
     if (!selectedThread) return;
+    const targetId = selectedThread.id;
     setHydrating(true);
     setErrorBanner(null);
     try {
-      const res = await brainApi.hydrateThread(selectedThread.id);
-      onThreadHydrated(res.thread, res.messages || []);
+      const res = await brainApi.hydrateThread(targetId);
+      onThreadHydrated(res.thread, res.messages || [], res.removed_thread_ids);
     } catch (err) {
+      if (err instanceof APIError && err.status === 404) {
+        onThreadMissing(targetId);
+        return;
+      }
       setErrorBanner(err instanceof Error ? err.message : 'Failed to refresh thread via slackcli.');
     } finally {
       setHydrating(false);

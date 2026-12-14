@@ -765,22 +765,28 @@ func (m *Module) handleListThreads(w http.ResponseWriter, r *http.Request) {
 			offset = n
 		}
 	}
-	threads, hasMore, err := m.store.ListThreadsPage(r.Context(), brainstore.ThreadFilter{
+	pageRes, err := m.store.ListThreadsCursor(r.Context(), brainstore.ThreadFilter{
 		Profile:    q.Get("profile"),
 		Kind:       q.Get("kind"),
 		UnreadOnly: q.Get("unread_only") == "true",
 		Query:      q.Get("q"),
+		Cursor:     q.Get("cursor"),
 		Limit:      limit,
 		Offset:     offset,
 	})
+	if errors.Is(err, brainstore.ErrInvalidCursor) {
+		hub.WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	if err != nil {
 		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	unread, _ := m.store.TotalUnreadCount(r.Context())
 	hub.WriteJSON(w, http.StatusOK, map[string]any{
-		"threads":      threads,
-		"has_more":     hasMore,
+		"threads":      pageRes.Threads,
+		"has_more":     pageRes.HasMore,
+		"next_cursor":  pageRes.NextCursor,
 		"unread_total": unread,
 	})
 }
@@ -804,7 +810,7 @@ func (m *Module) handleGetThread(w http.ResponseWriter, r *http.Request) {
 
 func (m *Module) handleHydrateThread(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
-	th, msgs, err := m.slackMgr.HydrateThread(r.Context(), id)
+	res, err := m.slackMgr.HydrateThreadEx(r.Context(), id)
 	if errors.Is(err, l1store.ErrNotFound) {
 		hub.WriteJSONError(w, http.StatusNotFound, "thread not found")
 		return
@@ -813,10 +819,14 @@ func (m *Module) handleHydrateThread(w http.ResponseWriter, r *http.Request) {
 		hub.WriteJSONError(w, http.StatusBadGateway, brainslack.RedactSecrets(err.Error()))
 		return
 	}
-	hub.WriteJSON(w, http.StatusOK, map[string]any{
-		"thread":   th,
-		"messages": msgs,
-	})
+	resp := map[string]any{
+		"thread":   res.Thread,
+		"messages": res.Messages,
+	}
+	if len(res.RemovedThreadIDs) > 0 {
+		resp["removed_thread_ids"] = res.RemovedThreadIDs
+	}
+	hub.WriteJSON(w, http.StatusOK, resp)
 }
 
 func (m *Module) handleMarkThreadRead(w http.ResponseWriter, r *http.Request) {
@@ -923,6 +933,16 @@ func (m *Module) handleBrainEventsWS(w http.ResponseWriter, r *http.Request) {
 		wCtx, wCancel := context.WithTimeout(wsCtx, 10*time.Second)
 		defer wCancel()
 		return ws.Write(wCtx, websocket.MessageText, b)
+	}
+
+	// Always emit an immediate post-subscribe handshake frame BEFORE any fallible CLI status
+	// check so browser clients unconditionally resynchronize missed inbox threads on reconnect.
+	initialUnread, _ := m.store.TotalUnreadCount(wsCtx)
+	if err := writeEnvelope(BrainStreamEnvelope{
+		Kind:        "subscribed",
+		UnreadTotal: initialUnread,
+	}); err != nil {
+		return
 	}
 
 	if st, sErr := m.collectSlackStatus(wsCtx); sErr == nil {
