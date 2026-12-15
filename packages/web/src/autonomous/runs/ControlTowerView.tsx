@@ -278,11 +278,14 @@ export function ControlTowerView({
           } else if (envelope.kind === 'event' && envelope.event) {
             const incoming = envelope.event;
             if (incoming.seq > lastSeqRef.current) lastSeqRef.current = incoming.seq;
-            setEvents((prev) =>
-              prev.some((e) => e.seq === incoming.seq)
-                ? prev
-                : [...prev, incoming].sort((a, b) => a.seq - b.seq),
-            );
+            setEvents((prev) => {
+              if (prev.some((e) => e.seq === incoming.seq)) return prev;
+              const appended =
+                prev.length === 0 || incoming.seq > prev[prev.length - 1].seq
+                  ? [...prev, incoming]
+                  : [...prev, incoming].sort((a, b) => a.seq - b.seq);
+              return appended.length > 4000 ? appended.slice(-4000) : appended;
+            });
           } else if (envelope.kind === 'artifact' && envelope.artifact) {
             const incoming = envelope.artifact;
             setArtifacts((prev) => {

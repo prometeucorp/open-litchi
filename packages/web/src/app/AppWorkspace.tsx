@@ -121,8 +121,21 @@ export function AppWorkspace({
   }, [previewReturnTo, capabilitiesLoaded, serverInfo, authRequired]);
 
   useEffect(() => {
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(timer);
+    const tick = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      setNowMs(Date.now());
+    };
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        setNowMs(Date.now());
+      }
+    };
+    const timer = window.setInterval(tick, 1000);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, []);
 
   // Clear L2 slot contributions & guard /autonomous/* routes whenever autonomous mode is off
@@ -274,6 +287,17 @@ export function AppWorkspace({
     },
     [navigate],
   );
+
+  const handleNavigateEnvironmentOnly = useCallback(
+    (envId: string) => {
+      navigate({ space: 'hub', section: 'environments', envId });
+    },
+    [navigate],
+  );
+
+  const handleOpenMobileRail = useCallback(() => {
+    setMobileMenuOpen(true);
+  }, []);
 
   const handleNavigateBrainThread = useCallback(
     (threadId: string | null) => {
@@ -493,13 +517,13 @@ export function AppWorkspace({
             environments={hub.environments}
             callbacks={autonomousCallbacks}
             onNavigateRun={handleNavigateRun}
-            onNavigateEnvironment={(envId) => handleNavigateEnvironment(envId)}
+            onNavigateEnvironment={handleNavigateEnvironmentOnly}
             onOpenConnectEnvironment={handleOpenConnect}
             onUpsertEnvironment={hub.upsertEnvironment}
             onHibernateEnvironment={handleHibernate}
             onResumeEnvironment={handleResume}
             onRefreshHub={hub.refreshHub}
-            onOpenMobileRail={() => setMobileMenuOpen(true)}
+            onOpenMobileRail={handleOpenMobileRail}
             onApiError={handleL2ApiError}
           />
         </Suspense>

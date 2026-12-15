@@ -172,6 +172,7 @@ export interface IncomingThread {
   permalink: string;
   first_seen_at: string;
   last_event_at: string;
+  cursor?: string;
   hydrated_at?: string;
 }
 

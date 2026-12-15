@@ -44,6 +44,11 @@ export interface HubContextValue {
 
 const HubContext = createContext<HubContextValue | null>(null);
 
+function replaceListIfChanged<T>(prev: T[], next: T[]): T[] {
+  if (prev.length !== next.length) return next;
+  return JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
+}
+
 export interface HubProviderProps {
   authRequired: boolean;
   authRevision: number;
@@ -81,9 +86,12 @@ export function HubProvider({
           hubApi.listProjects(),
           hubApi.listEnvironments(),
         ]);
-        setNodes(Array.isArray(nodeList) ? nodeList : []);
-        setProjects(Array.isArray(projList) ? projList : []);
-        setEnvironments(Array.isArray(envList) ? envList : []);
+        const safeNodes = Array.isArray(nodeList) ? nodeList : [];
+        const safeProjects = Array.isArray(projList) ? projList : [];
+        const safeEnvs = Array.isArray(envList) ? envList : [];
+        setNodes((prev) => replaceListIfChanged(prev, safeNodes));
+        setProjects((prev) => replaceListIfChanged(prev, safeProjects));
+        setEnvironments((prev) => replaceListIfChanged(prev, safeEnvs));
       } catch (err) {
         onApiError(err, silent);
       } finally {
@@ -97,7 +105,8 @@ export function HubProvider({
     async (silent = true) => {
       try {
         const secList = await hubApi.listSecrets();
-        setSecrets(Array.isArray(secList) ? secList : []);
+        const safeSecrets = Array.isArray(secList) ? secList : [];
+        setSecrets((prev) => replaceListIfChanged(prev, safeSecrets));
       } catch (err) {
         onApiError(err, silent);
       }
@@ -110,9 +119,19 @@ export function HubProvider({
     void refreshHub(false);
     void refreshSecrets(true);
     const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       void refreshHub(true);
     }, 4000);
-    return () => window.clearInterval(timer);
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        void refreshHub(true);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [authRequired, authRevision, refreshHub, refreshSecrets]);
 
   const createEnvironment = useCallback(

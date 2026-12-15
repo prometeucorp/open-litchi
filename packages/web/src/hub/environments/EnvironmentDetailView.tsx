@@ -193,7 +193,7 @@ export function EnvironmentDetailView({
         for (const item of list) {
           if (item.seq > lastSeqRef.current) lastSeqRef.current = item.seq;
         }
-        setEvents(list);
+        setEvents(list.length > 2000 ? list.slice(-2000) : list);
       })
       .catch(() => undefined);
 
@@ -245,11 +245,14 @@ export function EnvironmentDetailView({
           } else if (envelope.kind === 'event' && envelope.event) {
             const ev = envelope.event;
             if (ev.seq > lastSeqRef.current) lastSeqRef.current = ev.seq;
-            setEvents((prev) =>
-              prev.some((x) => x.seq === ev.seq)
-                ? prev
-                : [...prev, ev].sort((a, b) => a.seq - b.seq),
-            );
+            setEvents((prev) => {
+              if (prev.some((x) => x.seq === ev.seq)) return prev;
+              const appended =
+                prev.length === 0 || ev.seq > prev[prev.length - 1].seq
+                  ? [...prev, ev]
+                  : [...prev, ev].sort((a, b) => a.seq - b.seq);
+              return appended.length > 2000 ? appended.slice(-2000) : appended;
+            });
           } else if (envelope.kind === 'log') {
             const ev: EnvironmentEvent = envelope.event ?? {
               id: Date.now(),
@@ -260,11 +263,14 @@ export function EnvironmentDetailView({
               created_at: envelope.log?.created_at ?? new Date().toISOString(),
             };
             if (ev.seq > lastSeqRef.current) lastSeqRef.current = ev.seq;
-            setEvents((prev) =>
-              prev.some((x) => x.seq === ev.seq)
-                ? prev
-                : [...prev, ev].sort((a, b) => a.seq - b.seq),
-            );
+            setEvents((prev) => {
+              if (prev.some((x) => x.seq === ev.seq)) return prev;
+              const appended =
+                prev.length === 0 || ev.seq > prev[prev.length - 1].seq
+                  ? [...prev, ev]
+                  : [...prev, ev].sort((a, b) => a.seq - b.seq);
+              return appended.length > 2000 ? appended.slice(-2000) : appended;
+            });
           }
         } catch {
           // Ignore malformed WS frame
@@ -317,7 +323,7 @@ export function EnvironmentDetailView({
     if (normalizedTab === 'logs') {
       logEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [logLines.length, normalizedTab]);
+  }, [logLines, normalizedTab]);
 
   const project = useMemo(
     () => (env?.project_id ? projects.find((p) => p.id === env.project_id) ?? null : null),
