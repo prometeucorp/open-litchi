@@ -97,7 +97,7 @@ func TestWorkspacesChannelsAndThreadDeduplication(t *testing.T) {
 	}
 
 	// 3. Upsert incoming thread + backfill earlier parent via hydration without duplicating messages.
-	th, msgs, added, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+	uRes1, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
 		Profile:         "T_CAPIM",
 		WorkspaceID:     "T_CAPIM",
 		WorkspaceName:   "Capim",
@@ -123,12 +123,13 @@ func TestWorkspacesChannelsAndThreadDeduplication(t *testing.T) {
 	if err != nil {
 		t.Fatalf("initial upsert thread: %v", err)
 	}
+	th, msgs, added := uRes1.Thread, uRes1.Messages, uRes1.AddedCount
 	if added != 1 || th.UnreadCount != 1 || len(msgs) != 1 {
 		t.Fatalf("unexpected initial thread state: added=%d unread=%d msgs=%d", added, th.UnreadCount, len(msgs))
 	}
 
 	// Hydrate parent + existing reply: should sort chronologically and NOT double-increment unread.
-	th2, msgs2, _, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+	uRes2, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
 		Profile:         "T_CAPIM",
 		WorkspaceID:     "T_CAPIM",
 		WorkspaceName:   "Capim",
@@ -164,6 +165,7 @@ func TestWorkspacesChannelsAndThreadDeduplication(t *testing.T) {
 	if err != nil {
 		t.Fatalf("hydrated upsert thread: %v", err)
 	}
+	th2, msgs2 := uRes2.Thread, uRes2.Messages
 	if th2.ID != th.ID || th2.MessageCount != 2 || th2.UnreadCount != 1 || th2.HydratedAt == nil {
 		t.Fatalf("unexpected hydrated thread summary: %+v", th2)
 	}
@@ -172,7 +174,7 @@ func TestWorkspacesChannelsAndThreadDeduplication(t *testing.T) {
 	}
 
 	// 4. DM 30-minute conversation window lookup.
-	_, _, _, err = bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+	_, err = bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
 		Profile:         "T_PROM",
 		WorkspaceID:     "T_PROM",
 		WorkspaceName:   "Prometeu",
@@ -212,7 +214,7 @@ func TestDMBackfillMergeAndThreadPagination(t *testing.T) {
 	bs := openTestBrainStore(t)
 
 	// 1. Live listening starts mid-conversation and captures message #2.
-	liveDM, _, _, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+	liveRes, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
 		Profile:         "T_CAPIM",
 		WorkspaceID:     "T_CAPIM",
 		WorkspaceName:   "Capim",
@@ -238,10 +240,11 @@ func TestDMBackfillMergeAndThreadPagination(t *testing.T) {
 	if err != nil {
 		t.Fatalf("live DM insert: %v", err)
 	}
+	liveDM := liveRes.Thread
 
 	// 2. Backfill pulls message #1 (2 minutes earlier) + message #2 with ThreadTS = message #1.
 	// MatchDMWindow must merge into liveDM instead of creating a duplicate card!
-	mergedDM, msgs, _, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+	mergedRes, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
 		Profile:         "T_CAPIM",
 		WorkspaceID:     "T_CAPIM",
 		WorkspaceName:   "Capim",
@@ -276,12 +279,13 @@ func TestDMBackfillMergeAndThreadPagination(t *testing.T) {
 	if err != nil {
 		t.Fatalf("backfill DM merge: %v", err)
 	}
+	mergedDM, msgs := mergedRes.Thread, mergedRes.Messages
 	if mergedDM.ID != liveDM.ID || len(msgs) != 2 || mergedDM.UnreadCount != 1 {
 		t.Fatalf("expected backfill to merge into single DM card (id=%s->%s, msgs=%d, unread=%d)", liveDM.ID, mergedDM.ID, len(msgs), mergedDM.UnreadCount)
 	}
 
 	// 3. Separate DM conversation 2 hours later must create a distinct card.
-	laterDM, _, _, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+	laterRes, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
 		Profile:         "T_CAPIM",
 		WorkspaceID:     "T_CAPIM",
 		WorkspaceName:   "Capim",
@@ -307,6 +311,7 @@ func TestDMBackfillMergeAndThreadPagination(t *testing.T) {
 	if err != nil {
 		t.Fatalf("later DM insert: %v", err)
 	}
+	laterDM := laterRes.Thread
 	if laterDM.ID == liveDM.ID {
 		t.Fatalf("expected separate DM 2h later to create a distinct thread card")
 	}
@@ -332,7 +337,7 @@ func TestDMBackfillMergeAndThreadPagination(t *testing.T) {
 		t.Fatalf("unexpected cursor page 1: %+v (err=%v)", curPage1, err)
 	}
 	// Insert a brand-new thread AFTER page 1 was fetched.
-	if _, _, _, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+	if _, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
 		Profile:        "T_CAPIM",
 		WorkspaceID:    "T_CAPIM",
 		WorkspaceName:  "Capim",
@@ -354,7 +359,7 @@ func TestDMBackfillMergeAndThreadPagination(t *testing.T) {
 	}
 
 	// 6. Bridging two split DM fragments reports the deleted secondary thread ID in RemovedThreadIDs.
-	frag1, err := bs.UpsertThreadWithMessagesEx(ctx, brainstore.UpsertThreadInput{
+	frag1, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
 		Profile:       "T_PROM",
 		WorkspaceID:   "T_PROM",
 		WorkspaceName: "Prometeu",
@@ -369,7 +374,7 @@ func TestDMBackfillMergeAndThreadPagination(t *testing.T) {
 	if err != nil {
 		t.Fatalf("frag1: %v", err)
 	}
-	frag2, err := bs.UpsertThreadWithMessagesEx(ctx, brainstore.UpsertThreadInput{
+	frag2, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
 		Profile:       "T_PROM",
 		WorkspaceID:   "T_PROM",
 		WorkspaceName: "Prometeu",
@@ -384,7 +389,7 @@ func TestDMBackfillMergeAndThreadPagination(t *testing.T) {
 	if err != nil {
 		t.Fatalf("frag2: %v", err)
 	}
-	bridged, err := bs.UpsertThreadWithMessagesEx(ctx, brainstore.UpsertThreadInput{
+	bridged, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
 		Profile:       "T_PROM",
 		WorkspaceID:   "T_PROM",
 		WorkspaceName: "Prometeu",

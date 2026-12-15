@@ -334,7 +334,7 @@ func (m *Manager) HydrateThreadEx(ctx context.Context, threadID string) (*brains
 
 	if len(converted) == 0 {
 		// Still mark hydrated so UI knows hydration settled cleanly.
-		uRes, uErr := m.store.UpsertThreadWithMessagesEx(ctx, brainstore.UpsertThreadInput{
+		uRes, uErr := m.store.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
 			Profile:        th.Profile,
 			WorkspaceID:    th.WorkspaceID,
 			WorkspaceName:  th.WorkspaceName,
@@ -357,7 +357,7 @@ func (m *Manager) HydrateThreadEx(ctx context.Context, threadID string) (*brains
 		return uRes, nil
 	}
 
-	uRes, err := m.store.UpsertThreadWithMessagesEx(ctx, brainstore.UpsertThreadInput{
+	uRes, err := m.store.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
 		Profile:         th.Profile,
 		WorkspaceID:     th.WorkspaceID,
 		WorkspaceName:   th.WorkspaceName,
@@ -579,7 +579,7 @@ func (m *Manager) syncChannelRecent(ctx context.Context, ws brainstore.Workspace
 				}
 				tMsgs = append(tMsgs, m.rawToThreadMessage(ws.Profile, ch.ChannelID, rm, selfUID, "sync", userLookup))
 			}
-			uRes, uErr := m.store.UpsertThreadWithMessagesEx(ctx, brainstore.UpsertThreadInput{
+			uRes, uErr := m.store.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
 				Profile:        ws.Profile,
 				WorkspaceID:    wsID,
 				WorkspaceName:  wsName,
@@ -639,7 +639,7 @@ func (m *Manager) syncChannelRecent(ctx context.Context, ws brainstore.Workspace
 			reason = "mention"
 		}
 		lastTS := tMsgs[len(tMsgs)-1].MessageTS
-		uRes, uErr := m.store.UpsertThreadWithMessagesEx(ctx, brainstore.UpsertThreadInput{
+		uRes, uErr := m.store.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
 			Profile:        ws.Profile,
 			WorkspaceID:    wsID,
 			WorkspaceName:  wsName,

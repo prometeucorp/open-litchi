@@ -804,7 +804,7 @@ func (w *workspaceWorker) handleMessageFrame(creds *BrowserWorkspaceCreds, raw [
 		matchWindow = dmGroupingWindow
 	}
 
-	uRes, uErr := w.manager.store.UpsertThreadWithMessagesEx(ctx, brainstore.UpsertThreadInput{
+	uRes, uErr := w.manager.store.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
 		Profile:         w.profile,
 		WorkspaceID:     wsID,
 		WorkspaceName:   wsName,

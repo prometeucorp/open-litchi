@@ -323,18 +323,9 @@ func (s *Store) HasTrackedThread(ctx context.Context, profile, channelID, thread
 }
 
 // UpsertThreadWithMessages atomically inserts or updates an IncomingThread and merges
-// its messages (deduplicated by message_ts), recomputing summary fields cleanly.
-func (s *Store) UpsertThreadWithMessages(ctx context.Context, in UpsertThreadInput) (*IncomingThread, []ThreadMessage, int, error) {
-	res, err := s.UpsertThreadWithMessagesEx(ctx, in)
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	return res.Thread, res.Messages, res.AddedCount, nil
-}
-
-// UpsertThreadWithMessagesEx performs the same atomic upsert as UpsertThreadWithMessages
-// and additionally returns RemovedThreadIDs when secondary DM fragments were merged.
-func (s *Store) UpsertThreadWithMessagesEx(ctx context.Context, in UpsertThreadInput) (*UpsertThreadResult, error) {
+// its messages (deduplicated by message_ts), recomputing summary fields and reporting
+// any secondary DM fragment IDs removed during a conversation merge.
+func (s *Store) UpsertThreadWithMessages(ctx context.Context, in UpsertThreadInput) (*UpsertThreadResult, error) {
 	profile := strings.TrimSpace(in.Profile)
 	channelID := strings.TrimSpace(in.ChannelID)
 	threadTS := strings.TrimSpace(in.ThreadTS)

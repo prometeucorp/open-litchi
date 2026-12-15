@@ -58,6 +58,8 @@ export interface BrainInboxViewProps {
   threads: IncomingThread[];
   selectedThreadSnapshot: IncomingThread | null;
   messagesByThreadId: Record<string, ThreadMessage[]>;
+  serverConfirmedIds: Record<string, boolean>;
+  debouncedQuery: string;
   selectedThreadId: string | null;
   unreadTotal: number;
   loadingThreads: boolean;
@@ -92,6 +94,8 @@ export function BrainInboxView({
   threads,
   selectedThreadSnapshot,
   messagesByThreadId,
+  serverConfirmedIds,
+  debouncedQuery,
   selectedThreadId,
   unreadTotal,
   loadingThreads,
@@ -160,10 +164,12 @@ export function BrainInboxView({
     return Array.from(map.values());
   }, [workspaces, threads]);
 
-  // Apply immediate client-side filtering on top of the server-filtered page so typing in
-  // search filters instantaneously while the 220ms debounced server query resolves
+  // Filter loaded rows using the same rules as the server: server-confirmed matches for the
+  // active debounced query (including earlier-message hits) are preserved, and cached message
+  // transcripts are also searched alongside thread labels.
   const filteredThreads = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    const queryMatchesSynced = searchQuery.trim() === debouncedQuery.trim();
     return threads.filter((th) => {
       if (workspaceFilter !== 'all' && th.profile !== workspaceFilter) {
         return false;
@@ -189,14 +195,39 @@ export function BrainInboxView({
         return false;
       }
       if (q) {
+        if (queryMatchesSynced && serverConfirmedIds[th.id]) {
+          return true;
+        }
         const hay = `${th.channel_name} ${th.workspace_name} ${th.last_author_name} ${
           th.preview_text
         } ${(th.participant_names || []).join(' ')}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+        if (hay.includes(q)) return true;
+        const msgs = messagesByThreadId[th.id];
+        if (msgs && msgs.length > 0) {
+          return msgs.some((m) =>
+            `${m.author_name} ${m.rendered_text} ${m.raw_text}`
+              .toLowerCase()
+              .includes(q),
+          );
+        }
+        // While waiting for the 220ms debounced server search to inspect unhydrated message
+        // history in SQLite, keep already-loaded rows visible until the server responds.
+        if (!queryMatchesSynced) {
+          return true;
+        }
+        return false;
       }
       return true;
     });
-  }, [threads, workspaceFilter, kindFilter, searchQuery]);
+  }, [
+    threads,
+    workspaceFilter,
+    kindFilter,
+    searchQuery,
+    debouncedQuery,
+    serverConfirmedIds,
+    messagesByThreadId,
+  ]);
 
   const selectedThread = useMemo(() => {
     if (!selectedThreadId) return null;
@@ -638,6 +669,15 @@ export function BrainInboxView({
                         onClick={() => void handleFetchRecent()}
                       >
                         Fetch Recent Threads
+                      </Button>
+                    ) : hasMore ? (
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        loading={loadingMore}
+                        onClick={onLoadMore}
+                      >
+                        Load older threads
                       </Button>
                     ) : undefined
                   }

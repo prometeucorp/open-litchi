@@ -64,9 +64,9 @@ function deduplicateAndSortThreads(list: IncomingThread[]): IncomingThread[] {
   return sortThreadsDesc(Array.from(byId.values()));
 }
 
-export function threadMatchesFilter(
+export function threadMatchesScopeAndKind(
   th: IncomingThread,
-  filters: ActiveThreadFilters,
+  filters: Pick<ActiveThreadFilters, 'workspaceFilter' | 'kindFilter'>,
 ): boolean {
   if (filters.workspaceFilter !== 'all' && th.profile !== filters.workspaceFilter) {
     return false;
@@ -95,14 +95,29 @@ export function threadMatchesFilter(
   ) {
     return false;
   }
-  const q = filters.query.trim().toLowerCase();
-  if (q) {
-    const hay = `${th.channel_name} ${th.workspace_name} ${th.last_author_name} ${
-      th.preview_text
-    } ${(th.participant_names || []).join(' ')}`.toLowerCase();
-    if (!hay.includes(q)) return false;
-  }
   return true;
+}
+
+export function threadMatchesQuery(
+  th: IncomingThread,
+  rawQuery: string,
+  knownMessages?: ThreadMessage[],
+  serverConfirmed?: boolean,
+): boolean {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return true;
+  if (serverConfirmed) return true;
+  const headerHay = `${th.channel_name} ${th.workspace_name} ${th.last_author_name} ${
+    th.preview_text
+  } ${(th.participant_names || []).join(' ')}`.toLowerCase();
+  if (headerHay.includes(q)) return true;
+  if (knownMessages && knownMessages.length > 0) {
+    for (const m of knownMessages) {
+      const msgHay = `${m.author_name} ${m.rendered_text} ${m.raw_text}`.toLowerCase();
+      if (msgHay.includes(q)) return true;
+    }
+  }
+  return false;
 }
 
 function buildServerQueryParams(
@@ -154,6 +169,7 @@ export function BrainModule({
   const [messagesByThreadId, setMessagesByThreadId] = useState<Record<string, ThreadMessage[]>>(
     {},
   );
+  const [serverConfirmedIds, setServerConfirmedIds] = useState<Record<string, boolean>>({});
   const [unreadTotal, setUnreadTotal] = useState(0);
 
   // Debounce text search for server queries while clearing immediately when emptied
@@ -191,6 +207,10 @@ export function BrainModule({
   activeSectionRef.current = activeSection;
   const activeFiltersRef = useRef<ActiveThreadFilters>(activeServerFilters);
   activeFiltersRef.current = activeServerFilters;
+  const messagesByThreadIdRef = useRef(messagesByThreadId);
+  messagesByThreadIdRef.current = messagesByThreadId;
+  const serverConfirmedIdsRef = useRef(serverConfirmedIds);
+  serverConfirmedIdsRef.current = serverConfirmedIds;
   const nextCursorRef = useRef<string | null>(nextCursor);
   nextCursorRef.current = nextCursor;
   const loadedPageCountRef = useRef(1);
@@ -238,6 +258,17 @@ export function BrainModule({
       }
 
       setThreads((prev) => prev.filter((t) => !removedSet.has(t.id)));
+      setServerConfirmedIds((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of removedSet) {
+          if (id in next) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
       setMessagesByThreadId((prev) => {
         let changed = false;
         const next = { ...prev };
@@ -253,12 +284,16 @@ export function BrainModule({
       const curOpen = selectedThreadIdRef.current;
       if (curOpen && removedSet.has(curOpen)) {
         if (redirectTo) {
+          selectedThreadIdRef.current = redirectTo.id;
           setSelectedThreadSnapshot(redirectTo);
           onNavigateThreadRef.current(redirectTo.id);
         } else {
+          selectedThreadIdRef.current = null;
           setSelectedThreadSnapshot(null);
           onNavigateThreadRef.current(null);
         }
+      } else if (selectedSnapshotRef.current && removedSet.has(selectedSnapshotRef.current.id)) {
+        setSelectedThreadSnapshot(redirectTo ?? null);
       }
     },
     [],
@@ -287,7 +322,12 @@ export function BrainModule({
       }
 
       setThreads((prev) => {
-        const matches = threadMatchesFilter(incoming, activeFiltersRef.current);
+        const filters = activeFiltersRef.current;
+        const knownMsgs = incomingMsgs ?? messagesByThreadIdRef.current[incoming.id];
+        const isConfirmed = Boolean(serverConfirmedIdsRef.current[incoming.id]);
+        const matches =
+          threadMatchesScopeAndKind(incoming, filters) &&
+          threadMatchesQuery(incoming, filters.query, knownMsgs, isConfirmed);
         const idx = prev.findIndex((t) => t.id === incoming.id);
         if (!matches) {
           if (idx === -1) return prev;
@@ -400,6 +440,15 @@ export function BrainModule({
 
         if (seq !== fetchSeqRef.current) return;
 
+        // Server rows in `accumulated` are already matched against SQLite's full message history
+        // for `filters.query`; preserve their confirmed IDs so earlier-message hits never vanish.
+        const confirmedMap: Record<string, boolean> = {};
+        for (const srvRow of accumulated) {
+          if (!overlay.removed.has(srvRow.id)) {
+            confirmedMap[srvRow.id] = true;
+          }
+        }
+
         // Reconcile any live WebSocket events that arrived while HTTP pagination was in flight.
         let merged = accumulated.filter((t) => !overlay.removed.has(t.id));
         if (overlay.markAllReadScopes.size > 0) {
@@ -412,13 +461,24 @@ export function BrainModule({
           });
         }
         for (const liveThread of overlay.upserted.values()) {
-          merged.push(liveThread);
+          const knownMsgs = messagesByThreadIdRef.current[liveThread.id];
+          if (
+            threadMatchesQuery(
+              liveThread,
+              filters.query,
+              knownMsgs,
+              Boolean(confirmedMap[liveThread.id]),
+            )
+          ) {
+            merged.push(liveThread);
+          }
         }
         merged = deduplicateAndSortThreads(merged).filter((t) =>
-          threadMatchesFilter(t, filters),
+          threadMatchesScopeAndKind(t, filters),
         );
 
         loadedPageCountRef.current = Math.max(1, pagesFetched);
+        setServerConfirmedIds(confirmedMap);
         setThreads(merged);
         setHasMore(more);
         setNextCursor(cursor);
@@ -456,6 +516,15 @@ export function BrainModule({
       const page = Array.isArray(res.threads) ? res.threads : [];
       const more = Boolean(res.has_more) && Boolean(res.next_cursor);
       loadedPageCountRef.current += 1;
+      if (page.length > 0) {
+        setServerConfirmedIds((prev) => {
+          const next = { ...prev };
+          for (const row of page) {
+            next[row.id] = true;
+          }
+          return next;
+        });
+      }
       setThreads((prev) => deduplicateAndSortThreads([...prev, ...page]));
       setHasMore(more);
       setNextCursor(more ? res.next_cursor ?? null : null);
@@ -693,6 +762,8 @@ export function BrainModule({
       threads={threads}
       selectedThreadSnapshot={selectedThreadSnapshot}
       messagesByThreadId={messagesByThreadId}
+      serverConfirmedIds={serverConfirmedIds}
+      debouncedQuery={debouncedQuery}
       selectedThreadId={selectedThreadId}
       unreadTotal={unreadTotal}
       loadingThreads={loadingThreads}
