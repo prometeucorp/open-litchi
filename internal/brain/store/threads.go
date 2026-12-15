@@ -1,0 +1,1088 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+	l1store "github.com/prometeucorp/open-litchi/internal/store"
+)
+
+// ErrInvalidCursor is returned when a pagination cursor cannot be parsed.
+var ErrInvalidCursor = errors.New("invalid thread pagination cursor")
+
+// SlackFileMeta stores lightweight metadata for files attached to a Slack message.
+type SlackFileMeta struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Title     string `json:"title,omitempty"`
+	MimeType  string `json:"mimetype,omitempty"`
+	FileType  string `json:"filetype,omitempty"`
+	Size      int64  `json:"size,omitempty"`
+	Permalink string `json:"permalink,omitempty"`
+	Preview   string `json:"preview,omitempty"`
+}
+
+// SlackAttachmentMeta stores unfurl / shared-message summaries on a Slack message.
+type SlackAttachmentMeta struct {
+	AuthorName      string `json:"author_name,omitempty"`
+	Title           string `json:"title,omitempty"`
+	Text            string `json:"text,omitempty"`
+	FromURL         string `json:"from_url,omitempty"`
+	ChannelName     string `json:"channel_name,omitempty"`
+	IsSharedMessage bool   `json:"is_shared_message,omitempty"`
+}
+
+// SlackReaction stores an emoji reaction summary on a Slack message.
+type SlackReaction struct {
+	Name  string `json:"name"`
+	Count int    `json:"count"`
+}
+
+// IncomingThread represents a Slack thread or DM conversation observed by Brain Core.
+type IncomingThread struct {
+	ID               string     `json:"id"`
+	Profile          string     `json:"profile"`
+	WorkspaceID      string     `json:"workspace_id"`
+	WorkspaceName    string     `json:"workspace_name"`
+	ChannelID        string     `json:"channel_id"`
+	ChannelName      string     `json:"channel_name"`
+	ChannelKind      string     `json:"channel_kind"`
+	ThreadTS         string     `json:"thread_ts"`
+	IsActualThread   bool       `json:"is_actual_thread"`
+	CaptureReason    string     `json:"capture_reason"`
+	MentionsSelf     bool       `json:"mentions_self"`
+	ParticipantNames []string   `json:"participant_names"`
+	LastAuthorID     string     `json:"last_author_id"`
+	LastAuthorName   string     `json:"last_author_name"`
+	FirstMessageTS   string     `json:"first_message_ts"`
+	LastMessageTS    string     `json:"last_message_ts"`
+	PreviewText      string     `json:"preview_text"`
+	MessageCount     int        `json:"message_count"`
+	UnreadCount      int        `json:"unread_count"`
+	Permalink        string     `json:"permalink"`
+	FirstSeenAt      time.Time  `json:"first_seen_at"`
+	LastEventAt      time.Time  `json:"last_event_at"`
+	LastEventUnixNs  int64      `json:"-"`
+	HydratedAt       *time.Time `json:"hydrated_at,omitempty"`
+}
+
+// ThreadMessage represents one chronological message bubble inside an IncomingThread.
+type ThreadMessage struct {
+	ID           int64                 `json:"id"`
+	ThreadID     string                `json:"thread_id"`
+	Profile      string                `json:"profile"`
+	ChannelID    string                `json:"channel_id"`
+	MessageTS    string                `json:"message_ts"`
+	ThreadTS     string                `json:"thread_ts"`
+	AuthorID     string                `json:"author_id"`
+	AuthorName   string                `json:"author_name"`
+	IsSelf       bool                  `json:"is_self"`
+	IsBot        bool                  `json:"is_bot"`
+	RawText      string                `json:"raw_text"`
+	RenderedText string                `json:"rendered_text"`
+	Files        []SlackFileMeta       `json:"files"`
+	Attachments  []SlackAttachmentMeta `json:"attachments"`
+	Reactions    []SlackReaction       `json:"reactions"`
+	Source       string                `json:"source"`
+	MessageTime  time.Time             `json:"message_time"`
+	CreatedAt    time.Time             `json:"created_at"`
+}
+
+// UpsertThreadInput carries a thread header and one or more messages to merge atomically.
+type UpsertThreadInput struct {
+	Profile         string
+	WorkspaceID     string
+	WorkspaceName   string
+	ChannelID       string
+	ChannelName     string
+	ChannelKind     string
+	ThreadTS        string
+	IsActualThread  bool
+	CaptureReason   string
+	MentionsSelf    bool
+	Permalink       string
+	MarkHydrated    bool
+	IncrementUnread bool
+	// MatchDMWindow, when > 0 for an unthreaded DM conversation (!IsActualThread),
+	// matches and merges into any existing unthreaded DM conversation in
+	// (Profile, ChannelID) that shares a message_ts or overlaps within this window,
+	// preventing duplicate DM cards when backfilling or hydrating mid-conversation.
+	MatchDMWindow time.Duration
+	Messages      []ThreadMessage
+}
+
+// UpsertThreadResult reports the surviving thread, full message list, any secondary
+// DM fragment thread IDs deleted during a merge, and newly added non-self message count.
+type UpsertThreadResult struct {
+	Thread           *IncomingThread
+	Messages         []ThreadMessage
+	RemovedThreadIDs []string
+	AddedCount       int
+}
+
+// ThreadFilter filters ListThreads queries.
+type ThreadFilter struct {
+	Profile    string
+	Kind       string // "" | "all" | "channel" | "dm" | "mentions"
+	UnreadOnly bool
+	Query      string
+	Cursor     string // "<last_event_unix_ns>:<thread_id>" keyset cursor
+	Limit      int
+	Offset     int
+}
+
+// ThreadPageResult holds one page of threads along with keyset pagination metadata.
+type ThreadPageResult struct {
+	Threads    []IncomingThread
+	HasMore    bool
+	NextCursor string
+}
+
+const threadSelectCols = `
+	id, profile, workspace_id, workspace_name, channel_id, channel_name, channel_kind,
+	thread_ts, is_actual_thread, capture_reason, mentions_self, participant_names_json,
+	last_author_id, last_author_name, first_message_ts, last_message_ts,
+	preview_text, message_count, unread_count, permalink,
+	first_seen_at, last_event_at, last_event_unix_ns, hydrated_at
+`
+
+func scanThread(scanner interface{ Scan(dest ...any) error }) (*IncomingThread, error) {
+	var t IncomingThread
+	var isActual, mentionsSelf int
+	var participantsJSON string
+	var firstSeenRaw, lastEventRaw, hydratedRaw any
+	if err := scanner.Scan(
+		&t.ID,
+		&t.Profile,
+		&t.WorkspaceID,
+		&t.WorkspaceName,
+		&t.ChannelID,
+		&t.ChannelName,
+		&t.ChannelKind,
+		&t.ThreadTS,
+		&isActual,
+		&t.CaptureReason,
+		&mentionsSelf,
+		&participantsJSON,
+		&t.LastAuthorID,
+		&t.LastAuthorName,
+		&t.FirstMessageTS,
+		&t.LastMessageTS,
+		&t.PreviewText,
+		&t.MessageCount,
+		&t.UnreadCount,
+		&t.Permalink,
+		&firstSeenRaw,
+		&lastEventRaw,
+		&t.LastEventUnixNs,
+		&hydratedRaw,
+	); err != nil {
+		return nil, err
+	}
+	t.IsActualThread = isActual != 0
+	t.MentionsSelf = mentionsSelf != 0
+	_ = json.Unmarshal([]byte(participantsJSON), &t.ParticipantNames)
+	if t.ParticipantNames == nil {
+		t.ParticipantNames = []string{}
+	}
+	now := time.Now().UTC()
+	t.FirstSeenAt = l1store.ParseSQLiteTime(firstSeenRaw, now)
+	t.LastEventAt = l1store.ParseSQLiteTime(lastEventRaw, t.FirstSeenAt)
+	if t.LastEventUnixNs <= 0 && !t.LastEventAt.IsZero() {
+		t.LastEventUnixNs = t.LastEventAt.UnixNano()
+	}
+	if hydratedRaw != nil {
+		ht := l1store.ParseSQLiteTime(hydratedRaw, time.Time{})
+		if !ht.IsZero() {
+			t.HydratedAt = &ht
+		}
+	}
+	return &t, nil
+}
+
+func scanThreadMessage(scanner interface{ Scan(dest ...any) error }) (*ThreadMessage, error) {
+	var m ThreadMessage
+	var isSelf, isBot int
+	var filesJSON, attJSON, reactJSON string
+	var msgTimeRaw, createdRaw any
+	if err := scanner.Scan(
+		&m.ID,
+		&m.ThreadID,
+		&m.Profile,
+		&m.ChannelID,
+		&m.MessageTS,
+		&m.ThreadTS,
+		&m.AuthorID,
+		&m.AuthorName,
+		&isSelf,
+		&isBot,
+		&m.RawText,
+		&m.RenderedText,
+		&filesJSON,
+		&attJSON,
+		&reactJSON,
+		&m.Source,
+		&msgTimeRaw,
+		&createdRaw,
+	); err != nil {
+		return nil, err
+	}
+	m.IsSelf = isSelf != 0
+	m.IsBot = isBot != 0
+	_ = json.Unmarshal([]byte(filesJSON), &m.Files)
+	if m.Files == nil {
+		m.Files = []SlackFileMeta{}
+	}
+	_ = json.Unmarshal([]byte(attJSON), &m.Attachments)
+	if m.Attachments == nil {
+		m.Attachments = []SlackAttachmentMeta{}
+	}
+	_ = json.Unmarshal([]byte(reactJSON), &m.Reactions)
+	if m.Reactions == nil {
+		m.Reactions = []SlackReaction{}
+	}
+	now := time.Now().UTC()
+	m.CreatedAt = l1store.ParseSQLiteTime(createdRaw, now)
+	m.MessageTime = l1store.ParseSQLiteTime(msgTimeRaw, SlackTSToTime(m.MessageTS, m.CreatedAt))
+	return &m, nil
+}
+
+// FindActiveDMThread returns the most recent non-threaded DM conversation in
+// (profile, channelID) if its last message occurred within window (e.g. 30m),
+// allowing consecutive DM messages to group into a coherent conversation card.
+func (s *Store) FindActiveDMThread(ctx context.Context, profile, channelID, incomingTS string, window time.Duration) (*IncomingThread, error) {
+	row := s.base.DB().QueryRowContext(ctx, `
+		SELECT `+threadSelectCols+`
+		FROM brain_slack_threads
+		WHERE profile = ? AND channel_id = ? AND is_actual_thread = 0
+		ORDER BY last_event_at DESC
+		LIMIT 1
+	`, strings.TrimSpace(profile), strings.TrimSpace(channelID))
+	th, err := scanThread(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	lastTime := SlackTSToTime(th.LastMessageTS, th.LastEventAt)
+	inTime := SlackTSToTime(incomingTS, time.Now().UTC())
+	diff := inTime.Sub(lastTime)
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff <= window {
+		return th, nil
+	}
+	return nil, nil
+}
+
+// OtherThreadMessageTimestamps returns the set of message_ts values already stored under
+// any OTHER thread row in (profile, channelID) excluding excludeThreadID.
+func (s *Store) OtherThreadMessageTimestamps(ctx context.Context, profile, channelID, excludeThreadID string) (map[string]struct{}, error) {
+	rows, err := s.base.DB().QueryContext(ctx, `
+		SELECT message_ts
+		FROM brain_slack_messages
+		WHERE profile = ? AND channel_id = ? AND thread_id != ?
+	`, strings.TrimSpace(profile), strings.TrimSpace(channelID), strings.TrimSpace(excludeThreadID))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]struct{})
+	for rows.Next() {
+		var ts string
+		if err := rows.Scan(&ts); err != nil {
+			return nil, err
+		}
+		if trimmed := strings.TrimSpace(ts); trimmed != "" {
+			out[trimmed] = struct{}{}
+		}
+	}
+	return out, rows.Err()
+}
+
+// HasTrackedThread reports whether (profile, channelID, threadTS) already exists.
+func (s *Store) HasTrackedThread(ctx context.Context, profile, channelID, threadTS string) (bool, error) {
+	var count int
+	err := s.base.DB().QueryRowContext(ctx, `
+		SELECT COUNT(1) FROM brain_slack_threads
+		WHERE profile = ? AND channel_id = ? AND thread_ts = ?
+	`, strings.TrimSpace(profile), strings.TrimSpace(channelID), strings.TrimSpace(threadTS)).Scan(&count)
+	return count > 0, err
+}
+
+// UpsertThreadWithMessages atomically inserts or updates an IncomingThread and merges
+// its messages (deduplicated by message_ts), recomputing summary fields and reporting
+// any secondary DM fragment IDs removed during a conversation merge.
+func (s *Store) UpsertThreadWithMessages(ctx context.Context, in UpsertThreadInput) (*UpsertThreadResult, error) {
+	profile := strings.TrimSpace(in.Profile)
+	channelID := strings.TrimSpace(in.ChannelID)
+	threadTS := strings.TrimSpace(in.ThreadTS)
+	if profile == "" || channelID == "" || threadTS == "" {
+		return nil, errors.New("profile, channel_id, and thread_ts are required")
+	}
+
+	var threadID string
+	actualThreadTS := threadTS
+	addedCount := 0
+	mergedUnread := 0
+	mergedMentionsSelf := in.MentionsSelf
+	mergedCaptureReason := strings.TrimSpace(in.CaptureReason)
+	var removedThreadIDs []string
+	now := time.Now().UTC()
+
+	err := s.base.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		err := tx.QueryRowContext(ctx, `
+			SELECT id, thread_ts FROM brain_slack_threads
+			WHERE profile = ? AND channel_id = ? AND thread_ts = ?
+		`, profile, channelID, threadTS).Scan(&threadID, &actualThreadTS)
+
+		if !in.IsActualThread && in.MatchDMWindow > 0 {
+			matched, mErr := findMatchingUnthreadedDMThreadsTx(ctx, tx, profile, channelID, threadTS, in.Messages, in.MatchDMWindow)
+			if mErr != nil {
+				return mErr
+			}
+			if len(matched) > 0 {
+				primary := matched[0]
+				if threadID != "" {
+					for _, cand := range matched {
+						if cand.id == threadID {
+							primary = cand
+							break
+						}
+					}
+				}
+				threadID = primary.id
+				actualThreadTS = primary.threadTS
+				err = nil
+
+				// If a backfill bridged multiple partial DM fragments, merge secondary fragments into primary.
+				for _, sec := range matched {
+					if sec.id == primary.id {
+						continue
+					}
+					if sec.mentionsSelf {
+						mergedMentionsSelf = true
+					}
+					if sec.captureReason == "mention" {
+						mergedCaptureReason = "mention"
+					}
+					mergedUnread += sec.unreadCount
+					if _, uErr := tx.ExecContext(ctx, `
+						UPDATE OR IGNORE brain_slack_messages
+						SET thread_id = ?
+						WHERE thread_id = ?
+					`, primary.id, sec.id); uErr != nil {
+						return uErr
+					}
+					if _, dMsgErr := tx.ExecContext(ctx, `DELETE FROM brain_slack_messages WHERE thread_id = ?`, sec.id); dMsgErr != nil {
+						return dMsgErr
+					}
+					if _, dThrErr := tx.ExecContext(ctx, `DELETE FROM brain_slack_threads WHERE id = ?`, sec.id); dThrErr != nil {
+						return dThrErr
+					}
+					removedThreadIDs = append(removedThreadIDs, sec.id)
+				}
+			}
+		}
+
+		if errors.Is(err, sql.ErrNoRows) {
+			threadID = "thr_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+			chanKind := strings.TrimSpace(in.ChannelKind)
+			if chanKind == "" {
+				if strings.HasPrefix(channelID, "D") {
+					chanKind = ChannelKindDM
+				} else {
+					chanKind = ChannelKindPublic
+				}
+			}
+			chanName := strings.TrimSpace(in.ChannelName)
+			if chanName == "" {
+				chanName = channelID
+			}
+			var hydratedAt any
+			if in.MarkHydrated {
+				hydratedAt = now
+			}
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO brain_slack_threads (
+					id, profile, workspace_id, workspace_name, channel_id, channel_name, channel_kind,
+					thread_ts, is_actual_thread, capture_reason, mentions_self,
+					permalink, first_seen_at, last_event_at, last_event_unix_ns, hydrated_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			`,
+				threadID,
+				profile,
+				strings.TrimSpace(in.WorkspaceID),
+				strings.TrimSpace(in.WorkspaceName),
+				channelID,
+				chanName,
+				chanKind,
+				threadTS,
+				boolToInt(in.IsActualThread),
+				strings.TrimSpace(in.CaptureReason),
+				boolToInt(in.MentionsSelf),
+				strings.TrimSpace(in.Permalink),
+				now,
+				now,
+				now.UnixNano(),
+				hydratedAt,
+			); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+
+		// Upsert each message in chronological order.
+		for _, m := range in.Messages {
+			mts := strings.TrimSpace(m.MessageTS)
+			if mts == "" {
+				continue
+			}
+			var existingID int64
+			qErr := tx.QueryRowContext(ctx, `
+				SELECT id FROM brain_slack_messages WHERE thread_id = ? AND message_ts = ?
+			`, threadID, mts).Scan(&existingID)
+			isNew := errors.Is(qErr, sql.ErrNoRows)
+			if qErr != nil && !isNew {
+				return qErr
+			}
+
+			filesB, _ := json.Marshal(nonNilSlice(m.Files))
+			attB, _ := json.Marshal(nonNilSlice(m.Attachments))
+			reactB, _ := json.Marshal(nonNilSlice(m.Reactions))
+			msgTime := m.MessageTime
+			if msgTime.IsZero() {
+				msgTime = SlackTSToTime(mts, now)
+			}
+			rendered := strings.TrimSpace(m.RenderedText)
+			if rendered == "" {
+				rendered = strings.TrimSpace(m.RawText)
+			}
+			source := strings.TrimSpace(m.Source)
+			if source == "" {
+				source = "ws"
+			}
+
+			if isNew {
+				if _, err := tx.ExecContext(ctx, `
+					INSERT INTO brain_slack_messages (
+						thread_id, profile, channel_id, message_ts, thread_ts,
+						author_id, author_name, is_self, is_bot,
+						raw_text, rendered_text, files_json, attachments_json, reactions_json,
+						source, message_time, created_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				`,
+					threadID,
+					profile,
+					channelID,
+					mts,
+					strings.TrimSpace(m.ThreadTS),
+					strings.TrimSpace(m.AuthorID),
+					strings.TrimSpace(m.AuthorName),
+					boolToInt(m.IsSelf),
+					boolToInt(m.IsBot),
+					m.RawText,
+					rendered,
+					string(filesB),
+					string(attB),
+					string(reactB),
+					source,
+					msgTime,
+					now,
+				); err != nil {
+					return err
+				}
+				if !m.IsSelf {
+					addedCount++
+				}
+			} else {
+				if _, err := tx.ExecContext(ctx, `
+					UPDATE brain_slack_messages
+					SET author_id = CASE WHEN ? != '' THEN ? ELSE author_id END,
+					    author_name = CASE WHEN ? != '' AND ? != author_id THEN ? ELSE author_name END,
+					    is_self = CASE WHEN ? = 1 THEN 1 ELSE is_self END,
+					    is_bot = CASE WHEN ? = 1 THEN 1 ELSE is_bot END,
+					    raw_text = CASE WHEN ? != '' THEN ? ELSE raw_text END,
+					    rendered_text = CASE WHEN ? != '' THEN ? ELSE rendered_text END,
+					    files_json = CASE WHEN ? != '[]' THEN ? ELSE files_json END,
+					    attachments_json = CASE WHEN ? != '[]' THEN ? ELSE attachments_json END,
+					    reactions_json = CASE WHEN ? != '[]' THEN ? ELSE reactions_json END
+					WHERE id = ?
+				`,
+					strings.TrimSpace(m.AuthorID), strings.TrimSpace(m.AuthorID),
+					strings.TrimSpace(m.AuthorName), strings.TrimSpace(m.AuthorName), strings.TrimSpace(m.AuthorName),
+					boolToInt(m.IsSelf),
+					boolToInt(m.IsBot),
+					m.RawText, m.RawText,
+					rendered, rendered,
+					string(filesB), string(filesB),
+					string(attB), string(attB),
+					string(reactB), string(reactB),
+					existingID,
+				); err != nil {
+					return err
+				}
+			}
+		}
+
+		// Re-read all messages for threadID to compute deterministic summary metadata.
+		rows, err := tx.QueryContext(ctx, `
+			SELECT id, thread_id, profile, channel_id, message_ts, thread_ts,
+			       author_id, author_name, is_self, is_bot, raw_text, rendered_text,
+			       files_json, attachments_json, reactions_json, source, message_time, created_at
+			FROM brain_slack_messages
+			WHERE thread_id = ?
+		`, threadID)
+		if err != nil {
+			return err
+		}
+		var allMsgs []ThreadMessage
+		for rows.Next() {
+			tm, sErr := scanThreadMessage(rows)
+			if sErr != nil {
+				_ = rows.Close()
+				return sErr
+			}
+			allMsgs = append(allMsgs, *tm)
+		}
+		_ = rows.Close()
+
+		sort.Slice(allMsgs, func(i, j int) bool {
+			return CompareSlackTS(allMsgs[i].MessageTS, allMsgs[j].MessageTS) < 0
+		})
+
+		var (
+			firstTS        = threadTS
+			lastTS         = threadTS
+			lastAuthorID   string
+			lastAuthorName string
+			previewText    string
+			participants   []string
+			seenPart       = make(map[string]struct{})
+			isActual       = in.IsActualThread
+			lastEventAt    = now
+		)
+		if len(allMsgs) > 0 {
+			firstTS = allMsgs[0].MessageTS
+			last := allMsgs[len(allMsgs)-1]
+			lastTS = last.MessageTS
+			lastAuthorID = last.AuthorID
+			lastAuthorName = last.AuthorName
+			previewText = summarizeMessagePreview(last)
+			lastEventAt = SlackTSToTime(last.MessageTS, now)
+			for _, m := range allMsgs {
+				if m.ThreadTS != "" && m.ThreadTS != m.MessageTS && m.ThreadTS == actualThreadTS {
+					isActual = true
+				}
+				label := strings.TrimSpace(m.AuthorName)
+				if label == "" {
+					label = strings.TrimSpace(m.AuthorID)
+				}
+				if label != "" {
+					key := strings.ToLower(label)
+					if _, dup := seenPart[key]; !dup {
+						seenPart[key] = struct{}{}
+						participants = append(participants, label)
+					}
+				}
+			}
+		}
+
+		partJSON, _ := json.Marshal(nonNilSlice(participants))
+		unreadDelta := mergedUnread
+		if in.IncrementUnread && addedCount > 0 {
+			unreadDelta += addedCount
+		}
+
+		var hydratedParam any
+		if in.MarkHydrated {
+			hydratedParam = now
+		}
+
+		_, err = tx.ExecContext(ctx, `
+			UPDATE brain_slack_threads
+			SET workspace_id = CASE WHEN ? != '' THEN ? ELSE workspace_id END,
+			    workspace_name = CASE WHEN ? != '' THEN ? ELSE workspace_name END,
+			    channel_name = CASE WHEN ? != '' AND ? != channel_id THEN ? ELSE channel_name END,
+			    channel_kind = CASE WHEN ? != '' THEN ? ELSE channel_kind END,
+			    is_actual_thread = CASE WHEN ? = 1 THEN 1 ELSE is_actual_thread END,
+			    capture_reason = CASE
+			        WHEN ? = 'mention' THEN 'mention'
+			        WHEN capture_reason = '' THEN ?
+			        ELSE capture_reason
+			    END,
+			    mentions_self = CASE WHEN ? = 1 THEN 1 ELSE mentions_self END,
+			    participant_names_json = ?,
+			    last_author_id = ?,
+			    last_author_name = ?,
+			    first_message_ts = ?,
+			    last_message_ts = ?,
+			    preview_text = CASE WHEN ? != '' THEN ? ELSE preview_text END,
+			    message_count = ?,
+			    unread_count = MIN(?, unread_count + ?),
+			    permalink = CASE WHEN ? != '' THEN ? ELSE permalink END,
+			    last_event_at = ?,
+			    last_event_unix_ns = ?,
+			    hydrated_at = COALESCE(?, hydrated_at)
+			WHERE id = ?
+		`,
+			strings.TrimSpace(in.WorkspaceID), strings.TrimSpace(in.WorkspaceID),
+			strings.TrimSpace(in.WorkspaceName), strings.TrimSpace(in.WorkspaceName),
+			strings.TrimSpace(in.ChannelName), strings.TrimSpace(in.ChannelName), strings.TrimSpace(in.ChannelName),
+			strings.TrimSpace(in.ChannelKind), strings.TrimSpace(in.ChannelKind),
+			boolToInt(isActual),
+			mergedCaptureReason, mergedCaptureReason,
+			boolToInt(mergedMentionsSelf),
+			string(partJSON),
+			lastAuthorID,
+			lastAuthorName,
+			firstTS,
+			lastTS,
+			previewText, previewText,
+			len(allMsgs),
+			len(allMsgs), unreadDelta,
+			strings.TrimSpace(in.Permalink), strings.TrimSpace(in.Permalink),
+			lastEventAt,
+			lastEventAt.UnixNano(),
+			hydratedParam,
+			threadID,
+		)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	th, msgs, err := s.GetThreadDetail(ctx, threadID)
+	if err != nil {
+		return nil, err
+	}
+	return &UpsertThreadResult{
+		Thread:           th,
+		Messages:         msgs,
+		RemovedThreadIDs: removedThreadIDs,
+		AddedCount:       addedCount,
+	}, nil
+}
+
+func summarizeMessagePreview(m ThreadMessage) string {
+	txt := strings.TrimSpace(m.RenderedText)
+	if txt == "" {
+		txt = strings.TrimSpace(m.RawText)
+	}
+	if txt == "" && len(m.Files) > 0 {
+		name := strings.TrimSpace(m.Files[0].Title)
+		if name == "" {
+			name = strings.TrimSpace(m.Files[0].Name)
+		}
+		if name == "" {
+			name = "attachment"
+		}
+		txt = fmt.Sprintf("[file: %s]", name)
+	}
+	if txt == "" && len(m.Attachments) > 0 {
+		att := m.Attachments[0]
+		txt = strings.TrimSpace(att.Text)
+		if txt == "" {
+			txt = strings.TrimSpace(att.Title)
+		}
+	}
+	txt = strings.Join(strings.Fields(txt), " ")
+	const maxRunes = 220
+	if utf8.RuneCountInString(txt) <= maxRunes {
+		return txt
+	}
+	r := []rune(txt)
+	return string(r[:maxRunes-1]) + "…"
+}
+
+func nonNilSlice[T any](in []T) []T {
+	if in == nil {
+		return []T{}
+	}
+	return in
+}
+
+type dmThreadCandidate struct {
+	id            string
+	threadTS      string
+	firstTS       string
+	lastTS        string
+	unreadCount   int
+	mentionsSelf  bool
+	captureReason string
+}
+
+func findMatchingUnthreadedDMThreadsTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	profile string,
+	channelID string,
+	threadTS string,
+	msgs []ThreadMessage,
+	window time.Duration,
+) ([]dmThreadCandidate, error) {
+	minTS := threadTS
+	maxTS := threadTS
+	msgSet := make(map[string]struct{}, len(msgs))
+	for _, m := range msgs {
+		ts := strings.TrimSpace(m.MessageTS)
+		if ts == "" {
+			continue
+		}
+		msgSet[ts] = struct{}{}
+		if minTS == "" || CompareSlackTS(ts, minTS) < 0 {
+			minTS = ts
+		}
+		if maxTS == "" || CompareSlackTS(ts, maxTS) > 0 {
+			maxTS = ts
+		}
+	}
+
+	// Find any unthreaded DM thread IDs in this channel that already store one of msgs' timestamps.
+	msgMatchedIDs := make(map[string]struct{})
+	if len(msgSet) > 0 {
+		mRows, err := tx.QueryContext(ctx, `
+			SELECT m.thread_id, m.message_ts
+			FROM brain_slack_messages m
+			JOIN brain_slack_threads t ON t.id = m.thread_id
+			WHERE t.profile = ? AND t.channel_id = ? AND t.is_actual_thread = 0
+		`, profile, channelID)
+		if err != nil {
+			return nil, err
+		}
+		for mRows.Next() {
+			var tid, mts string
+			if err := mRows.Scan(&tid, &mts); err != nil {
+				_ = mRows.Close()
+				return nil, err
+			}
+			if _, ok := msgSet[strings.TrimSpace(mts)]; ok {
+				msgMatchedIDs[tid] = struct{}{}
+			}
+		}
+		_ = mRows.Close()
+	}
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, thread_ts, first_message_ts, last_message_ts, unread_count, mentions_self, capture_reason
+		FROM brain_slack_threads
+		WHERE profile = ? AND channel_id = ? AND is_actual_thread = 0
+		ORDER BY first_seen_at ASC, id ASC
+	`, profile, channelID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	now := time.Now().UTC()
+	batchStart := SlackTSToTime(minTS, now)
+	batchEnd := SlackTSToTime(maxTS, batchStart)
+	if batchEnd.Before(batchStart) {
+		batchStart, batchEnd = batchEnd, batchStart
+	}
+
+	var matched []dmThreadCandidate
+	for rows.Next() {
+		var c dmThreadCandidate
+		var mentionsInt int
+		if err := rows.Scan(&c.id, &c.threadTS, &c.firstTS, &c.lastTS, &c.unreadCount, &mentionsInt, &c.captureReason); err != nil {
+			return nil, err
+		}
+		c.mentionsSelf = mentionsInt != 0
+
+		if c.threadTS == threadTS {
+			matched = append(matched, c)
+			continue
+		}
+		if _, byMsg := msgMatchedIDs[c.id]; byMsg {
+			matched = append(matched, c)
+			continue
+		}
+
+		cStartTS := c.firstTS
+		if cStartTS == "" {
+			cStartTS = c.threadTS
+		}
+		cEndTS := c.lastTS
+		if cEndTS == "" {
+			cEndTS = cStartTS
+		}
+		cStart := SlackTSToTime(cStartTS, time.Time{})
+		cEnd := SlackTSToTime(cEndTS, cStart)
+		if cStart.IsZero() {
+			continue
+		}
+		if cEnd.Before(cStart) {
+			cStart, cEnd = cEnd, cStart
+		}
+		if !batchStart.After(cEnd.Add(window)) && !cStart.After(batchEnd.Add(window)) {
+			matched = append(matched, c)
+		}
+	}
+	return matched, rows.Err()
+}
+
+func escapeLikePattern(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
+}
+
+// FormatThreadCursor encodes a stable keyset cursor for (last_event_unix_ns, id).
+func FormatThreadCursor(lastEventUnixNs int64, id string) string {
+	if lastEventUnixNs <= 0 || strings.TrimSpace(id) == "" {
+		return ""
+	}
+	return strconv.FormatInt(lastEventUnixNs, 10) + ":" + strings.TrimSpace(id)
+}
+
+// ParseThreadCursor parses a "<last_event_unix_ns>:<id>" keyset cursor.
+func ParseThreadCursor(raw string) (int64, string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, "", false
+	}
+	nsPart, idPart, ok := strings.Cut(raw, ":")
+	if !ok || strings.TrimSpace(idPart) == "" {
+		return 0, "", false
+	}
+	ns, err := strconv.ParseInt(strings.TrimSpace(nsPart), 10, 64)
+	if err != nil || ns <= 0 {
+		return 0, "", false
+	}
+	return ns, strings.TrimSpace(idPart), true
+}
+
+func (s *Store) ListThreads(ctx context.Context, f ThreadFilter) ([]IncomingThread, error) {
+	res, err := s.ListThreadsCursor(ctx, f)
+	if err != nil {
+		return nil, err
+	}
+	return res.Threads, nil
+}
+
+// ListThreadsPage returns one filtered page of threads ordered newest-first and reports
+// whether additional older rows match the filter.
+func (s *Store) ListThreadsPage(ctx context.Context, f ThreadFilter) ([]IncomingThread, bool, error) {
+	res, err := s.ListThreadsCursor(ctx, f)
+	if err != nil {
+		return nil, false, err
+	}
+	return res.Threads, res.HasMore, nil
+}
+
+// ListThreadsCursor returns one filtered page of threads ordered by
+// (last_event_unix_ns DESC, id DESC), supporting stable keyset cursor pagination
+// so newly arriving or direct-linked threads never shift or skip older rows.
+func (s *Store) ListThreadsCursor(ctx context.Context, f ThreadFilter) (ThreadPageResult, error) {
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 100
+	} else if limit > 500 {
+		limit = 500
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	var clauses []string
+	var args []any
+
+	if rawCursor := strings.TrimSpace(f.Cursor); rawCursor != "" {
+		cNs, cID, ok := ParseThreadCursor(rawCursor)
+		if !ok {
+			return ThreadPageResult{}, ErrInvalidCursor
+		}
+		clauses = append(clauses, "(last_event_unix_ns < ? OR (last_event_unix_ns = ? AND id < ?))")
+		args = append(args, cNs, cNs, cID)
+		offset = 0
+	}
+
+	if p := strings.TrimSpace(f.Profile); p != "" && p != "all" {
+		clauses = append(clauses, "profile = ?")
+		args = append(args, p)
+	}
+	switch strings.ToLower(strings.TrimSpace(f.Kind)) {
+	case "dm", "dms":
+		clauses = append(clauses, "channel_kind IN ('dm', 'mpim')")
+	case "channel", "channels":
+		clauses = append(clauses, "channel_kind IN ('public_channel', 'private_channel')")
+	case "mention", "mentions":
+		clauses = append(clauses, "(mentions_self = 1 OR capture_reason = 'mention')")
+	}
+	if f.UnreadOnly {
+		clauses = append(clauses, "unread_count > 0")
+	}
+	if q := strings.TrimSpace(f.Query); q != "" {
+		like := "%" + escapeLikePattern(strings.ToLower(q)) + "%"
+		clauses = append(clauses, `(
+			LOWER(channel_name) LIKE ? ESCAPE '\' OR
+			LOWER(workspace_name) LIKE ? ESCAPE '\' OR
+			LOWER(preview_text) LIKE ? ESCAPE '\' OR
+			LOWER(last_author_name) LIKE ? ESCAPE '\' OR
+			LOWER(participant_names_json) LIKE ? ESCAPE '\' OR
+			EXISTS (
+				SELECT 1 FROM brain_slack_messages m
+				WHERE m.thread_id = brain_slack_threads.id
+				  AND LOWER(m.rendered_text) LIKE ? ESCAPE '\'
+			)
+		)`)
+		args = append(args, like, like, like, like, like, like)
+	}
+
+	query := `SELECT ` + threadSelectCols + ` FROM brain_slack_threads`
+	if len(clauses) > 0 {
+		query += ` WHERE ` + strings.Join(clauses, " AND ")
+	}
+	query += ` ORDER BY last_event_unix_ns DESC, id DESC LIMIT ? OFFSET ?`
+	args = append(args, limit+1, offset)
+
+	rows, err := s.base.DB().QueryContext(ctx, query, args...)
+	if err != nil {
+		return ThreadPageResult{}, err
+	}
+	defer rows.Close()
+
+	out := make([]IncomingThread, 0, limit)
+	for rows.Next() {
+		th, err := scanThread(rows)
+		if err != nil {
+			return ThreadPageResult{}, err
+		}
+		out = append(out, *th)
+	}
+	if err := rows.Err(); err != nil {
+		return ThreadPageResult{}, err
+	}
+	hasMore := false
+	nextCursor := ""
+	if len(out) > limit {
+		hasMore = true
+		out = out[:limit]
+	}
+	if hasMore && len(out) > 0 {
+		last := out[len(out)-1]
+		nextCursor = FormatThreadCursor(last.LastEventUnixNs, last.ID)
+	}
+	return ThreadPageResult{
+		Threads:    out,
+		HasMore:    hasMore,
+		NextCursor: nextCursor,
+	}, nil
+}
+
+func (s *Store) GetThread(ctx context.Context, id string) (*IncomingThread, error) {
+	row := s.base.DB().QueryRowContext(
+		ctx,
+		`SELECT `+threadSelectCols+` FROM brain_slack_threads WHERE id = ?`,
+		strings.TrimSpace(id),
+	)
+	th, err := scanThread(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, l1store.ErrNotFound
+	}
+	return th, err
+}
+
+func (s *Store) GetThreadDetail(ctx context.Context, id string) (*IncomingThread, []ThreadMessage, error) {
+	th, err := s.GetThread(ctx, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	rows, err := s.base.DB().QueryContext(ctx, `
+		SELECT id, thread_id, profile, channel_id, message_ts, thread_ts,
+		       author_id, author_name, is_self, is_bot, raw_text, rendered_text,
+		       files_json, attachments_json, reactions_json, source, message_time, created_at
+		FROM brain_slack_messages
+		WHERE thread_id = ?
+	`, th.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+
+	msgs := make([]ThreadMessage, 0)
+	for rows.Next() {
+		m, err := scanThreadMessage(rows)
+		if err != nil {
+			return nil, nil, err
+		}
+		msgs = append(msgs, *m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	sort.Slice(msgs, func(i, j int) bool {
+		return CompareSlackTS(msgs[i].MessageTS, msgs[j].MessageTS) < 0
+	})
+	return th, msgs, nil
+}
+
+func (s *Store) MarkThreadRead(ctx context.Context, id string) (*IncomingThread, error) {
+	id = strings.TrimSpace(id)
+	err := s.base.WithWriteLock(func() error {
+		res, execErr := s.base.DB().ExecContext(ctx, `UPDATE brain_slack_threads SET unread_count = 0 WHERE id = ?`, id)
+		if execErr != nil {
+			return execErr
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return l1store.ErrNotFound
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.GetThread(ctx, id)
+}
+
+func (s *Store) MarkAllThreadsRead(ctx context.Context, profile string) error {
+	profile = strings.TrimSpace(profile)
+	return s.base.WithWriteLock(func() error {
+		if profile != "" && profile != "all" {
+			_, err := s.base.DB().ExecContext(ctx, `UPDATE brain_slack_threads SET unread_count = 0 WHERE profile = ?`, profile)
+			return err
+		}
+		_, err := s.base.DB().ExecContext(ctx, `UPDATE brain_slack_threads SET unread_count = 0`)
+		return err
+	})
+}
+
+func (s *Store) ClearThreads(ctx context.Context, profile string) error {
+	profile = strings.TrimSpace(profile)
+	return s.base.WithWriteLock(func() error {
+		if profile != "" && profile != "all" {
+			_, err := s.base.DB().ExecContext(ctx, `DELETE FROM brain_slack_threads WHERE profile = ?`, profile)
+			return err
+		}
+		_, err := s.base.DB().ExecContext(ctx, `DELETE FROM brain_slack_threads`)
+		return err
+	})
+}
+
+func (s *Store) TotalUnreadCount(ctx context.Context) (int, error) {
+	var total sql.NullInt64
+	err := s.base.DB().QueryRowContext(ctx, `SELECT SUM(unread_count) FROM brain_slack_threads`).Scan(&total)
+	if err != nil {
+		return 0, err
+	}
+	if !total.Valid || total.Int64 < 0 {
+		return 0, nil
+	}
+	return int(total.Int64), nil
+}

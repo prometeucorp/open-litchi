@@ -34,9 +34,10 @@ import { AppShell } from './AppShell';
 import { useCapabilities } from './CapabilityContext';
 import { useAppRouter, type NavSection } from './router';
 
-// Layer 2 (Autonomous Control Tower) is loaded ONLY via dynamic import()
-// when serverInfo.capabilities.autonomous_enabled === true.
+// Layer 2 (Autonomous Control Tower) & Layer 3 (Brain Core) are loaded ONLY via
+// dynamic import() when serverInfo.capabilities reports them enabled.
 const LazyAutonomousModule = lazy(() => import('../autonomous/AutonomousModule'));
+const LazyBrainModule = lazy(() => import('../brain/BrainModule'));
 
 export interface AppWorkspaceProps {
   authRequired: boolean;
@@ -65,6 +66,7 @@ export function AppWorkspace({
     serverInfo,
     loaded: capabilitiesLoaded,
     autonomousEnabled,
+    brainEnabled,
     previewWildcardDomain,
     refreshServerInfo,
     setServerInfo,
@@ -86,7 +88,7 @@ export function AppWorkspace({
   // Layer 2 IoC extension state (populated ONLY if LazyAutonomousModule mounts)
   const [autonomousNeedsAttention, setAutonomousNeedsAttention] = useState(false);
   const [runBridge, setRunBridge] = useState<EnvironmentRunBridge | undefined>(undefined);
-  const [extraSettingsTabs, setExtraSettingsTabs] = useState<SettingsExtensionTab[]>([]);
+  const [autonomousSettingsTabs, setAutonomousSettingsTabs] = useState<SettingsExtensionTab[]>([]);
   const [blueprintExtension, setBlueprintExtension] = useState<
     ProjectBlueprintExtension | undefined
   >(undefined);
@@ -94,6 +96,19 @@ export function AppWorkspace({
     null,
   );
   const launchSeqRef = useRef(0);
+
+  // Layer 3 Brain Core IoC extension state (populated ONLY if LazyBrainModule mounts)
+  const [brainSettingsTabs, setBrainSettingsTabs] = useState<SettingsExtensionTab[]>([]);
+  const [brainUnreadCount, setBrainUnreadCount] = useState(0);
+  const [brainLiveConnected, setBrainLiveConnected] = useState(false);
+
+  const extraSettingsTabs = useMemo<SettingsExtensionTab[]>(
+    () => [
+      ...(brainEnabled ? brainSettingsTabs : []),
+      ...(autonomousEnabled ? autonomousSettingsTabs : []),
+    ],
+    [brainEnabled, brainSettingsTabs, autonomousEnabled, autonomousSettingsTabs],
+  );
 
   const previewReturnTo = useMemo(() => getPreviewReturnToFromLocation(), []);
 
@@ -115,7 +130,7 @@ export function AppWorkspace({
     if (!autonomousEnabled) {
       setAutonomousNeedsAttention(false);
       setRunBridge(undefined);
-      setExtraSettingsTabs([]);
+      setAutonomousSettingsTabs([]);
       setBlueprintExtension(undefined);
       if (capabilitiesLoaded && route.space === 'autonomous') {
         navigate({ space: 'hub', section: 'environments', envId: null }, { replace: true });
@@ -123,6 +138,19 @@ export function AppWorkspace({
       }
     }
   }, [autonomousEnabled, capabilitiesLoaded, route.space, navigate]);
+
+  // Clear L3 Brain slot contributions & guard /brain/* routes whenever brain mode is off
+  useEffect(() => {
+    if (!brainEnabled) {
+      setBrainSettingsTabs([]);
+      setBrainUnreadCount(0);
+      setBrainLiveConnected(false);
+      if (capabilitiesLoaded && route.space === 'brain') {
+        navigate({ space: 'hub', section: 'environments', envId: null }, { replace: true });
+        setBannerNotice('Brain Core is disabled on this server.');
+      }
+    }
+  }, [brainEnabled, capabilitiesLoaded, route.space, navigate]);
 
   // Context-aware Cmd/Ctrl+N shortcut: New Environment in Hub, New Run in Autonomous
   useEffect(() => {
@@ -166,9 +194,11 @@ export function AppWorkspace({
         navigate({ space: 'autonomous', section: 'runs', runId: null });
       } else if (section === 'automations' && autonomousEnabled) {
         navigate({ space: 'autonomous', section: 'automations' });
+      } else if (section === 'brain' && brainEnabled) {
+        navigate({ space: 'brain', section: 'brain', threadId: null });
       }
     },
-    [navigate, autonomousEnabled],
+    [navigate, autonomousEnabled, brainEnabled],
   );
 
   const handleManualRefresh = useCallback(async () => {
@@ -186,16 +216,32 @@ export function AppWorkspace({
     setBannerNotice('Autonomous Control Tower is disabled on this server.');
   }, [refreshServerInfo, navigate]);
 
+  const handleBrainDisabledDetected = useCallback(() => {
+    void refreshServerInfo();
+    navigate({ space: 'hub', section: 'environments', envId: null }, { replace: true });
+    setBannerNotice('Brain Core is disabled on this server.');
+  }, [refreshServerInfo, navigate]);
+
   const autonomousCallbacks = useMemo(
     () => ({
       onNeedsAttentionChange: setAutonomousNeedsAttention,
       onRunBridgeChange: setRunBridge,
-      onSettingsTabsChange: setExtraSettingsTabs,
+      onSettingsTabsChange: setAutonomousSettingsTabs,
       onBlueprintExtensionChange: (ext: ProjectBlueprintExtension) =>
         setBlueprintExtension(() => ext),
       onAutonomousDisabledDetected: handleAutonomousDisabledDetected,
     }),
     [handleAutonomousDisabledDetected],
+  );
+
+  const brainCallbacks = useMemo(
+    () => ({
+      onSettingsTabsChange: setBrainSettingsTabs,
+      onUnreadCountChange: setBrainUnreadCount,
+      onLiveConnectedChange: setBrainLiveConnected,
+      onBrainDisabledDetected: handleBrainDisabledDetected,
+    }),
+    [handleBrainDisabledDetected],
   );
 
   const connectEnv = useMemo(
@@ -228,6 +274,21 @@ export function AppWorkspace({
     },
     [navigate],
   );
+
+  const handleNavigateBrainThread = useCallback(
+    (threadId: string | null) => {
+      navigate({ space: 'brain', section: 'brain', threadId });
+    },
+    [navigate],
+  );
+
+  const handleNavigateSlackSettings = useCallback(() => {
+    navigate({ space: 'hub', section: 'settings', tab: 'slack' });
+  }, [navigate]);
+
+  const handleNavigateBrainInbox = useCallback(() => {
+    navigate({ space: 'brain', section: 'brain', threadId: null });
+  }, [navigate]);
 
   const handleTogglePublicPreviews = useCallback(
     async (envId: string, next: boolean) => {
@@ -287,6 +348,9 @@ export function AppWorkspace({
       activeSection={route.section}
       autonomousEnabled={autonomousEnabled}
       autonomousNeedsAttention={autonomousNeedsAttention}
+      brainEnabled={brainEnabled}
+      brainUnreadCount={brainUnreadCount}
+      brainLiveConnected={brainLiveConnected}
       serverInfo={serverInfo}
       hasAuthToken={hasAuthToken}
       mobileMenuOpen={mobileMenuOpen}
@@ -389,7 +453,7 @@ export function AppWorkspace({
           secrets={hub.secrets}
           nowMs={nowMs}
           initialTab={route.tab}
-          extraTabs={autonomousEnabled ? extraSettingsTabs : []}
+          extraTabs={extraSettingsTabs}
           refreshing={refreshing}
           onTabChange={(tab) => navigate({ space: 'hub', section: 'settings', tab })}
           onRefresh={() => hub.refreshSecrets(false)}
@@ -437,6 +501,32 @@ export function AppWorkspace({
             onRefreshHub={hub.refreshHub}
             onOpenMobileRail={() => setMobileMenuOpen(true)}
             onApiError={handleL2ApiError}
+          />
+        </Suspense>
+      )}
+
+      {/* LAYER 3: BRAIN CORE (Lazy-mounted ONLY when brainEnabled === true) */}
+      {brainEnabled && (
+        <Suspense
+          fallback={
+            route.space === 'brain' ? (
+              <div className="flex flex-1 items-center justify-center gap-2 text-[13px] text-ink-muted">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                Loading Brain Core…
+              </div>
+            ) : null
+          }
+        >
+          <LazyBrainModule
+            activeSection={route.section === 'brain' ? 'brain' : 'background'}
+            selectedThreadId={route.section === 'brain' ? route.threadId : null}
+            authRequired={authRequired}
+            nowMs={nowMs}
+            callbacks={brainCallbacks}
+            onNavigateThread={handleNavigateBrainThread}
+            onNavigateSlackSettings={handleNavigateSlackSettings}
+            onNavigateBrainInbox={handleNavigateBrainInbox}
+            onApiError={onApiError}
           />
         </Suspense>
       )}

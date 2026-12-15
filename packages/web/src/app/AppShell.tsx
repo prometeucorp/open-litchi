@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import {
   Bot,
   Box,
+  Brain,
   FolderGit2,
   KeyRound,
   Menu,
@@ -14,7 +15,7 @@ import {
 } from 'lucide-react';
 import type { ServerInfo } from '../shared/types/server';
 import { useTheme } from '../shared/lib/theme';
-import { Button, StatusDot } from '../shared/components/ui';
+import { Button, StatusDot, type StatusTone } from '../shared/components/ui';
 import type { NavSection } from './router';
 
 function LitchiMark() {
@@ -36,12 +37,16 @@ interface NavItemDef {
   label: string;
   icon: typeof Box;
   attention?: boolean;
+  dotTone?: StatusTone;
 }
 
 export interface AppShellProps {
   activeSection: NavSection;
   autonomousEnabled: boolean;
   autonomousNeedsAttention: boolean;
+  brainEnabled?: boolean;
+  brainUnreadCount?: number;
+  brainLiveConnected?: boolean;
   serverInfo: ServerInfo | null;
   hasAuthToken: boolean;
   mobileMenuOpen: boolean;
@@ -61,6 +66,9 @@ export function AppShell({
   activeSection,
   autonomousEnabled,
   autonomousNeedsAttention,
+  brainEnabled = false,
+  brainUnreadCount = 0,
+  brainLiveConnected = false,
   serverInfo,
   hasAuthToken,
   mobileMenuOpen,
@@ -92,6 +100,23 @@ export function AppShell({
           attention: autonomousNeedsAttention,
         },
         { id: 'automations', label: 'Automations', icon: Zap },
+      ]
+    : [];
+
+  const brainNavItems: NavItemDef[] = brainEnabled
+    ? [
+        {
+          id: 'brain',
+          label:
+            brainUnreadCount > 0
+              ? `Brain · Incoming Threads (${brainUnreadCount} new)`
+              : brainLiveConnected
+                ? 'Brain · Incoming Threads (Live)'
+                : 'Brain · Incoming Threads',
+          icon: Brain,
+          attention: brainUnreadCount > 0,
+          dotTone: brainUnreadCount > 0 ? 'info' : brainLiveConnected ? 'success' : undefined,
+        },
       ]
     : [];
 
@@ -129,11 +154,15 @@ export function AppShell({
           }`}
         >
           <Icon className="h-[18px] w-[18px]" strokeWidth={isActive ? 2 : 1.75} />
-          {item.attention && (
+          {item.attention ? (
             <span className="absolute right-1.5 top-1.5">
-              <StatusDot tone="attention" pulse size="sm" />
+              <StatusDot tone={item.dotTone ?? 'attention'} pulse={item.dotTone !== 'info'} size="sm" />
             </span>
-          )}
+          ) : item.dotTone ? (
+            <span className="absolute right-1.5 top-1.5">
+              <StatusDot tone={item.dotTone} size="sm" />
+            </span>
+          ) : null}
         </button>
 
         <span
@@ -184,6 +213,23 @@ export function AppShell({
               </span>
             </div>
             {autonomousNavItems.map(renderNavButton)}
+          </>
+        )}
+
+        {/* Layer 3 — Brain Core (only rendered when brain_enabled === true) */}
+        {brainNavItems.length > 0 && (
+          <>
+            <div
+              className="my-2 flex w-7 flex-col items-center gap-1"
+              aria-hidden="true"
+              title="Brain Core"
+            >
+              <span className="h-px w-full bg-line" />
+              <span className="font-mono text-[8.5px] font-semibold uppercase tracking-wider text-ink-muted select-none">
+                Brain
+              </span>
+            </div>
+            {brainNavItems.map(renderNavButton)}
           </>
         )}
       </nav>

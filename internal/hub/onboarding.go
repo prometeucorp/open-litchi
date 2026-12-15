@@ -44,6 +44,7 @@ type RecommendedURL struct {
 // ServerCapabilities describes the active server feature set for CLI & Web UI discovery.
 type ServerCapabilities struct {
 	AutonomousEnabled     bool           `json:"autonomous_enabled"`
+	BrainEnabled          bool           `json:"brain_enabled"`
 	SSHTunnelEnabled      bool           `json:"ssh_tunnel_enabled"`
 	LLMProxyEnabled       bool           `json:"llm_proxy_enabled"`
 	PreviewWildcardDomain string         `json:"preview_wildcard_domain,omitempty"`
@@ -68,6 +69,7 @@ type ServerInfo struct {
 	SSHHosts          []string            `json:"ssh_hosts,omitempty"`
 	SSHKeys           []string            `json:"ssh_keys,omitempty"`
 	AutonomousEnabled bool                `json:"autonomous_enabled"`
+	BrainEnabled      bool                `json:"brain_enabled"`
 	Capabilities      *ServerCapabilities `json:"capabilities"`
 }
 
@@ -244,6 +246,7 @@ func (h *Hub) collectServerInfo(ctx context.Context, r *http.Request) ServerInfo
 
 	h.capMu.RLock()
 	autoEnabled := h.cfg.AutonomousEnabled
+	brainEnabled := h.cfg.BrainEnabled
 	llmEnabled := h.llmProxyEnabled
 	var ext map[string]any
 	if len(h.customCaps) > 0 {
@@ -271,6 +274,7 @@ func (h *Hub) collectServerInfo(ctx context.Context, r *http.Request) ServerInfo
 
 	caps := &ServerCapabilities{
 		AutonomousEnabled:     autoEnabled,
+		BrainEnabled:          brainEnabled,
 		SSHTunnelEnabled:      true,
 		LLMProxyEnabled:       llmEnabled,
 		PreviewWildcardDomain: h.previewDomain,
@@ -295,6 +299,7 @@ func (h *Hub) collectServerInfo(ctx context.Context, r *http.Request) ServerInfo
 		SSHHosts:          sshHosts,
 		SSHKeys:           sshKeys,
 		AutonomousEnabled: autoEnabled,
+		BrainEnabled:      brainEnabled,
 		Capabilities:      caps,
 	}
 }

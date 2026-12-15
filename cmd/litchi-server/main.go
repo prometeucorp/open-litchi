@@ -37,6 +37,7 @@ type serverConfig struct {
 	PreviewDomain       string
 	PreviewScheme       string
 	Autonomous          bool
+	Brain               bool
 	GitHubWebhookSecret string
 	AnthropicUpstream   string
 	OpenAIUpstream      string
@@ -99,11 +100,12 @@ func main() {
 
 	localURL := browserOpenURL(cfg.ListenAddr)
 	log.Printf(
-		"litchi-server %s listening on http://%s (data-dir=%s autonomous=%v preview-domain=%q node-token=%v operator-auth=%v public-url=%v llm-proxy=%v)",
+		"litchi-server %s listening on http://%s (data-dir=%s autonomous=%v brain=%v preview-domain=%q node-token=%v operator-auth=%v public-url=%v llm-proxy=%v)",
 		version.Version,
 		cfg.ListenAddr,
 		cfg.DataDir,
 		cfg.Autonomous,
+		cfg.Brain,
 		cfg.PreviewDomain,
 		cfg.NodeToken != "",
 		cfg.AuthToken != "",
@@ -161,6 +163,9 @@ func buildHub(st *store.Store, cfg serverConfig) (*hub.Hub, error) {
 	if cfg.Autonomous && !autonomousCompiledIn {
 		return nil, errors.New("autonomous mode is disabled in coreonly builds (rebuild without -tags coreonly or pass --autonomous=false)")
 	}
+	if cfg.Brain && !brainCompiledIn {
+		return nil, errors.New("brain mode is disabled in coreonly builds (rebuild without -tags coreonly or pass --brain=false)")
+	}
 	h := hub.New(hub.Config{
 		Store:             st,
 		DataDir:           cfg.DataDir,
@@ -172,8 +177,13 @@ func buildHub(st *store.Store, cfg serverConfig) (*hub.Hub, error) {
 		PreviewDomain:     cfg.PreviewDomain,
 		PreviewScheme:     cfg.PreviewScheme,
 		AutonomousEnabled: cfg.Autonomous,
+		BrainEnabled:      cfg.Brain,
 	})
 	if err := attachAutonomousServer(h, cfg); err != nil {
+		_ = h.Close()
+		return nil, err
+	}
+	if err := attachBrainServer(h, cfg); err != nil {
 		_ = h.Close()
 		return nil, err
 	}
@@ -202,6 +212,7 @@ func parseServerConfig(
 	previewDomain := fs.String("preview-domain", "", "Optional wildcard Review App preview domain (e.g. preview.litchi.dev)")
 	previewScheme := fs.String("preview-scheme", "", "Optional preview URL scheme: http or https (inferred from --public-url if omitted)")
 	autonomous := fs.Bool("autonomous", autonomousCompiledIn, "Enable Layer 2 Autonomous Runner (AgentRuns, Automations, Notifications, LLM Proxy)")
+	brain := fs.Bool("brain", brainCompiledIn, "Enable Layer 3 Brain Core (multi-workspace Slack integration & incoming thread feed)")
 	githubWebhookSecret := fs.String("github-webhook-secret", "", "Optional HMAC-SHA256 secret for POST /api/v1/webhooks/github")
 	anthropicUpstream := fs.String("anthropic-upstream", "", "Optional Anthropic API upstream base URL for the LLM proxy")
 	openaiUpstream := fs.String("openai-upstream", "", "Optional OpenAI API upstream base URL for the LLM proxy")
@@ -251,6 +262,7 @@ func parseServerConfig(
 		PreviewDomain:       getEnvWith(lookupEnv, "LITCHI_PREVIEW_DOMAIN"),
 		PreviewScheme:       getEnvWith(lookupEnv, "LITCHI_PREVIEW_SCHEME"),
 		Autonomous:          envBoolOrDefaultWith(lookupEnv, "LITCHI_AUTONOMOUS", autonomousCompiledIn),
+		Brain:               envBoolOrDefaultWith(lookupEnv, "LITCHI_BRAIN", brainCompiledIn),
 		GitHubWebhookSecret: getEnvWith(lookupEnv, "LITCHI_GITHUB_WEBHOOK_SECRET"),
 		AnthropicUpstream:   getEnvWith(lookupEnv, "LITCHI_ANTHROPIC_UPSTREAM"),
 		OpenAIUpstream:      getEnvWith(lookupEnv, "LITCHI_OPENAI_UPSTREAM"),
@@ -283,6 +295,9 @@ func parseServerConfig(
 	if visited["autonomous"] {
 		cfg.Autonomous = *autonomous
 	}
+	if visited["brain"] {
+		cfg.Brain = *brain
+	}
 	if visited["github-webhook-secret"] {
 		cfg.GitHubWebhookSecret = *githubWebhookSecret
 	}
@@ -304,6 +319,9 @@ func parseServerConfig(
 
 	if cfg.Autonomous && !autonomousCompiledIn {
 		return serverConfig{}, errors.New("autonomous mode is disabled in coreonly builds (rebuild without -tags coreonly or pass --autonomous=false)")
+	}
+	if cfg.Brain && !brainCompiledIn {
+		return serverConfig{}, errors.New("brain mode is disabled in coreonly builds (rebuild without -tags coreonly or pass --brain=false)")
 	}
 
 	return cfg, nil

@@ -6,6 +6,7 @@ export interface RecommendedURL {
 
 export interface ServerCapabilities {
   autonomous_enabled: boolean;
+  brain_enabled?: boolean;
   ssh_tunnel_enabled: boolean;
   llm_proxy_enabled?: boolean;
   preview_wildcard_domain?: string;
@@ -29,6 +30,7 @@ export interface ServerInfo {
   ssh_hosts?: string[];
   ssh_keys?: string[];
   autonomous_enabled?: boolean;
+  brain_enabled?: boolean;
   capabilities?: ServerCapabilities;
 }
 
@@ -38,6 +40,14 @@ export function isAutonomousEnabled(info: ServerInfo | null | undefined): boolea
     return info.capabilities.autonomous_enabled;
   }
   return Boolean(info.autonomous_enabled);
+}
+
+export function isBrainEnabled(info: ServerInfo | null | undefined): boolean {
+  if (!info) return false;
+  if (typeof info.capabilities?.brain_enabled === 'boolean') {
+    return info.capabilities.brain_enabled;
+  }
+  return Boolean(info.brain_enabled);
 }
 
 export function isSshTunnelEnabled(info: ServerInfo | null | undefined): boolean {

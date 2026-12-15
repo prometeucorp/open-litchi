@@ -2,7 +2,8 @@ import { useCallback, useEffect, useState } from 'react';
 
 export type HubSection = 'environments' | 'projects' | 'fleet' | 'settings';
 export type AutonomousSection = 'runs' | 'automations';
-export type NavSection = HubSection | AutonomousSection;
+export type BrainSection = 'brain';
+export type NavSection = HubSection | AutonomousSection | BrainSection;
 
 export type AppRoute =
   | { space: 'hub'; section: 'environments'; envId: string | null; tab?: string }
@@ -10,7 +11,8 @@ export type AppRoute =
   | { space: 'hub'; section: 'fleet' }
   | { space: 'hub'; section: 'settings'; tab?: string }
   | { space: 'autonomous'; section: 'runs'; runId: string | null; tab?: string }
-  | { space: 'autonomous'; section: 'automations' };
+  | { space: 'autonomous'; section: 'automations' }
+  | { space: 'brain'; section: 'brain'; threadId: string | null };
 
 function decodeSegment(seg: string): string {
   try {
@@ -64,6 +66,20 @@ export function parseRoute(pathname: string, search: string): AppRoute {
     };
   }
 
+  if (segments[0] === 'brain') {
+    const threadId =
+      segments[1] === 'threads'
+        ? segments[2] || null
+        : segments[1] && segments[1] !== 'inbox'
+          ? segments[1]
+          : null;
+    return {
+      space: 'brain',
+      section: 'brain',
+      threadId,
+    };
+  }
+
   // Fallback for unknown paths -> Hub Environments
   return {
     space: 'hub',
@@ -93,6 +109,10 @@ export function buildRouteUrl(route: AppRoute): string {
         : '/autonomous/runs';
     case 'automations':
       return '/autonomous/automations';
+    case 'brain':
+      return route.threadId
+        ? `/brain/threads/${encodeURIComponent(route.threadId)}`
+        : '/brain';
   }
 }
 
