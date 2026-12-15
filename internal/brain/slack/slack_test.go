@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	brainslack "github.com/prometeucorp/open-litchi/internal/brain/slack"
@@ -101,6 +102,16 @@ func TestRefreshSessionHeadlessSingleAttemptPerExpiredToken(t *testing.T) {
 	counterFile := filepath.Join(dir, "calls.log")
 	binFile := filepath.Join(dir, "fake-slackcli")
 
+	var authOK atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if authOK.Load() {
+			_, _ = w.Write([]byte(`{"ok":true,"team_id":"T_CAPIM"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":false,"error":"invalid_auth"}`))
+	}))
+	defer srv.Close()
+
 	writeWS := func(xoxc string) {
 		t.Helper()
 		raw := `{
@@ -109,7 +120,7 @@ func TestRefreshSessionHeadlessSingleAttemptPerExpiredToken(t *testing.T) {
     "T_CAPIM": {
       "workspace_id": "T_CAPIM",
       "workspace_name": "Capim",
-      "workspace_url": "https://capim.slack.com",
+      "workspace_url": "` + srv.URL + `",
       "xoxc_token": "` + xoxc + `",
       "xoxd_token": "xoxd-cookie-1"
     }
@@ -159,7 +170,7 @@ func TestRefreshSessionHeadlessSingleAttemptPerExpiredToken(t *testing.T) {
 	// Now update fake-slackcli to actually rotate the token when re-invoked after new creds / reset.
 	rotateScript := "#!/bin/sh\necho \"$@\" >> \"" + counterFile + "\"\n" +
 		"cat <<'EOF' > \"" + wsFile + "\"\n" +
-		`{"default_workspace":"T_CAPIM","workspaces":{"T_CAPIM":{"workspace_id":"T_CAPIM","workspace_name":"Capim","workspace_url":"https://capim.slack.com","xoxc_token":"xoxc-fresh-2","xoxd_token":"xoxd-cookie-2"}}}` +
+		`{"default_workspace":"T_CAPIM","workspaces":{"T_CAPIM":{"workspace_id":"T_CAPIM","workspace_name":"Capim","workspace_url":"` + srv.URL + `","xoxc_token":"xoxc-fresh-2","xoxd_token":"xoxd-cookie-2"}}}` +
 		"\nEOF\nexit 0\n"
 	if err := os.WriteFile(binFile, []byte(rotateScript), 0o755); err != nil {
 		t.Fatalf("write rotating fake-slackcli: %v", err)
@@ -172,6 +183,12 @@ func TestRefreshSessionHeadlessSingleAttemptPerExpiredToken(t *testing.T) {
 	refreshed, err := cli.LoadBrowserCreds("T_CAPIM")
 	if err != nil || refreshed.XoxcToken != "xoxc-fresh-2" {
 		t.Fatalf("expected rotated xoxc-fresh-2, got %+v (err=%v)", refreshed, err)
+	}
+
+	// Unchanged tokens that Slack still accepts (transient auth error) must not count as expired.
+	authOK.Store(true)
+	if err := cli.RefreshSessionHeadlessForProfile(context.Background(), "T_CAPIM"); err != nil {
+		t.Fatalf("expected unchanged-but-valid tokens to pass refresh, got: %v", err)
 	}
 }
 

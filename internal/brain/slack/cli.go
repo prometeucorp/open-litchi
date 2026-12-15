@@ -1106,7 +1106,7 @@ func (c *Client) RefreshSessionHeadlessForProfile(ctx context.Context, profile s
 		c.refreshMu.Unlock()
 		if profile != "" && beforeFP != "" {
 			if after, lErr := c.LoadBrowserCreds(profile); lErr != nil || after.Fingerprint() == beforeFP {
-				return fmt.Errorf("%w: browser session expired — please re-authenticate", ErrAuthExpired)
+				return c.verifyBrowserCreds(ctx, profile)
 			}
 		}
 		return nil
@@ -1138,13 +1138,15 @@ func (c *Client) RefreshSessionHeadlessForProfile(ctx context.Context, profile s
 	// Verify whether headless refresh actually produced new credentials for profile.
 	if err == nil && profile != "" && beforeFP != "" {
 		if after, lErr := c.LoadBrowserCreds(profile); lErr != nil || after.Fingerprint() == beforeFP {
-			err = fmt.Errorf("%w: stored browser session is no longer valid — please re-authenticate", ErrAuthExpired)
+			// Unchanged tokens are often still valid (the auth error that triggered the refresh
+			// was transient, e.g. after sleep/wake): only declare expiry if Slack rejects them.
+			err = c.verifyBrowserCreds(ctx, profile)
 		}
 	}
 
 	c.refreshMu.Lock()
 	if err != nil {
-		if profile != "" && beforeFP != "" && !c.interactiveLogin.Load() {
+		if errors.Is(err, ErrAuthExpired) && profile != "" && beforeFP != "" && !c.interactiveLogin.Load() {
 			if c.failedRefreshFP == nil {
 				c.failedRefreshFP = make(map[string]string)
 			}
@@ -1163,6 +1165,33 @@ func (c *Client) RefreshSessionHeadlessForProfile(ctx context.Context, profile s
 	c.refreshMu.Unlock()
 	c.InvalidateCaches()
 	return err
+}
+
+// verifyBrowserCreds calls auth.test with profile's stored browser tokens. It returns nil
+// when Slack accepts them, ErrAuthExpired when Slack rejects them, and a plain error for
+// transient failures (network, rate limit) so callers retry instead of demanding re-auth.
+func (c *Client) verifyBrowserCreds(ctx context.Context, profile string) error {
+	creds, err := c.LoadBrowserCreds(profile)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrAuthExpired, err)
+	}
+	vCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	body, status, err := c.BrowserAPIPost(vCtx, creds, "auth.test", nil)
+	if err != nil {
+		return fmt.Errorf("verify browser session: %w", err)
+	}
+	var r slackAuthTestResponse
+	if jErr := json.Unmarshal(body, &r); jErr != nil {
+		return fmt.Errorf("verify browser session: invalid auth.test response (HTTP %d)", status)
+	}
+	if r.OK {
+		return nil
+	}
+	if isAuthErrorCode(r.Error) {
+		return fmt.Errorf("%w: stored browser session is no longer valid — please re-authenticate", ErrAuthExpired)
+	}
+	return fmt.Errorf("verify browser session: %s", firstNonEmpty(r.Error, fmt.Sprintf("HTTP %d", status)))
 }
 
 // ReadThread fetches up to limit messages from a thread in (profile, channelID).
