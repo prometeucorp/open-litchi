@@ -34,6 +34,11 @@ export interface BrainModuleProps {
   onApiError: (err: unknown, silent?: boolean) => void;
 }
 
+interface ServerConfirmedMatches {
+  query: string;
+  ids: Record<string, boolean>;
+}
+
 interface ActiveThreadFilters {
   workspaceFilter: string;
   kindFilter: FeedKindFilter;
@@ -169,7 +174,10 @@ export function BrainModule({
   const [messagesByThreadId, setMessagesByThreadId] = useState<Record<string, ThreadMessage[]>>(
     {},
   );
-  const [serverConfirmedIds, setServerConfirmedIds] = useState<Record<string, boolean>>({});
+  const [serverConfirmed, setServerConfirmed] = useState<ServerConfirmedMatches>({
+    query: '',
+    ids: {},
+  });
   const [unreadTotal, setUnreadTotal] = useState(0);
 
   // Debounce text search for server queries while clearing immediately when emptied
@@ -209,8 +217,8 @@ export function BrainModule({
   activeFiltersRef.current = activeServerFilters;
   const messagesByThreadIdRef = useRef(messagesByThreadId);
   messagesByThreadIdRef.current = messagesByThreadId;
-  const serverConfirmedIdsRef = useRef(serverConfirmedIds);
-  serverConfirmedIdsRef.current = serverConfirmedIds;
+  const serverConfirmedRef = useRef(serverConfirmed);
+  serverConfirmedRef.current = serverConfirmed;
   const nextCursorRef = useRef<string | null>(nextCursor);
   nextCursorRef.current = nextCursor;
   const loadedPageCountRef = useRef(1);
@@ -258,16 +266,16 @@ export function BrainModule({
       }
 
       setThreads((prev) => prev.filter((t) => !removedSet.has(t.id)));
-      setServerConfirmedIds((prev) => {
+      setServerConfirmed((prev) => {
         let changed = false;
-        const next = { ...prev };
+        const nextIds = { ...prev.ids };
         for (const id of removedSet) {
-          if (id in next) {
-            delete next[id];
+          if (id in nextIds) {
+            delete nextIds[id];
             changed = true;
           }
         }
-        return changed ? next : prev;
+        return changed ? { query: prev.query, ids: nextIds } : prev;
       });
       setMessagesByThreadId((prev) => {
         let changed = false;
@@ -324,7 +332,11 @@ export function BrainModule({
       setThreads((prev) => {
         const filters = activeFiltersRef.current;
         const knownMsgs = incomingMsgs ?? messagesByThreadIdRef.current[incoming.id];
-        const isConfirmed = Boolean(serverConfirmedIdsRef.current[incoming.id]);
+        const confirmed = serverConfirmedRef.current;
+        const isConfirmed =
+          Boolean(filters.query.trim()) &&
+          confirmed.query === filters.query.trim() &&
+          Boolean(confirmed.ids[incoming.id]);
         const matches =
           threadMatchesScopeAndKind(incoming, filters) &&
           threadMatchesQuery(incoming, filters.query, knownMsgs, isConfirmed);
@@ -478,7 +490,7 @@ export function BrainModule({
         );
 
         loadedPageCountRef.current = Math.max(1, pagesFetched);
-        setServerConfirmedIds(confirmedMap);
+        setServerConfirmed({ query: filters.query.trim(), ids: confirmedMap });
         setThreads(merged);
         setHasMore(more);
         setNextCursor(cursor);
@@ -488,6 +500,9 @@ export function BrainModule({
         }
       } catch (err) {
         if (seq === fetchSeqRef.current) {
+          setServerConfirmed((prev) =>
+            prev.query === filters.query.trim() ? prev : { query: '', ids: {} },
+          );
           handleBrainError(err, silent);
         }
       } finally {
@@ -517,12 +532,14 @@ export function BrainModule({
       const more = Boolean(res.has_more) && Boolean(res.next_cursor);
       loadedPageCountRef.current += 1;
       if (page.length > 0) {
-        setServerConfirmedIds((prev) => {
-          const next = { ...prev };
+        const confirmedQuery = filters.query.trim();
+        setServerConfirmed((prev) => {
+          const baseIds = prev.query === confirmedQuery ? prev.ids : {};
+          const nextIds = { ...baseIds };
           for (const row of page) {
-            next[row.id] = true;
+            nextIds[row.id] = true;
           }
-          return next;
+          return { query: confirmedQuery, ids: nextIds };
         });
       }
       setThreads((prev) => deduplicateAndSortThreads([...prev, ...page]));
@@ -762,8 +779,8 @@ export function BrainModule({
       threads={threads}
       selectedThreadSnapshot={selectedThreadSnapshot}
       messagesByThreadId={messagesByThreadId}
-      serverConfirmedIds={serverConfirmedIds}
-      debouncedQuery={debouncedQuery}
+      serverConfirmedQuery={serverConfirmed.query}
+      serverConfirmedIds={serverConfirmed.ids}
       selectedThreadId={selectedThreadId}
       unreadTotal={unreadTotal}
       loadingThreads={loadingThreads}

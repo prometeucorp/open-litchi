@@ -58,8 +58,8 @@ export interface BrainInboxViewProps {
   threads: IncomingThread[];
   selectedThreadSnapshot: IncomingThread | null;
   messagesByThreadId: Record<string, ThreadMessage[]>;
+  serverConfirmedQuery: string;
   serverConfirmedIds: Record<string, boolean>;
-  debouncedQuery: string;
   selectedThreadId: string | null;
   unreadTotal: number;
   loadingThreads: boolean;
@@ -94,8 +94,8 @@ export function BrainInboxView({
   threads,
   selectedThreadSnapshot,
   messagesByThreadId,
+  serverConfirmedQuery,
   serverConfirmedIds,
-  debouncedQuery,
   selectedThreadId,
   unreadTotal,
   loadingThreads,
@@ -168,8 +168,9 @@ export function BrainInboxView({
   // active debounced query (including earlier-message hits) are preserved, and cached message
   // transcripts are also searched alongside thread labels.
   const filteredThreads = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const queryMatchesSynced = searchQuery.trim() === debouncedQuery.trim();
+    const trimmedQuery = searchQuery.trim();
+    const q = trimmedQuery.toLowerCase();
+    const queryIsConfirmed = trimmedQuery !== '' && trimmedQuery === serverConfirmedQuery;
     return threads.filter((th) => {
       if (workspaceFilter !== 'all' && th.profile !== workspaceFilter) {
         return false;
@@ -195,7 +196,7 @@ export function BrainInboxView({
         return false;
       }
       if (q) {
-        if (queryMatchesSynced && serverConfirmedIds[th.id]) {
+        if (queryIsConfirmed && serverConfirmedIds[th.id]) {
           return true;
         }
         const hay = `${th.channel_name} ${th.workspace_name} ${th.last_author_name} ${
@@ -210,11 +211,6 @@ export function BrainInboxView({
               .includes(q),
           );
         }
-        // While waiting for the 220ms debounced server search to inspect unhydrated message
-        // history in SQLite, keep already-loaded rows visible until the server responds.
-        if (!queryMatchesSynced) {
-          return true;
-        }
         return false;
       }
       return true;
@@ -224,7 +220,7 @@ export function BrainInboxView({
     workspaceFilter,
     kindFilter,
     searchQuery,
-    debouncedQuery,
+    serverConfirmedQuery,
     serverConfirmedIds,
     messagesByThreadId,
   ]);
