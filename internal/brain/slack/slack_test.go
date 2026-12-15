@@ -304,3 +304,85 @@ exit 1
 		t.Fatalf("expected exactly 2 cached subprocess calls (--version and auth list), got %d: %q", len(callLines), string(callsRaw))
 	}
 }
+
+// newUnchangedRefreshClient wires a fake slackcli whose headless login exits 0 without
+// rotating tokens, against a workspace whose auth.test is served by handler.
+func newUnchangedRefreshClient(t *testing.T, handler http.HandlerFunc) (*brainslack.Client, func() int) {
+	t.Helper()
+	dir := t.TempDir()
+	wsFile := filepath.Join(dir, "workspaces.json")
+	counterFile := filepath.Join(dir, "calls.log")
+	binFile := filepath.Join(dir, "fake-slackcli")
+
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	raw := `{"default_workspace":"T_CAPIM","workspaces":{"T_CAPIM":{"workspace_id":"T_CAPIM","workspace_name":"Capim","workspace_url":"` +
+		srv.URL + `","xoxc_token":"xoxc-same","xoxd_token":"xoxd-same"}}}`
+	if err := os.WriteFile(wsFile, []byte(raw), 0o600); err != nil {
+		t.Fatalf("write workspaces.json: %v", err)
+	}
+	script := "#!/bin/sh\necho \"$@\" >> \"" + counterFile + "\"\nexit 0\n"
+	if err := os.WriteFile(binFile, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-slackcli: %v", err)
+	}
+
+	cli := brainslack.NewClient()
+	cli.BinaryPath = binFile
+	cli.WorkspacesPath = wsFile
+	calls := func() int {
+		b, _ := os.ReadFile(counterFile)
+		return strings.Count(string(b), "\n")
+	}
+	return cli, calls
+}
+
+func TestRefreshUnchangedButValidTokensIsNotExpired(t *testing.T) {
+	cli, calls := newUnchangedRefreshClient(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true,"team_id":"T_CAPIM"}`))
+	})
+	if err := cli.RefreshSessionHeadlessForProfile(context.Background(), "T_CAPIM"); err != nil {
+		t.Fatalf("expected nil for unchanged-but-valid tokens after headless command, got: %v", err)
+	}
+	if n := calls(); n != 1 {
+		t.Fatalf("expected headless command to run once, got %d", n)
+	}
+}
+
+func TestRefreshTransientVerifyFailureIsRetryable(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		handler http.HandlerFunc
+	}{
+		{"rate_limited", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+		}},
+		{"server_error", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("bad gateway"))
+		}},
+		{"network_failure", func(w http.ResponseWriter, r *http.Request) {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Fatal("hijack unsupported")
+			}
+			conn, _, _ := hj.Hijack()
+			_ = conn.Close()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cli, calls := newUnchangedRefreshClient(t, tc.handler)
+			for i := 1; i <= 2; i++ {
+				err := cli.RefreshSessionHeadlessForProfile(context.Background(), "T_CAPIM")
+				if err == nil || errors.Is(err, brainslack.ErrAuthExpired) {
+					t.Fatalf("attempt %d: expected transient non-auth error, got: %v", i, err)
+				}
+			}
+			// The fingerprint must not be blocked: the retry runs the headless command again.
+			if n := calls(); n != 2 {
+				t.Fatalf("expected headless command on every retry, got %d", n)
+			}
+		})
+	}
+}
