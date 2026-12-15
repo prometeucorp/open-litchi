@@ -89,6 +89,13 @@ export function AutonomousModule({
   const hasAutoSelectedRef = useRef(false);
   const callbacksRef = useRef(callbacks);
   callbacksRef.current = callbacks;
+  const onNavigateRunRef = useRef(onNavigateRun);
+  onNavigateRunRef.current = onNavigateRun;
+  const activeSectionRef = useRef(activeSection);
+  activeSectionRef.current = activeSection;
+  const selectedRunIdRef = useRef(selectedRunId);
+  selectedRunIdRef.current = selectedRunId;
+  const lastRunBridgeJsonRef = useRef<string>('');
 
   const handleL2Error = useCallback(
     (err: unknown, silent = false) => {
@@ -119,21 +126,26 @@ export function AutonomousModule({
       try {
         const list = await autonomousApi.listRuns();
         const safe = Array.isArray(list) ? list : [];
-        setRuns(safe);
+        setRuns((prev) => {
+          if (prev.length === safe.length && JSON.stringify(prev) === JSON.stringify(safe)) {
+            return prev;
+          }
+          return safe;
+        });
         if (
-          activeSection === 'runs' &&
-          !selectedRunId &&
+          activeSectionRef.current === 'runs' &&
+          !selectedRunIdRef.current &&
           !hasAutoSelectedRef.current &&
           safe.length > 0
         ) {
           hasAutoSelectedRef.current = true;
-          onNavigateRun(sortRunsATC(safe)[0].id);
+          onNavigateRunRef.current(sortRunsATC(safe)[0].id);
         }
       } catch (err) {
         handleL2Error(err, silent);
       }
     },
-    [activeSection, selectedRunId, onNavigateRun, handleL2Error],
+    [handleL2Error],
   );
 
   const fetchMeta = useCallback(
@@ -153,8 +165,18 @@ export function AutonomousModule({
             return [] as NotificationChannel[];
           }),
         ]);
-        setAutomations(Array.isArray(autoList) ? autoList : []);
-        setNotifications(Array.isArray(notifList) ? notifList : []);
+        const safeAutos = Array.isArray(autoList) ? autoList : [];
+        const safeNotifs = Array.isArray(notifList) ? notifList : [];
+        setAutomations((prev) =>
+          prev.length === safeAutos.length && JSON.stringify(prev) === JSON.stringify(safeAutos)
+            ? prev
+            : safeAutos,
+        );
+        setNotifications((prev) =>
+          prev.length === safeNotifs.length && JSON.stringify(prev) === JSON.stringify(safeNotifs)
+            ? prev
+            : safeNotifs,
+        );
       } catch (err) {
         handleL2Error(err, silent);
       }
@@ -167,9 +189,19 @@ export function AutonomousModule({
     void fetchRuns(true);
     void fetchMeta(true);
     const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       void fetchRuns(true);
     }, 4000);
-    return () => window.clearInterval(timer);
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        void fetchRuns(true);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [authRequired, fetchRuns, fetchMeta]);
 
   useEffect(() => {
@@ -213,17 +245,20 @@ export function AutonomousModule({
   }, [runs]);
 
   useEffect(() => {
+    const serialized = JSON.stringify(activeRunByEnvId);
+    if (lastRunBridgeJsonRef.current === serialized) return;
+    lastRunBridgeJsonRef.current = serialized;
     callbacksRef.current.onRunBridgeChange({
       onLaunchRun: (envId: string) => {
         setNewRunEnvId(envId);
         setNewRunOpen(true);
       },
       onInspectRun: (runId: string) => {
-        onNavigateRun(runId);
+        onNavigateRunRef.current(runId);
       },
       activeRunByEnvId,
     });
-  }, [activeRunByEnvId, onNavigateRun]);
+  }, [activeRunByEnvId]);
 
   // Report Project blueprint extension slot
   useEffect(() => {

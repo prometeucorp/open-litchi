@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -69,8 +69,21 @@ export function SlackSettingsTab({
   const [localNowMs, setLocalNowMs] = useState(() => Date.now());
   useEffect(() => {
     if (typeof externalNowMs === 'number') return;
-    const timer = window.setInterval(() => setLocalNowMs(Date.now()), 15000);
-    return () => window.clearInterval(timer);
+    const tick = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      setLocalNowMs(Date.now());
+    };
+    const onVisibility = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        setLocalNowMs(Date.now());
+      }
+    };
+    const timer = window.setInterval(tick, 15000);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [externalNowMs]);
   const nowMs = externalNowMs ?? localNowMs;
   const workspaces = useMemo(() => status?.workspaces ?? [], [status]);
@@ -182,7 +195,10 @@ export function SlackSettingsTab({
     }
   }, []);
 
+  const lastAutoCatalogLoadKeyRef = useRef<string>('');
+
   useEffect(() => {
+    lastAutoCatalogLoadKeyRef.current = '';
     if (activeWorkspace?.profile) {
       void loadChannels(activeWorkspace.profile);
     } else {
@@ -190,16 +206,21 @@ export function SlackSettingsTab({
     }
   }, [activeWorkspace?.profile, loadChannels]);
 
-  // Reload channels automatically when background initial catalog sync populates SQLite
+  // Reload channels automatically once per (profile, catalog_channels_count) when background
+  // initial catalog sync populates SQLite — guarded by ref so API errors or empty filtered
+  // responses can never re-trigger an infinite reload loop when channelsLoading flips false.
   useEffect(() => {
-    if (
-      activeWorkspace?.profile &&
-      channels.length === 0 &&
-      activeWorkspace.catalog_channels_count > 0 &&
-      !channelsLoading
-    ) {
-      void loadChannels(activeWorkspace.profile);
+    const profile = activeWorkspace?.profile;
+    const catalogCount = activeWorkspace?.catalog_channels_count ?? 0;
+    if (!profile || catalogCount <= 0 || channels.length > 0 || channelsLoading) {
+      return;
     }
+    const autoKey = `${profile}:${catalogCount}`;
+    if (lastAutoCatalogLoadKeyRef.current === autoKey) {
+      return;
+    }
+    lastAutoCatalogLoadKeyRef.current = autoKey;
+    void loadChannels(profile);
   }, [
     activeWorkspace?.profile,
     activeWorkspace?.catalog_channels_count,

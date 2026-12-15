@@ -266,6 +266,8 @@ final class ServerController {
     private var isQuitting = false
     private var isRestarting = false
     private var notifiedInitialReady = false
+    private var cachedBundledIdentity: (version: String, commit: String)?
+    private var didCheckBundledIdentity = false
 
     init() {
         self.config = LitchiRuntimeConfig.loadOrInitialize()
@@ -326,6 +328,46 @@ final class ServerController {
         config.buildAutoLoginURL(serverBinaryPath: serverBinaryPath)
     }
 
+    private func bundledServerIdentity() -> (version: String, commit: String)? {
+        if didCheckBundledIdentity {
+            return cachedBundledIdentity
+        }
+        didCheckBundledIdentity = true
+        guard let dir = bundledBinDir else { return nil }
+        let bin = (dir as NSString).appendingPathComponent("litchi-server")
+        guard FileManager.default.isExecutableFile(atPath: bin) else { return nil }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: bin)
+        proc.arguments = ["--version"]
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = Pipe()
+        do {
+            try proc.run()
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0,
+                  let raw = String(data: data, encoding: .utf8)?
+                      .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty else {
+                return nil
+            }
+            // Format: "v0.4.1 (commit c5d209a, built ...)"
+            let verPart = raw.split(separator: " ").first.map(String.init) ?? ""
+            var commitPart = ""
+            if let range = raw.range(of: "commit ") {
+                let after = raw[range.upperBound...]
+                commitPart = after.split { $0 == "," || $0 == ")" || $0 == " " }.first.map(String.init) ?? ""
+            }
+            let identity = (version: verPart, commit: commitPart)
+            cachedBundledIdentity = identity
+            return identity
+        } catch {
+            return nil
+        }
+    }
+
     func start() {
         config = LitchiRuntimeConfig.loadOrInitialize()
         state = .starting
@@ -337,10 +379,22 @@ final class ServerController {
             return
         }
 
-        probeHealth { [weak self] healthy, version in
+        probeHealth { [weak self] healthy, version, commit in
             guard let self = self else { return }
             if healthy {
-                let mode: ServerSupervisionMode = self.isLaunchAgentRunning()
+                let launchAgentActive = self.isLaunchAgentRunning()
+                if launchAgentActive,
+                   self.isLaunchAgentInstalled,
+                   let serverBin = self.serverBinaryPath,
+                   (try? String(contentsOfFile: self.launchAgentPlistPath, encoding: .utf8))?.contains(serverBin) == true,
+                   let bundled = self.bundledServerIdentity(),
+                   ((!bundled.version.isEmpty && bundled.version != version) ||
+                    (!bundled.commit.isEmpty && !commit.isEmpty && bundled.commit != commit)) {
+                    // Bundled litchi-server was upgraded in-place; restart LaunchAgent so new server & Web UI load.
+                    self.restart()
+                    return
+                }
+                let mode: ServerSupervisionMode = launchAgentActive
                     ? .launchAgent
                     : (self.childProcess?.isRunning == true ? .appProcess : .externalDaemon)
                 self.markRunning(version: version, mode: mode)
@@ -388,7 +442,7 @@ final class ServerController {
 
     private func periodicHealthCheck() {
         guard !isQuitting && !isRestarting else { return }
-        probeHealth { [weak self] healthy, version in
+        probeHealth { [weak self] healthy, version, _ in
             guard let self = self, !self.isQuitting, !self.isRestarting else { return }
             if healthy {
                 let mode: ServerSupervisionMode
@@ -467,7 +521,7 @@ final class ServerController {
                 }
                 guard !self.isQuitting && !self.isRestarting else { return }
                 // Check if another instance (e.g. LaunchAgent) took the port
-                self.probeHealth { [weak self] healthy, version in
+                self.probeHealth { [weak self] healthy, version, _ in
                     guard let self = self else { return }
                     if healthy {
                         let mode: ServerSupervisionMode = self.isLaunchAgentRunning() ? .launchAgent : .externalDaemon
@@ -494,7 +548,7 @@ final class ServerController {
 
     private func waitForServerReady(attemptsLeft: Int) {
         guard !isQuitting else { return }
-        probeHealth { [weak self] healthy, version in
+        probeHealth { [weak self] healthy, version, _ in
             guard let self = self, !self.isQuitting else { return }
             if healthy {
                 let mode: ServerSupervisionMode = (self.childProcess?.isRunning == true)
@@ -670,9 +724,9 @@ final class ServerController {
         return Self.runCommand("/bin/launchctl", ["print", "gui/\(uid)/\(Self.launchAgentLabel)"]) == 0
     }
 
-    private func probeHealth(completion: @escaping (Bool, String) -> Void) {
+    private func probeHealth(completion: @escaping (Bool, String, String) -> Void) {
         guard let url = URL(string: "\(config.localBaseURL)/api/v1/health") else {
-            completion(false, "")
+            completion(false, "", "")
             return
         }
         var req = URLRequest(url: url)
@@ -686,11 +740,12 @@ final class ServerController {
                   let data = data,
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   (obj["ok"] as? Bool) == true else {
-                DispatchQueue.main.async { completion(false, "") }
+                DispatchQueue.main.async { completion(false, "", "") }
                 return
             }
             let ver = (obj["version"] as? String) ?? ""
-            DispatchQueue.main.async { completion(true, ver) }
+            let commit = (obj["commit"] as? String) ?? ""
+            DispatchQueue.main.async { completion(true, ver, commit) }
         }.resume()
     }
 
@@ -1778,6 +1833,7 @@ final class SecondaryPreviewWindowController: NSObject, NSWindowDelegate, WKNavi
     let window: NSWindow
     let webView: WKWebView
     private var currentURL: URL?
+    private var lastProcessTerminationRecovery: Date?
     var onClose: ((SecondaryPreviewWindowController) -> Void)?
 
     init(configuration: WKWebViewConfiguration, initialURL: URL?) {
@@ -1856,6 +1912,20 @@ final class SecondaryPreviewWindowController: NSObject, NSWindowDelegate, WKNavi
         return nil
     }
 
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard window.isVisible else { return }
+        let now = Date()
+        if let last = lastProcessTerminationRecovery, now.timeIntervalSince(last) < 5.0 {
+            return
+        }
+        lastProcessTerminationRecovery = now
+        if let url = currentURL ?? webView.url {
+            webView.load(URLRequest(url: url))
+        } else {
+            webView.reload()
+        }
+    }
+
     func windowWillClose(_ notification: Notification) {
         onClose?(self)
     }
@@ -1876,6 +1946,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     private var secondaryWindows: [SecondaryPreviewWindowController] = []
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
     private var hasLoadedControlTower = false
+    private var needsWebViewReloadOnShow = false
+    private var webContentCrashTimestamps: [Date] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -2390,13 +2462,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     // MARK: - Actions
 
     @objc private func showMainWindow() {
+        if needsWebViewReloadOnShow {
+            needsWebViewReloadOnShow = false
+            reloadControlTower()
+        }
         mainWindow.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
     @objc private func reloadControlTower() {
+        needsWebViewReloadOnShow = false
         if hasLoadedControlTower {
-            webView.reload()
+            if webView.url != nil {
+                webView.reload()
+            } else {
+                loadControlTower(url: server.autoLoginURL)
+            }
         } else {
             loadControlTower(url: server.autoLoginURL)
         }
@@ -2520,6 +2601,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let isLocalHost = (host == "127.0.0.1" || host == "localhost")
         let port = url.port ?? (url.scheme == "https" ? 443 : 80)
         return isLocalHost && port == server.config.listenPort
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        // If the window is hidden in the Menu Bar, defer respawning WebContent until reopened.
+        guard mainWindow.isVisible else {
+            needsWebViewReloadOnShow = true
+            return
+        }
+
+        let now = Date()
+        webContentCrashTimestamps.removeAll { now.timeIntervalSince($0) > 30.0 }
+        if webContentCrashTimestamps.count >= 3 {
+            hasLoadedControlTower = false
+            renderLoadingScreen(
+                message: "O processo WebKit foi encerrado repetidamente",
+                errorDetail: "Pressione ⌘R para recarregar a interface do Open Litchi."
+            )
+            return
+        }
+        webContentCrashTimestamps.append(now)
+        reloadControlTower()
     }
 
     func webView(

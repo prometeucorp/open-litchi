@@ -410,6 +410,16 @@ if [[ "$DO_INSTALL" -eq 1 ]]; then
     pkill -x "OpenLitchi" >/dev/null 2>&1 || true
   fi
 
+  # Also terminate any orphaned litchi-server running from the old bundle path
+  if pgrep -f "${DEST_APP}/Contents/Resources/bin/litchi-server" >/dev/null 2>&1; then
+    log "Stopping previous bundled litchi-server instance..."
+    pkill -TERM -f "${DEST_APP}/Contents/Resources/bin/litchi-server" >/dev/null 2>&1 || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      pgrep -f "${DEST_APP}/Contents/Resources/bin/litchi-server" >/dev/null 2>&1 || break
+      sleep 0.2
+    done
+  fi
+
   rm -rf "$DEST_APP"
   ditto "$APP_BUNDLE" "$DEST_APP"
   xattr -cr "$DEST_APP" >/dev/null 2>&1 || true
