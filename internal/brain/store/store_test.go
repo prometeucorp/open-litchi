@@ -408,4 +408,26 @@ func TestDMBackfillMergeAndThreadPagination(t *testing.T) {
 	if bridged.Thread.ID != frag1.Thread.ID || len(bridged.RemovedThreadIDs) != 1 || bridged.RemovedThreadIDs[0] != frag2.Thread.ID {
 		t.Fatalf("expected frag2 (%s) in RemovedThreadIDs after merge into frag1 (%s), got %+v", frag2.Thread.ID, frag1.Thread.ID, bridged)
 	}
+
+	// 7. Every IncomingThread exposes its exact keyset Cursor so client-side trimming can roll nextCursor back cleanly.
+	allPage, err := bs.ListThreadsCursor(ctx, brainstore.ThreadFilter{Limit: 10})
+	if err != nil {
+		t.Fatalf("ListThreadsCursor all: %v", err)
+	}
+	if len(allPage.Threads) < 2 {
+		t.Fatalf("expected at least 2 threads in store, got %d", len(allPage.Threads))
+	}
+	if allPage.Threads[0].Cursor == "" {
+		t.Fatalf("expected non-empty per-thread Cursor on %+v", allPage.Threads[0])
+	}
+	resumed, err := bs.ListThreadsCursor(ctx, brainstore.ThreadFilter{
+		Cursor: allPage.Threads[0].Cursor,
+		Limit:  10,
+	})
+	if err != nil {
+		t.Fatalf("ListThreadsCursor from row[0].Cursor: %v", err)
+	}
+	if len(resumed.Threads) == 0 || resumed.Threads[0].ID != allPage.Threads[1].ID {
+		t.Fatalf("expected row[0].Cursor continuation to start at row[1] (%s), got %+v", allPage.Threads[1].ID, resumed.Threads)
+	}
 }

@@ -727,7 +727,7 @@ export function Timeline({
   useEffect(() => {
     if (!stickToBottom || !scrollRef.current) return;
     scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-  }, [events.length, stickToBottom]);
+  }, [events, stickToBottom]);
 
   useEffect(() => {
     setStickToBottom(true);

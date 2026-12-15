@@ -193,7 +193,7 @@ export function EnvironmentDetailView({
         for (const item of list) {
           if (item.seq > lastSeqRef.current) lastSeqRef.current = item.seq;
         }
-        setEvents(list);
+        setEvents(list.length > 2000 ? list.slice(-2000) : list);
       })
       .catch(() => undefined);
 
@@ -323,7 +323,7 @@ export function EnvironmentDetailView({
     if (normalizedTab === 'logs') {
       logEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [logLines.length, normalizedTab]);
+  }, [logLines, normalizedTab]);
 
   const project = useMemo(
     () => (env?.project_id ? projects.find((p) => p.id === env.project_id) ?? null : null),

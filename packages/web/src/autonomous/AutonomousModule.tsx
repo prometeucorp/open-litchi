@@ -205,6 +205,18 @@ export function AutonomousModule({
   }, [authRequired, fetchRuns, fetchMeta]);
 
   useEffect(() => {
+    if (
+      activeSection === 'runs' &&
+      !selectedRunId &&
+      !hasAutoSelectedRef.current &&
+      runs.length > 0
+    ) {
+      hasAutoSelectedRef.current = true;
+      onNavigateRunRef.current(sortRunsATC(runs)[0].id);
+    }
+  }, [activeSection, selectedRunId, runs]);
+
+  useEffect(() => {
     if (activeSection === 'automations') {
       void fetchMeta(false);
     }

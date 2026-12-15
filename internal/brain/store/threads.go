@@ -72,6 +72,7 @@ type IncomingThread struct {
 	FirstSeenAt      time.Time  `json:"first_seen_at"`
 	LastEventAt      time.Time  `json:"last_event_at"`
 	LastEventUnixNs  int64      `json:"-"`
+	Cursor           string     `json:"cursor,omitempty"`
 	HydratedAt       *time.Time `json:"hydrated_at,omitempty"`
 }
 
@@ -199,6 +200,9 @@ func scanThread(scanner interface{ Scan(dest ...any) error }) (*IncomingThread, 
 	t.LastEventAt = l1store.ParseSQLiteTime(lastEventRaw, t.FirstSeenAt)
 	if t.LastEventUnixNs <= 0 && !t.LastEventAt.IsZero() {
 		t.LastEventUnixNs = t.LastEventAt.UnixNano()
+	}
+	if t.LastEventUnixNs > 0 && t.ID != "" {
+		t.Cursor = FormatThreadCursor(t.LastEventUnixNs, t.ID)
 	}
 	if hydratedRaw != nil {
 		ht := l1store.ParseSQLiteTime(hydratedRaw, time.Time{})
