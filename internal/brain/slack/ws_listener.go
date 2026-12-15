@@ -301,22 +301,29 @@ func (w *workspaceWorker) runLoop() {
 
 		if errors.Is(err, ErrAuthExpired) {
 			w.setState(WSStateReconnecting, "Refreshing Slack browser session…")
-			if rErr := w.manager.client.RefreshSessionHeadlessForProfile(w.ctx, w.profile); rErr == nil {
+			// A nil refresh error falls through to the backoff below: tokens may be accepted by
+			// auth.test yet still rejected by the WS handshake, and backoffIdx only resets after
+			// a real connection, so that case cannot hot-loop.
+			rErr := w.manager.client.RefreshSessionHeadlessForProfile(w.ctx, w.profile)
+			if rErr != nil && errors.Is(rErr, ErrAuthExpired) {
+				expiredFP := ""
+				if curCreds, cErr := w.manager.client.LoadBrowserCreds(w.profile); cErr == nil {
+					expiredFP = curCreds.Fingerprint()
+				}
+				w.setState(WSStateAuthExpired, "Browser session expired — click Re-authenticate to sign in again.")
+				if !w.waitForCredentialChange(expiredFP) {
+					w.setState(WSStateDisabled, "")
+					return
+				}
+				w.manager.client.ResetRefreshFailures(w.profile)
 				backoffIdx = 0
 				continue
 			}
-			expiredFP := ""
-			if curCreds, cErr := w.manager.client.LoadBrowserCreds(w.profile); cErr == nil {
-				expiredFP = curCreds.Fingerprint()
+			if rErr != nil {
+				// Transient failure while verifying (network, rate limit): retry with backoff
+				// instead of parking the worker until the user re-authenticates.
+				w.setState(WSStateReconnecting, RedactSecrets(rErr.Error()))
 			}
-			w.setState(WSStateAuthExpired, "Browser session expired — click Re-authenticate to sign in again.")
-			if !w.waitForCredentialChange(expiredFP) {
-				w.setState(WSStateDisabled, "")
-				return
-			}
-			w.manager.client.ResetRefreshFailures(w.profile)
-			backoffIdx = 0
-			continue
 		} else if errors.Is(err, ErrBrowserAuthRequired) || errors.Is(err, ErrProfileNotFound) {
 			w.setState(WSStateError, errText)
 		} else {
