@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +30,8 @@ const (
 	refreshCooldown      = 20 * time.Second
 	cliDetectCacheTTL    = 60 * time.Second
 	profilesCacheTTL     = 30 * time.Second
+	shellProbeCacheTTL   = 15 * time.Second
+	shellProbeTimeout    = 2 * time.Second
 	defaultSlackAPIBase  = "https://slack.com"
 	slackAppOriginHeader = "https://app.slack.com"
 )
@@ -193,16 +196,22 @@ type Client struct {
 	SlackAPIBaseURL       string
 	AllowTestLoopbackURLs bool
 	HTTPClient            *http.Client
+	// SystemSearchDirs overrides the system-wide fallback directories (such as
+	// /opt/homebrew/bin and /usr/local/bin) when non-nil; primarily used by hermetic tests.
+	SystemSearchDirs []string
 
 	// fileMu serializes direct atomic updates to workspaces.json (`LoginBrowserTokens`
 	// and `LoginAppToken`) so credentials never pass through child process arguments.
 	fileMu sync.Mutex
 
-	// cacheMu protects short-lived DetectCLI and ListProfiles caches so WebSocket
-	// status updates never spawn `slackcli --version` or `slackcli auth list` repeatedly.
-	cacheMu       sync.Mutex
-	cliCache      cachedCLIInfo
-	profilesCache cachedProfilesList
+	// cacheMu protects short-lived DetectCLI, ListProfiles, and login-shell lookup caches
+	// so WebSocket status updates never spawn repeated subprocesses.
+	cacheMu          sync.Mutex
+	cliCache         cachedCLIInfo
+	profilesCache    cachedProfilesList
+	shellProbeCache  cachedShellProbe
+	shellProbeFlight *inFlightShellProbe
+	shellProbeGen    uint64
 
 	// browserMu serializes all `slackcli auth login-auto` invocations (both interactive
 	// and `--headless`) so two Chromium instances never contend on slackcli's single
@@ -227,12 +236,23 @@ type cachedCLIInfo struct {
 
 type cachedProfilesList struct {
 	checkedAt   time.Time
+	binPath     string
 	wsPath      string
 	wsExists    bool
 	wsModNano   int64
 	wsSize      int64
 	defaultProf string
 	profiles    []StoredProfile
+}
+
+type cachedShellProbe struct {
+	checkedAt time.Time
+	binPath   string
+}
+
+type inFlightShellProbe struct {
+	done   chan struct{}
+	result string
 }
 
 // NewClient constructs a slackcli Client with sensible defaults.
@@ -259,7 +279,68 @@ func (c *Client) httpClient() *http.Client {
 	}
 }
 
-func (c *Client) resolveBinary() (string, error) {
+func isExecutableCandidate(p string) bool {
+	st, err := os.Stat(p)
+	if err != nil || st.IsDir() {
+		return false
+	}
+	if runtime.GOOS != "windows" && st.Mode()&0o111 == 0 {
+		return false
+	}
+	return true
+}
+
+func isPathEnvEntry(kv string) (key, val string, ok bool) {
+	if runtime.GOOS == "windows" {
+		if len(kv) >= 5 && strings.EqualFold(kv[:5], "PATH=") {
+			return kv[:4], kv[5:], true
+		}
+		return "", "", false
+	}
+	if strings.HasPrefix(kv, "PATH=") {
+		return "PATH", kv[5:], true
+	}
+	return "", "", false
+}
+
+func buildCLIEnv(bin string) []string {
+	env := os.Environ()
+	binDir := ""
+	if filepath.IsAbs(bin) {
+		binDir = filepath.Dir(bin)
+	}
+	out := make([]string, 0, len(env)+2)
+	wrotePath := false
+	for _, kv := range env {
+		if binDir != "" {
+			if pathKey, curPath, ok := isPathEnvEntry(kv); ok {
+				hasDir := false
+				for _, part := range filepath.SplitList(curPath) {
+					if part == binDir {
+						hasDir = true
+						break
+					}
+				}
+				if !hasDir {
+					if curPath == "" {
+						kv = pathKey + "=" + binDir
+					} else {
+						kv = pathKey + "=" + binDir + string(os.PathListSeparator) + curPath
+					}
+				}
+				wrotePath = true
+			}
+		}
+		out = append(out, kv)
+	}
+	if binDir != "" && !wrotePath {
+		out = append(out, "PATH="+binDir)
+	}
+	out = append(out, "SLACKCLI_NO_UPDATE_NOTIFIER=1")
+	return out
+}
+
+func (c *Client) resolveBinary(ctx context.Context) (string, error) {
 	if p := strings.TrimSpace(c.BinaryPath); p != "" {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
 			return p, nil
@@ -267,30 +348,189 @@ func (c *Client) resolveBinary() (string, error) {
 		return "", fmt.Errorf("%w: %s", ErrSlackCLINotInstalled, p)
 	}
 	if envBin := strings.TrimSpace(os.Getenv("SLACKCLI_BIN")); envBin != "" {
-		if st, err := os.Stat(envBin); err == nil && !st.IsDir() {
+		if isExecutableCandidate(envBin) {
 			return envBin, nil
 		}
 	}
 	if found, err := exec.LookPath("slackcli"); err == nil && found != "" {
 		return found, nil
 	}
-	home, _ := os.UserHomeDir()
-	candidates := []string{
-		"/opt/homebrew/bin/slackcli",
-		"/usr/local/bin/slackcli",
+
+	var candidateDirs []string
+	if brewPrefix := strings.TrimSpace(os.Getenv("HOMEBREW_PREFIX")); brewPrefix != "" {
+		candidateDirs = append(candidateDirs, filepath.Join(brewPrefix, "bin"))
 	}
-	if home != "" {
-		candidates = append([]string{
-			filepath.Join(home, ".local", "bin", "slackcli"),
-			filepath.Join(home, ".bun", "bin", "slackcli"),
-		}, candidates...)
+	if home, _ := os.UserHomeDir(); home != "" {
+		candidateDirs = append(candidateDirs,
+			filepath.Join(home, ".local", "bin"),
+			filepath.Join(home, ".homebrew", "bin"),
+			filepath.Join(home, "homebrew", "bin"),
+			filepath.Join(home, ".linuxbrew", "bin"),
+			filepath.Join(home, ".bun", "bin"),
+			filepath.Join(home, ".cargo", "bin"),
+			filepath.Join(home, "go", "bin"),
+			filepath.Join(home, ".nix-profile", "bin"),
+			filepath.Join(home, ".asdf", "shims"),
+			filepath.Join(home, ".local", "share", "mise", "shims"),
+		)
 	}
-	for _, cand := range candidates {
-		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+	if c.SystemSearchDirs != nil {
+		candidateDirs = append(candidateDirs, c.SystemSearchDirs...)
+	} else {
+		candidateDirs = append(candidateDirs,
+			"/opt/homebrew/bin",
+			"/usr/local/bin",
+			"/home/linuxbrew/.linuxbrew/bin",
+			"/nix/var/nix/profiles/default/bin",
+			"/run/current-system/sw/bin",
+		)
+	}
+
+	binName := "slackcli"
+	if runtime.GOOS == "windows" {
+		binName = "slackcli.exe"
+	}
+	for _, dir := range candidateDirs {
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(dir, binName)
+		if isExecutableCandidate(cand) {
 			return cand, nil
 		}
 	}
+
+	if found := c.resolveBinaryViaLoginShell(ctx); found != "" {
+		return found, nil
+	}
 	return "", ErrSlackCLINotInstalled
+}
+
+func (c *Client) resolveBinaryViaLoginShell(ctx context.Context) string {
+	if runtime.GOOS == "windows" {
+		return ""
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	c.cacheMu.Lock()
+	if c.shellProbeCache.binPath != "" {
+		cachedPath := c.shellProbeCache.binPath
+		c.cacheMu.Unlock()
+		if isExecutableCandidate(cachedPath) {
+			return cachedPath
+		}
+		c.cacheMu.Lock()
+		c.shellProbeCache = cachedShellProbe{}
+	}
+	if !c.shellProbeCache.checkedAt.IsZero() && time.Since(c.shellProbeCache.checkedAt) < shellProbeCacheTTL {
+		c.cacheMu.Unlock()
+		return ""
+	}
+	if flight := c.shellProbeFlight; flight != nil {
+		c.cacheMu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.result
+		case <-ctx.Done():
+			return ""
+		}
+	}
+
+	gen := c.shellProbeGen
+	flight := &inFlightShellProbe{done: make(chan struct{})}
+	c.shellProbeFlight = flight
+	c.cacheMu.Unlock()
+
+	found := ""
+	defer func() {
+		c.cacheMu.Lock()
+		flight.result = found
+		if c.shellProbeGen == gen {
+			c.shellProbeCache = cachedShellProbe{
+				checkedAt: time.Now(),
+				binPath:   found,
+			}
+		}
+		if c.shellProbeFlight == flight {
+			c.shellProbeFlight = nil
+		}
+		close(flight.done)
+		c.cacheMu.Unlock()
+	}()
+
+	shellBin := strings.TrimSpace(os.Getenv("SHELL"))
+	if !filepath.IsAbs(shellBin) || !isExecutableCandidate(shellBin) {
+		if c.SystemSearchDirs != nil {
+			// Hermetic test mode with no valid explicit SHELL override.
+			return ""
+		}
+		if runtime.GOOS == "darwin" && isExecutableCandidate("/bin/zsh") {
+			shellBin = "/bin/zsh"
+		} else if isExecutableCandidate("/bin/bash") {
+			shellBin = "/bin/bash"
+		} else if isExecutableCandidate("/bin/sh") {
+			shellBin = "/bin/sh"
+		} else {
+			return ""
+		}
+	}
+
+	shellBase := filepath.Base(shellBin)
+	found = probeLoginShellForSlackCLI(shellBin, shellBase, false)
+	if found == "" && (shellBase == "zsh" || shellBase == "bash") {
+		found = probeLoginShellForSlackCLI(shellBin, shellBase, true)
+	}
+	return found
+}
+
+func probeLoginShellForSlackCLI(shellBin, shellBase string, interactive bool) string {
+	const marker = "__LITCHI_SLACKCLI__="
+	var args []string
+	if shellBase == "fish" {
+		args = []string{"-l", "-c", "command -v slackcli"}
+	} else {
+		script := `printf '\n` + marker + `%s\n' "$(command -v slackcli 2>/dev/null)"`
+		if interactive {
+			args = []string{"-l", "-i", "-c", script}
+		} else {
+			args = []string{"-l", "-c", script}
+		}
+	}
+
+	pCtx, cancel := context.WithTimeout(context.Background(), shellProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(pCtx, shellBin, args...)
+	configureChildProcessGroup(cmd)
+	cmd.Env = append(os.Environ(), "TERM=dumb", "NO_COLOR=1")
+	out, err := cmd.Output()
+	if len(out) == 0 && err != nil {
+		return ""
+	}
+
+	lines := strings.Split(string(out), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		if shellBase != "fish" {
+			idx := strings.Index(line, marker)
+			if idx < 0 {
+				continue
+			}
+			cand := strings.TrimSpace(line[idx+len(marker):])
+			if filepath.IsAbs(cand) && isExecutableCandidate(cand) {
+				return cand
+			}
+			continue
+		}
+		if filepath.IsAbs(line) && isExecutableCandidate(line) {
+			return line
+		}
+	}
+	return ""
 }
 
 func (c *Client) resolveWorkspacesPath() string {
@@ -351,6 +591,9 @@ func (c *Client) InvalidateCaches() {
 	c.cacheMu.Lock()
 	c.cliCache = cachedCLIInfo{}
 	c.profilesCache = cachedProfilesList{}
+	c.shellProbeCache = cachedShellProbe{}
+	c.shellProbeFlight = nil
+	c.shellProbeGen++
 	c.cacheMu.Unlock()
 }
 
@@ -364,7 +607,7 @@ func (c *Client) slackAPIBase() string {
 // DetectCLI checks whether `slackcli` is available and reads `slackcli --version`,
 // caching the result so live status broadcasts never spawn repeated subprocesses.
 func (c *Client) DetectCLI(ctx context.Context) CLIInfo {
-	bin, err := c.resolveBinary()
+	bin, err := c.resolveBinary(ctx)
 	if err != nil {
 		return CLIInfo{Installed: false}
 	}
@@ -388,7 +631,7 @@ func (c *Client) DetectCLI(ctx context.Context) CLIInfo {
 	defer cancel()
 	cmd := exec.CommandContext(vCtx, bin, "--version")
 	configureChildProcessGroup(cmd)
-	cmd.Env = append(os.Environ(), "SLACKCLI_NO_UPDATE_NOTIFIER=1")
+	cmd.Env = buildCLIEnv(bin)
 	out, err := cmd.Output()
 	ver := ""
 	if err == nil {
@@ -451,6 +694,7 @@ func (c *Client) readWorkspacesFile() (*rawWorkspacesFile, error) {
 // non-secret metadata (workspace_url, user_id, ws_capable) from workspaces.json.
 // Results are cached while workspaces.json is unchanged so status broadcasts stay non-blocking.
 func (c *Client) ListProfiles(ctx context.Context) (defaultProfile string, profiles []StoredProfile, err error) {
+	binPath, _ := c.resolveBinary(ctx)
 	wsPath := c.resolveWorkspacesPath()
 	var wsExists bool
 	var wsModNano, wsSize int64
@@ -464,6 +708,7 @@ func (c *Client) ListProfiles(ctx context.Context) (defaultProfile string, profi
 
 	c.cacheMu.Lock()
 	if !c.profilesCache.checkedAt.IsZero() &&
+		c.profilesCache.binPath == binPath &&
 		c.profilesCache.wsPath == wsPath &&
 		c.profilesCache.wsExists == wsExists &&
 		c.profilesCache.wsModNano == wsModNano &&
@@ -483,6 +728,7 @@ func (c *Client) ListProfiles(ctx context.Context) (defaultProfile string, profi
 		c.cacheMu.Lock()
 		c.profilesCache = cachedProfilesList{
 			checkedAt:   time.Now(),
+			binPath:     binPath,
 			wsPath:      wsPath,
 			wsExists:    wsExists,
 			wsModNano:   wsModNano,
@@ -1915,7 +2161,7 @@ func (c *Client) execCLIRaw(ctx context.Context, args []string, stdinText string
 			return "", errors.New("refusing to pass Slack secret tokens in child process arguments")
 		}
 	}
-	bin, err := c.resolveBinary()
+	bin, err := c.resolveBinary(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -1927,7 +2173,7 @@ func (c *Client) execCLIRaw(ctx context.Context, args []string, stdinText string
 
 	cmd := exec.CommandContext(cCtx, bin, args...)
 	configureChildProcessGroup(cmd)
-	cmd.Env = append(os.Environ(), "SLACKCLI_NO_UPDATE_NOTIFIER=1")
+	cmd.Env = buildCLIEnv(bin)
 	if stdinText != "" {
 		cmd.Stdin = strings.NewReader(stdinText)
 	}

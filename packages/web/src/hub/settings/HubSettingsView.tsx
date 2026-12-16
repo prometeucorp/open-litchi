@@ -87,16 +87,19 @@ export function HubSettingsView({
     onTabChange?.(next);
   };
 
+  const activeExtra = extraTabs.find((t) => t.id === activeTab);
+
   const handleRefresh = async () => {
     setLocalRefreshing(true);
     try {
-      await Promise.resolve(onRefresh());
+      await Promise.all([
+        Promise.resolve(onRefresh()),
+        activeExtra?.onRefresh ? Promise.resolve(activeExtra.onRefresh()) : Promise.resolve(),
+      ]);
     } finally {
       setLocalRefreshing(false);
     }
   };
-
-  const activeExtra = extraTabs.find((t) => t.id === activeTab);
 
   return (
     <div className="flex h-full flex-1 flex-col overflow-hidden bg-canvas text-ink">

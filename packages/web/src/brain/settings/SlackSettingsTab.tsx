@@ -52,6 +52,8 @@ type TokenAuthKind = 'browser' | 'app';
 type CatalogFilter = 'followed' | 'channels' | 'dms';
 
 const PAGE_STEP = 60;
+const MISSING_CLI_PROBE_COOLDOWN_MS = 2000;
+let lastMissingCliProbeAtMs = 0;
 
 export interface SlackSettingsTabProps {
   status: SlackStatusResponse | null;
@@ -154,15 +156,63 @@ export function SlackSettingsTab({
   const [manualId, setManualId] = useState('');
   const [manualName, setManualName] = useState('');
   const [addingManual, setAddingManual] = useState(false);
+  const [checkingCli, setCheckingCli] = useState(false);
 
-  const refreshStatus = useCallback(async () => {
+  const refreshStatus = useCallback(
+    async (forceRefresh = false) => {
+      try {
+        const fresh = await brainApi.getSlackStatus(forceRefresh);
+        onStatusUpdated(fresh);
+      } catch (err) {
+        setErrorBanner(err instanceof Error ? err.message : 'Failed to refresh Slack status.');
+      }
+    },
+    [onStatusUpdated],
+  );
+
+  const refreshStatusRef = useRef(refreshStatus);
+  refreshStatusRef.current = refreshStatus;
+
+  const cliInstalled = Boolean(status?.cli.installed);
+  const isCliKnownMissing = status !== null && !cliInstalled;
+
+  // Re-probe automatically when opening Slack Settings or returning focus from Terminal
+  // while slackcli is reported missing (throttled to avoid reactive/focus loops).
+  useEffect(() => {
+    if (!isCliKnownMissing) return;
+    const probeIfDue = () => {
+      const now = Date.now();
+      if (now - lastMissingCliProbeAtMs < MISSING_CLI_PROBE_COOLDOWN_MS) {
+        return;
+      }
+      lastMissingCliProbeAtMs = now;
+      void refreshStatusRef.current(true);
+    };
+
+    probeIfDue();
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        probeIfDue();
+      }
+    };
+    window.addEventListener('focus', probeIfDue);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('focus', probeIfDue);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [isCliKnownMissing]);
+
+  const handleManualCheckCli = async () => {
+    setCheckingCli(true);
+    setErrorBanner(null);
     try {
-      const fresh = await brainApi.getSlackStatus();
-      onStatusUpdated(fresh);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'Failed to refresh Slack status.');
+      await refreshStatus(true);
+    } finally {
+      setCheckingCli(false);
     }
-  }, [onStatusUpdated]);
+  };
 
   // Poll status while a browser auto-login job is running
   useEffect(() => {
@@ -516,8 +566,6 @@ export function SlackSettingsTab({
     [followedItems.length, channelItems.length, dmItems.length],
   );
 
-  const cliInstalled = Boolean(status?.cli.installed);
-
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -575,9 +623,20 @@ export function SlackSettingsTab({
       {/* Missing slackcli install guide */}
       {status && !cliInstalled && (
         <div className="rounded-xl border border-status-attention/35 bg-status-attention-soft p-4 space-y-2.5">
-          <div className="flex items-center gap-2 text-[13px] font-semibold text-status-attention">
-            <AlertTriangle className="h-4 w-4 shrink-0" />
-            <span>Install slackcli to connect Slack workspaces</span>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-[13px] font-semibold text-status-attention">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>Install slackcli to connect Slack workspaces</span>
+            </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={checkingCli}
+              icon={<RefreshCw className="h-3.5 w-3.5" />}
+              onClick={() => void handleManualCheckCli()}
+            >
+              Check Again
+            </Button>
           </div>
           <p className="text-[12.5px] text-ink-secondary">
             Open Litchi uses <code className="font-mono text-ink">slackcli</code> to manage multi-workspace
