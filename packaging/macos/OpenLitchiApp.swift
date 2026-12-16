@@ -302,6 +302,8 @@ final class ServerController {
         let fallbacks = [
             (FileManager.default.currentDirectoryPath as NSString).appendingPathComponent("bin/litchi-server"),
             (home as NSString).appendingPathComponent(".local/bin/litchi-server"),
+            (home as NSString).appendingPathComponent(".homebrew/bin/litchi-server"),
+            (home as NSString).appendingPathComponent("homebrew/bin/litchi-server"),
             "/opt/homebrew/bin/litchi-server",
             "/usr/local/bin/litchi-server",
         ]
@@ -318,10 +320,57 @@ final class ServerController {
         let fallbacks = [
             (FileManager.default.currentDirectoryPath as NSString).appendingPathComponent("bin/litchi"),
             (home as NSString).appendingPathComponent(".local/bin/litchi"),
+            (home as NSString).appendingPathComponent(".homebrew/bin/litchi"),
+            (home as NSString).appendingPathComponent("homebrew/bin/litchi"),
             "/opt/homebrew/bin/litchi",
             "/usr/local/bin/litchi",
         ]
         return fallbacks.first { fm.isExecutableFile(atPath: $0) }
+    }
+
+    private static func buildServerSearchPath(
+        home: String,
+        primaryBinDir: String?,
+        inheritedPath: String? = nil,
+        configuredPath: String? = nil
+    ) -> String {
+        var candidates: [String] = []
+        if let primary = primaryBinDir, !primary.isEmpty {
+            candidates.append(primary)
+        }
+        if let cfgPath = configuredPath, !cfgPath.isEmpty {
+            candidates.append(contentsOf: cfgPath.split(separator: ":").map(String.init))
+        }
+        candidates.append(contentsOf: [
+            (home as NSString).appendingPathComponent(".local/bin"),
+            (home as NSString).appendingPathComponent(".homebrew/bin"),
+            (home as NSString).appendingPathComponent("homebrew/bin"),
+            (home as NSString).appendingPathComponent(".bun/bin"),
+            (home as NSString).appendingPathComponent(".cargo/bin"),
+            (home as NSString).appendingPathComponent("go/bin"),
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+        ])
+        if let inherited = inheritedPath, !inherited.isEmpty {
+            candidates.append(contentsOf: inherited.split(separator: ":").map(String.init))
+        }
+        candidates.append(contentsOf: [
+            "/Applications/Tailscale.app/Contents/MacOS",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ])
+
+        var seen = Set<String>()
+        var unique: [String] = []
+        for entry in candidates {
+            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !seen.contains(trimmed) else { continue }
+            seen.insert(trimmed)
+            unique.append(trimmed)
+        }
+        return unique.joined(separator: ":")
     }
 
     var autoLoginURL: URL {
@@ -487,23 +536,17 @@ final class ServerController {
 
         var env = ProcessInfo.processInfo.environment
         let home = fm.homeDirectoryForCurrentUser.path
-        env["HOME"] = home
-        let binSearchPaths = [
-            bundledBinDir,
-            (home as NSString).appendingPathComponent(".local/bin"),
-            "/opt/homebrew/bin",
-            "/usr/local/bin",
-            "/Applications/Tailscale.app/Contents/MacOS",
-            "/usr/bin",
-            "/bin",
-            "/usr/sbin",
-            "/sbin",
-        ].compactMap { $0 }
-        env["PATH"] = binSearchPaths.joined(separator: ":")
-
-        for (k, v) in config.envPairs where env[k] == nil {
+        let inheritedPath = env["PATH"]
+        for (k, v) in config.envPairs where k != "PATH" {
             env[k] = v
         }
+        env["HOME"] = home
+        env["PATH"] = Self.buildServerSearchPath(
+            home: home,
+            primaryBinDir: bundledBinDir,
+            inheritedPath: inheritedPath,
+            configuredPath: config.envPairs["PATH"]
+        )
         // Never auto-open external browser from managed background daemon
         env["LITCHI_OPEN"] = "false"
         proc.environment = env
@@ -623,7 +666,12 @@ final class ServerController {
 
                 let home = fm.homeDirectoryForCurrentUser.path
                 let binDir = (serverBin as NSString).deletingLastPathComponent
-                let pathVal = "\(binDir):\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/Applications/Tailscale.app/Contents/MacOS:/usr/bin:/bin:/usr/sbin:/sbin"
+                let pathVal = Self.buildServerSearchPath(
+                    home: home,
+                    primaryBinDir: binDir,
+                    inheritedPath: ProcessInfo.processInfo.environment["PATH"],
+                    configuredPath: self.config.envPairs["PATH"]
+                )
 
                 let plistXML = """
                 <?xml version="1.0" encoding="UTF-8"?>
@@ -1412,7 +1460,7 @@ final class AppUpdater: NSObject, URLSessionDownloadDelegate {
             <key>HOME</key>
             <string>${HOME}</string>
             <key>PATH</key>
-            <string>${DEST_APP}/Contents/Resources/bin:${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/Applications/Tailscale.app/Contents/MacOS:/usr/bin:/bin:/usr/sbin:/sbin</string>
+            <string>${DEST_APP}/Contents/Resources/bin:${HOME}/.local/bin:${HOME}/.homebrew/bin:${HOME}/homebrew/bin:${HOME}/.bun/bin:${HOME}/.cargo/bin:${HOME}/go/bin:/opt/homebrew/bin:/usr/local/bin:/Applications/Tailscale.app/Contents/MacOS:/usr/bin:/bin:/usr/sbin:/sbin</string>
           </dict>
           <key>WorkingDirectory</key>
           <string>${DATA_DIR}</string>

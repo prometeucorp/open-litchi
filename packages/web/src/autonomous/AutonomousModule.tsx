@@ -184,6 +184,9 @@ export function AutonomousModule({
     [handleL2Error],
   );
 
+  const fetchMetaRef = useRef(fetchMeta);
+  fetchMetaRef.current = fetchMeta;
+
   useEffect(() => {
     if (authRequired) return;
     void fetchRuns(true);
@@ -303,6 +306,7 @@ export function AutonomousModule({
         label: 'Notifications',
         icon: <Bell className="h-3.5 w-3.5" />,
         count: notifications.length > 0 ? notifications.length : undefined,
+        onRefresh: () => fetchMetaRef.current(false),
         render: () => (
           <NotificationsTab
             notifications={notifications}

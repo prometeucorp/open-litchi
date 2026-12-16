@@ -225,6 +225,10 @@ func (m *Module) broadcastSlackStatusNow() {
 }
 
 func (m *Module) handleSlackStatus(w http.ResponseWriter, r *http.Request) {
+	if q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("refresh"))); q == "1" || q == "true" {
+		m.slackMgr.Client().InvalidateCaches()
+		_ = m.slackMgr.Reconcile(r.Context())
+	}
 	st, err := m.collectSlackStatus(r.Context())
 	if err != nil {
 		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())

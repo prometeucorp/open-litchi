@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -384,5 +385,124 @@ func TestRefreshTransientVerifyFailureIsRetryable(t *testing.T) {
 				t.Fatalf("expected headless command on every retry, got %d", n)
 			}
 		})
+	}
+}
+
+func TestDetectCLICustomHomebrewAndLoginShellFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell test")
+	}
+
+	tmpRoot := t.TempDir()
+	fakeHome := filepath.Join(tmpRoot, "home")
+	emptyPathDir := filepath.Join(tmpRoot, "empty-bin")
+	if err := os.MkdirAll(fakeHome, 0o755); err != nil {
+		t.Fatalf("mkdir fakeHome: %v", err)
+	}
+	if err := os.MkdirAll(emptyPathDir, 0o755); err != nil {
+		t.Fatalf("mkdir emptyPathDir: %v", err)
+	}
+
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("PATH", emptyPathDir+":/usr/bin:/bin")
+	t.Setenv("SLACKCLI_BIN", "")
+	t.Setenv("HOMEBREW_PREFIX", "")
+	t.Setenv("SHELL", "")
+
+	cli := brainslack.NewClient()
+	cli.WorkspacesPath = filepath.Join(fakeHome, ".config", "slackcli", "workspaces.json")
+	cli.SystemSearchDirs = []string{}
+
+	// 1. Initially missing everywhere.
+	if info := cli.DetectCLI(context.Background()); info.Installed {
+		t.Fatalf("expected slackcli to be missing initially, got %+v", info)
+	}
+	if _, profs, err := cli.ListProfiles(context.Background()); err != nil || len(profs) != 0 {
+		t.Fatalf("expected empty profiles when slackcli is missing, got %+v (err=%v)", profs, err)
+	}
+
+	// 2. Installing into non-standard ~/.homebrew/bin/slackcli must be discovered immediately,
+	// and ListProfiles must bypass the earlier missing-CLI cache because binPath changed.
+	dotHomebrewBin := filepath.Join(fakeHome, ".homebrew", "bin")
+	if err := os.MkdirAll(dotHomebrewBin, 0o755); err != nil {
+		t.Fatalf("mkdir ~/.homebrew/bin: %v", err)
+	}
+	slackcliScript := `#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "0.21.0"
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "list" ]; then
+  echo '{"default":"T_PROM","workspaces":[{"profile":"T_PROM","workspace_id":"T_PROM","workspace_name":"Prometeu","auth_type":"browser","is_default":true,"secret_backend":"keychain"}]}'
+  exit 0
+fi
+exit 0
+`
+	dotHomebrewSlackCLI := filepath.Join(dotHomebrewBin, "slackcli")
+	if err := os.WriteFile(dotHomebrewSlackCLI, []byte(slackcliScript), 0o755); err != nil {
+		t.Fatalf("write ~/.homebrew/bin/slackcli: %v", err)
+	}
+
+	info := cli.DetectCLI(context.Background())
+	if !info.Installed || info.BinaryPath != dotHomebrewSlackCLI || info.Version != "0.21.0" {
+		t.Fatalf("expected ~/.homebrew/bin/slackcli to be detected, got %+v", info)
+	}
+	defProf, profs, err := cli.ListProfiles(context.Background())
+	if err != nil || defProf != "T_PROM" || len(profs) != 1 || profs[0].WorkspaceName != "Prometeu" {
+		t.Fatalf("expected ListProfiles to refresh immediately after CLI install, got def=%q profs=%+v err=%v", defProf, profs, err)
+	}
+
+	// 3. Remove ~/.homebrew/bin/slackcli and verify login-shell PATH fallback for arbitrary prefixes.
+	if err := os.Remove(dotHomebrewSlackCLI); err != nil {
+		t.Fatalf("remove ~/.homebrew/bin/slackcli: %v", err)
+	}
+	cli.InvalidateCaches()
+
+	customPrefixBin := filepath.Join(tmpRoot, "custom-brew-prefix", "bin")
+	if err := os.MkdirAll(customPrefixBin, 0o755); err != nil {
+		t.Fatalf("mkdir customPrefixBin: %v", err)
+	}
+	shellCallsFile := filepath.Join(tmpRoot, "shell-calls.log")
+	fakeShell := filepath.Join(tmpRoot, "fake-shell")
+	// Fake shell simulates a user's login shell profile prepending customPrefixBin to PATH.
+	fakeShellScript := `#!/bin/sh
+printf 'probe\n' >> "` + shellCallsFile + `"
+export PATH="` + customPrefixBin + `:$PATH"
+last=""
+for arg in "$@"; do
+  last="$arg"
+done
+exec /bin/sh -c "$last"
+`
+	if err := os.WriteFile(fakeShell, []byte(fakeShellScript), 0o755); err != nil {
+		t.Fatalf("write fake-shell: %v", err)
+	}
+	t.Setenv("SHELL", fakeShell)
+
+	// Negative probe is cached so repeated status checks don't re-spawn login shells.
+	if info := cli.DetectCLI(context.Background()); info.Installed {
+		t.Fatalf("expected missing before customPrefixBin install, got %+v", info)
+	}
+	if info := cli.DetectCLI(context.Background()); info.Installed {
+		t.Fatalf("expected cached missing on second check, got %+v", info)
+	}
+	callsAfterMiss, err := os.ReadFile(shellCallsFile)
+	if err != nil {
+		t.Fatalf("read shell-calls.log: %v", err)
+	}
+	if got := strings.Count(string(callsAfterMiss), "\n"); got != 1 {
+		t.Fatalf("expected negative shell probe to run once and cache, got %d calls", got)
+	}
+
+	// Install into customPrefixBin and invalidate caches (as ?refresh=1 does).
+	customSlackCLI := filepath.Join(customPrefixBin, "slackcli")
+	if err := os.WriteFile(customSlackCLI, []byte(slackcliScript), 0o755); err != nil {
+		t.Fatalf("write custom slackcli: %v", err)
+	}
+	cli.InvalidateCaches()
+
+	info = cli.DetectCLI(context.Background())
+	if !info.Installed || info.BinaryPath != customSlackCLI || info.Version != "0.21.0" {
+		t.Fatalf("expected login-shell fallback to find %s, got %+v", customSlackCLI, info)
 	}
 }

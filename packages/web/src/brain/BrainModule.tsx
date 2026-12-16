@@ -486,9 +486,9 @@ export function BrainModule({
   }, [commitThreads]);
 
   const fetchStatus = useCallback(
-    async (silent = true) => {
+    async (silent = true, forceRefresh = false) => {
       try {
-        const st = await brainApi.getSlackStatus();
+        const st = await brainApi.getSlackStatus(forceRefresh);
         setSlackStatus(st);
         setUnreadTotal(st.unread_total ?? 0);
         if ((st.unread_total ?? 0) > 0) {
@@ -888,6 +888,7 @@ export function BrainModule({
         label: 'Slack',
         icon: <Radio className="h-3.5 w-3.5" />,
         count: followedWorkspacesCount > 0 ? followedWorkspacesCount : undefined,
+        onRefresh: () => fetchStatusRef.current(false, true),
         render: () => (
           <SlackSettingsTab
             status={slackStatus}
