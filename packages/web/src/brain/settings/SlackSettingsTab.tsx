@@ -174,11 +174,12 @@ export function SlackSettingsTab({
   refreshStatusRef.current = refreshStatus;
 
   const cliInstalled = Boolean(status?.cli.installed);
+  const isCliKnownMissing = status !== null && !cliInstalled;
 
   // Re-probe automatically when opening Slack Settings or returning focus from Terminal
   // while slackcli is reported missing (throttled to avoid reactive/focus loops).
   useEffect(() => {
-    if (cliInstalled) return;
+    if (!isCliKnownMissing) return;
     const probeIfDue = () => {
       const now = Date.now();
       if (now - lastMissingCliProbeAtMs < MISSING_CLI_PROBE_COOLDOWN_MS) {
@@ -201,7 +202,7 @@ export function SlackSettingsTab({
       window.removeEventListener('focus', probeIfDue);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [cliInstalled]);
+  }, [isCliKnownMissing]);
 
   const handleManualCheckCli = async () => {
     setCheckingCli(true);

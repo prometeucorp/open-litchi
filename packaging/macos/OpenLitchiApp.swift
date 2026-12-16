@@ -435,7 +435,7 @@ final class ServerController {
                 if launchAgentActive,
                    self.isLaunchAgentInstalled,
                    let serverBin = self.serverBinaryPath,
-                   (try? String(contentsOfFile: self.launchAgentPlistPath, encoding: .utf8))?.contains(serverBin) == true,
+                   self.launchAgentPlistMentionsServerBinary(serverBin),
                    let bundled = self.bundledServerIdentity(),
                    ((!bundled.version.isEmpty && bundled.version != version) ||
                     (!bundled.commit.isEmpty && !commit.isEmpty && bundled.commit != commit)) {
@@ -462,6 +462,18 @@ final class ServerController {
         }
     }
 
+    private func launchAgentPlistMentionsServerBinary(_ serverBin: String) -> Bool {
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: launchAgentPlistPath)),
+           let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+           let args = plist["ProgramArguments"] as? [String] {
+            return args.contains { $0.contains(serverBin) }
+        }
+        guard let plistContent = try? String(contentsOfFile: launchAgentPlistPath, encoding: .utf8) else {
+            return false
+        }
+        return plistContent.contains(serverBin)
+    }
+
     private func shouldAutoSyncInstalledLaunchAgent() -> Bool {
         guard isLaunchAgentInstalled,
               let serverBin = serverBinaryPath else {
@@ -474,10 +486,10 @@ final class ServerController {
         guard isInstalledInApplications else {
             return false
         }
-        guard let plistContent = try? String(contentsOfFile: launchAgentPlistPath, encoding: .utf8) else {
+        guard FileManager.default.fileExists(atPath: launchAgentPlistPath) else {
             return false
         }
-        return !plistContent.contains(serverBin)
+        return !launchAgentPlistMentionsServerBinary(serverBin)
     }
 
     private func markRunning(version: String, mode: ServerSupervisionMode) {
@@ -537,7 +549,9 @@ final class ServerController {
         var env = ProcessInfo.processInfo.environment
         let home = fm.homeDirectoryForCurrentUser.path
         let inheritedPath = env["PATH"]
-        for (k, v) in config.envPairs where k != "PATH" {
+        // Preserve inherited environment precedence so health checks, login URL capture,
+        // and the spawned litchi-server daemon agree on LITCHI_LISTEN and LITCHI_AUTH_TOKEN.
+        for (k, v) in config.envPairs where k != "PATH" && env[k] == nil {
             env[k] = v
         }
         env["HOME"] = home
@@ -660,7 +674,6 @@ final class ServerController {
             let fm = FileManager.default
 
             if enabled {
-                self.stopChildProcessSync()
                 let agentsDir = (plistPath as NSString).deletingLastPathComponent
                 try? fm.createDirectory(atPath: agentsDir, withIntermediateDirectories: true)
 
@@ -673,49 +686,41 @@ final class ServerController {
                     configuredPath: self.config.envPairs["PATH"]
                 )
 
-                let plistXML = """
-                <?xml version="1.0" encoding="UTF-8"?>
-                <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-                <plist version="1.0">
-                <dict>
-                  <key>Label</key>
-                  <string>\(Self.launchAgentLabel)</string>
-                  <key>ProgramArguments</key>
-                  <array>
-                    <string>/bin/sh</string>
-                    <string>-c</string>
-                    <string>set -a; [ -f "$HOME/.open-litchi/server.env" ] &amp;&amp; . "$HOME/.open-litchi/server.env"; set +a; exec "\(serverBin)"</string>
-                  </array>
-                  <key>EnvironmentVariables</key>
-                  <dict>
-                    <key>HOME</key>
-                    <string>\(home)</string>
-                    <key>PATH</key>
-                    <string>\(pathVal)</string>
-                  </dict>
-                  <key>WorkingDirectory</key>
-                  <string>\(self.config.dataDir)</string>
-                  <key>RunAtLoad</key>
-                  <true/>
-                  <key>KeepAlive</key>
-                  <true/>
-                  <key>StandardOutPath</key>
-                  <string>\(self.config.logFilePath)</string>
-                  <key>StandardErrorPath</key>
-                  <string>\(self.config.logFilePath)</string>
-                </dict>
-                </plist>
-                """ + "\n"
+                let plistDict: [String: Any] = [
+                    "Label": Self.launchAgentLabel,
+                    "ProgramArguments": [
+                        "/bin/sh",
+                        "-c",
+                        "set -a; [ -f \"$HOME/.open-litchi/server.env\" ] && . \"$HOME/.open-litchi/server.env\"; set +a; exec \"\(serverBin)\"",
+                    ],
+                    "EnvironmentVariables": [
+                        "HOME": home,
+                        "PATH": pathVal,
+                    ],
+                    "WorkingDirectory": self.config.dataDir,
+                    "RunAtLoad": true,
+                    "KeepAlive": true,
+                    "StandardOutPath": self.config.logFilePath,
+                    "StandardErrorPath": self.config.logFilePath,
+                ]
 
                 do {
-                    try plistXML.write(toFile: plistPath, atomically: true, encoding: .utf8)
+                    let plistData = try PropertyListSerialization.data(
+                        fromPropertyList: plistDict,
+                        format: .xml,
+                        options: 0
+                    )
+                    try plistData.write(to: URL(fileURLWithPath: plistPath), options: .atomic)
                 } catch {
                     DispatchQueue.main.async {
                         self.isRestarting = false
+                        self.periodicHealthCheck()
                         completion(.failure(error))
                     }
                     return
                 }
+
+                self.stopChildProcessSync()
 
                 _ = Self.runCommand("/bin/launchctl", ["bootout", "gui/\(uid)", plistPath])
                 if Self.runCommand("/bin/launchctl", ["bootstrap", "gui/\(uid)", plistPath]) != 0 {

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -464,9 +465,11 @@ exit 0
 	}
 	shellCallsFile := filepath.Join(tmpRoot, "shell-calls.log")
 	fakeShell := filepath.Join(tmpRoot, "fake-shell")
-	// Fake shell simulates a user's login shell profile prepending customPrefixBin to PATH.
+	// Fake shell simulates a user's login shell profile prepending customPrefixBin to PATH,
+	// with a brief startup delay so overlapping status requests contend on the in-flight probe.
 	fakeShellScript := `#!/bin/sh
 printf 'probe\n' >> "` + shellCallsFile + `"
+sleep 0.05
 export PATH="` + customPrefixBin + `:$PATH"
 last=""
 for arg in "$@"; do
@@ -479,19 +482,28 @@ exec /bin/sh -c "$last"
 	}
 	t.Setenv("SHELL", fakeShell)
 
-	// Negative probe is cached so repeated status checks don't re-spawn login shells.
-	if info := cli.DetectCLI(context.Background()); info.Installed {
-		t.Fatalf("expected missing before customPrefixBin install, got %+v", info)
+	// Concurrent cold misses must share a single in-flight probe and cache the negative result.
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if info := cli.DetectCLI(context.Background()); info.Installed {
+				t.Errorf("expected missing before customPrefixBin install, got %+v", info)
+			}
+			_, _, _ = cli.ListProfiles(context.Background())
+		}()
 	}
+	wg.Wait()
 	if info := cli.DetectCLI(context.Background()); info.Installed {
-		t.Fatalf("expected cached missing on second check, got %+v", info)
+		t.Fatalf("expected cached missing on follow-up check, got %+v", info)
 	}
 	callsAfterMiss, err := os.ReadFile(shellCallsFile)
 	if err != nil {
 		t.Fatalf("read shell-calls.log: %v", err)
 	}
 	if got := strings.Count(string(callsAfterMiss), "\n"); got != 1 {
-		t.Fatalf("expected negative shell probe to run once and cache, got %d calls", got)
+		t.Fatalf("expected concurrent negative shell probes to coalesce into 1 call, got %d calls", got)
 	}
 
 	// Install into customPrefixBin and invalidate caches (as ?refresh=1 does).
