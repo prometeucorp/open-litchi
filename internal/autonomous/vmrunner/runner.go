@@ -25,8 +25,9 @@ import (
 )
 
 const (
-	DefaultInternalAddr = "127.0.0.1:9101"
-	maxHTTPBodyBytes    = 16 * 1024 * 1024 // 16 MiB (supports screenshot artifacts)
+	DefaultInternalAddr  = "127.0.0.1:9101"
+	maxHTTPBodyBytes     = 16 * 1024 * 1024 // 16 MiB (supports screenshot artifacts)
+	maxStoppedRunHistory = 256
 )
 
 // Config configures the optional Layer 2 Autonomous Agent Runner attached to an
@@ -76,6 +77,8 @@ type Runner struct {
 	agyLoginActive   bool
 	agyLoginCancel   context.CancelFunc
 	agyLoginDone     chan struct{}
+	stoppedRuns      map[string]struct{}
+	stoppedOrder     []string
 	agentGen         uint64
 	shutdownOnce     sync.Once
 }
@@ -109,6 +112,7 @@ func Attach(d *vmagent.Daemon, cfg Config) (*Runner, error) {
 		internalToken: token,
 		runEnv:        make(map[string]string),
 		pendingHuman:  make(map[string]chan string),
+		stoppedRuns:   make(map[string]struct{}),
 	}
 
 	httpLn, err := net.Listen("tcp", cfg.InternalAddr)
@@ -195,6 +199,35 @@ func (r *Runner) getRunID() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.runID
+}
+
+func (r *Runner) markRunStoppedLocked(runID string) {
+	id := strings.TrimSpace(runID)
+	if id == "" {
+		return
+	}
+	if r.stoppedRuns == nil {
+		r.stoppedRuns = make(map[string]struct{})
+	}
+	if _, exists := r.stoppedRuns[id]; exists {
+		return
+	}
+	if len(r.stoppedOrder) >= maxStoppedRunHistory {
+		evict := r.stoppedOrder[0]
+		r.stoppedOrder = r.stoppedOrder[1:]
+		delete(r.stoppedRuns, evict)
+	}
+	r.stoppedRuns[id] = struct{}{}
+	r.stoppedOrder = append(r.stoppedOrder, id)
+}
+
+func (r *Runner) isRunStoppedLocked(runID string) bool {
+	id := strings.TrimSpace(runID)
+	if id == "" || r.stoppedRuns == nil {
+		return false
+	}
+	_, ok := r.stoppedRuns[id]
+	return ok
 }
 
 func (r *Runner) emitEvent(eventType aprotocol.EventType, payload any) {
@@ -321,7 +354,7 @@ func (r *Runner) rpcLLMProxyConfigure(_ context.Context, raw json.RawMessage) (a
 	}
 	if params.RunID != "" {
 		r.mu.Lock()
-		if r.runID == "" {
+		if r.runID == "" && !r.isRunStoppedLocked(params.RunID) {
 			r.runID = params.RunID
 		}
 		r.mu.Unlock()
@@ -435,6 +468,15 @@ func (r *Runner) rpcAgentStart(ctx context.Context, raw json.RawMessage) (any, e
 	if err := json.Unmarshal(raw, &params); err != nil {
 		return nil, fmt.Errorf("invalid vm.agent.start params: %w", err)
 	}
+	targetRunID := strings.TrimSpace(params.RunID)
+	if targetRunID != "" {
+		r.mu.Lock()
+		stopped := r.isRunStoppedLocked(targetRunID)
+		r.mu.Unlock()
+		if stopped {
+			return nil, fmt.Errorf("run %s was already stopped", targetRunID)
+		}
+	}
 
 	if params.EnvID != "" && r.daemon.EnvID() == "" {
 		r.daemon.SetEnvID(params.EnvID)
@@ -471,13 +513,26 @@ func (r *Runner) rpcAgentStart(ctx context.Context, raw json.RawMessage) (any, e
 		r.ensurePersistentBrowserAndOpenURL(ctx, r.daemon.FirstReadyServiceURL())
 	}
 
+	if targetRunID != "" {
+		r.mu.Lock()
+		stopped := r.isRunStoppedLocked(targetRunID)
+		r.mu.Unlock()
+		if stopped {
+			return nil, fmt.Errorf("run %s was stopped during startup", targetRunID)
+		}
+	}
+
 	r.cancelAgyLogin()
 
 	r.mu.Lock()
+	if targetRunID != "" && r.isRunStoppedLocked(targetRunID) {
+		r.mu.Unlock()
+		return nil, fmt.Errorf("run %s was stopped during startup", targetRunID)
+	}
 	r.agentGen++
 	gen := r.agentGen
-	if params.RunID != "" {
-		r.runID = params.RunID
+	if targetRunID != "" {
+		r.runID = targetRunID
 	}
 	r.cliAdapter = cliAdapter
 	r.lastPrompt = params.Prompt
@@ -541,7 +596,7 @@ func (r *Runner) rpcAgentStart(ctx context.Context, raw json.RawMessage) (any, e
 		}
 
 		r.mu.Lock()
-		superseded := r.agentGen != gen
+		superseded := r.agentGen != gen || (targetRunID != "" && r.isRunStoppedLocked(targetRunID))
 		if !superseded && !r.agyLoginActive && !adapterDone {
 			r.adapter = adapter
 		}
@@ -602,8 +657,18 @@ func (r *Runner) rpcAgentStart(ctx context.Context, raw json.RawMessage) (any, e
 	}
 
 	r.mu.Lock()
-	r.adapter = adapter
+	superseded := r.agentGen != gen || (targetRunID != "" && r.isRunStoppedLocked(targetRunID))
+	if !superseded {
+		r.adapter = adapter
+	}
 	r.mu.Unlock()
+
+	if superseded {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = adapter.Stop(stopCtx)
+		cancel()
+		return nil, fmt.Errorf("run %s was stopped during startup", targetRunID)
+	}
 
 	return map[string]any{"ok": true}, nil
 }
@@ -613,8 +678,13 @@ func (r *Runner) rpcAgentSendMessage(ctx context.Context, raw json.RawMessage) (
 	if err := json.Unmarshal(raw, &params); err != nil {
 		return nil, fmt.Errorf("invalid vm.agent.send_message params: %w", err)
 	}
+	targetRunID := strings.TrimSpace(params.RunID)
 
 	r.mu.Lock()
+	if targetRunID != "" && (r.isRunStoppedLocked(targetRunID) || (r.runID != "" && r.runID != targetRunID)) {
+		r.mu.Unlock()
+		return nil, fmt.Errorf("run %s is not active on this environment", targetRunID)
+	}
 	if r.agyLoginActive {
 		r.mu.Unlock()
 		return nil, errors.New("google antigravity login is in progress; reply to the pending login request with the authorization code, 'retry', or 'cancel'")
@@ -713,8 +783,23 @@ func (r *Runner) rpcAgentTakeover(_ context.Context, raw json.RawMessage) (any, 
 
 // rpcAgentStop stops ONLY the autonomous CLI adapter, guided agy login flow,
 // and pending human input requests. Layer 1 blueprint services are NEVER stopped.
-func (r *Runner) rpcAgentStop(ctx context.Context, _ json.RawMessage) (any, error) {
+func (r *Runner) rpcAgentStop(ctx context.Context, raw json.RawMessage) (any, error) {
+	var params aprotocol.RunActionParams
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &params); err != nil {
+			return nil, fmt.Errorf("invalid vm.agent.stop params: %w", err)
+		}
+	}
+	targetRunID := strings.TrimSpace(params.RunID)
+
 	r.mu.Lock()
+	if targetRunID != "" {
+		r.markRunStoppedLocked(targetRunID)
+		if r.runID != "" && r.runID != targetRunID {
+			r.mu.Unlock()
+			return map[string]any{"ok": true, "ignored": "run_id_mismatch"}, nil
+		}
+	}
 	r.agentGen++
 	adapter := r.adapter
 	r.adapter = nil

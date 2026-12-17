@@ -815,4 +815,62 @@ func TestStopDuringProvisioningFollowupReplayAbortsRemainingMessagesAndNeverRest
 	if afterPostStopMsgs != 1 {
 		t.Fatalf("expected 0 node messages sent to cancelled run, got %d", afterPostStopMsgs)
 	}
+
+	// Attach a new run (run_new) onto the SAME reused environment, then send a late running state sync,
+	// POST /stop, and DELETE for the old cancelled run (first.RunID): NONE of them may dispatch
+	// RPCNodeRunStop while run_new is active on first.EnvironmentID!
+	attached, err := s.mod.LaunchWorkspace(ctx, WorkspaceLaunchRequest{
+		ThreadID:              "th_stop_replay",
+		ProjectSlug:           "payments-api",
+		Title:                 "Fresh attached run after stop",
+		Prompt:                "New task on reused env",
+		CLIAdapter:            "claude",
+		RunMode:               "agent_run",
+		ExistingEnvironmentID: first.EnvironmentID,
+		ExistingRunID:         first.RunID,
+		ReuseWorkspace:        true,
+	})
+	if err != nil {
+		t.Fatalf("attach new run on reused env: %v", err)
+	}
+	if !attached.Reused || attached.Mode != "attached_run" || attached.RunID == "" || attached.RunID == first.RunID {
+		t.Fatalf("expected attached_run with new RunID, got %+v", attached)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		fn.mu.Lock()
+		starts := len(fn.runStarts)
+		fn.mu.Unlock()
+		if starts >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	fn.mu.Lock()
+	stopsBeforeOldUpdates := len(fn.runStops)
+	fn.mu.Unlock()
+
+	// 1) Late RPCServerRunState(running) from old cancelled run must NOT dispatch compensating stop!
+	if err := fn.rpc.Call(ctx, autoproto.RPCServerRunState, autoproto.RunStateNotification{
+		RunID: first.RunID,
+		EnvID: first.EnvironmentID,
+		State: autoproto.RunStateRunning,
+	}, nil); err != nil {
+		t.Fatalf("late state sync for old run while new run active: %v", err)
+	}
+	// 2) Duplicate POST /stop on old cancelled run must return 200 OK without touching node!
+	s.doJSON(http.MethodPost, "/api/v1/runs/"+first.RunID+"/stop", map[string]any{}, nil, http.StatusOK)
+	// 3) DELETE old attached/cancelled run (destroy_environment=false) must NOT stop active run_new!
+	s.doJSON(http.MethodDelete, "/api/v1/runs/"+first.RunID+"?destroy_environment=false", nil, nil, http.StatusOK)
+
+	time.Sleep(50 * time.Millisecond)
+	fn.mu.Lock()
+	stopsAfterOldUpdates := len(fn.runStops)
+	fn.mu.Unlock()
+	if stopsAfterOldUpdates != stopsBeforeOldUpdates {
+		t.Fatalf("expected 0 RPCNodeRunStop calls from old run updates while new run %s is active (%d -> %d)",
+			attached.RunID, stopsBeforeOldUpdates, stopsAfterOldUpdates)
+	}
 }

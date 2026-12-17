@@ -929,6 +929,9 @@ func (m *Module) sendCompensatingNodeRunStop(nodeID, runID, envID string) {
 	}
 	stopCtx, cancel := context.WithTimeout(m.hub.Context(), 5*time.Second)
 	defer cancel()
+	if active, aErr := m.store.GetActiveRunByEnvironment(stopCtx, envID); aErr == nil && active != nil && active.ID != runID {
+		return
+	}
 	_ = m.hub.NodeHub().CallNode(stopCtx, nodeID, autoproto.RPCNodeRunStop, autoproto.RunActionParams{
 		RunID: runID,
 		EnvID: envID,
@@ -1114,7 +1117,11 @@ func (m *Module) handleDeleteRun(w http.ResponseWriter, r *http.Request) {
 	delWaitCancel()
 
 	if env, gErr := m.hub.GetEnvironment(r.Context(), run.EnvironmentID); gErr == nil && env != nil {
-		if env.NodeID != "" && m.hub.NodeHub().IsNodeOnline(env.NodeID) {
+		otherRunActive := false
+		if active, aErr := m.store.GetActiveRunByEnvironment(r.Context(), env.ID); aErr == nil && active != nil && active.ID != run.ID {
+			otherRunActive = true
+		}
+		if !otherRunActive && env.NodeID != "" && m.hub.NodeHub().IsNodeOnline(env.NodeID) {
 			stopCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 			_ = m.hub.NodeHub().CallNode(stopCtx, env.NodeID, autoproto.RPCNodeRunStop, autoproto.RunActionParams{
 				RunID: run.ID,
@@ -1546,6 +1553,11 @@ func (m *Module) handleRunStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if run.State.IsTerminal() {
+		hub.WriteJSON(w, http.StatusOK, run)
+		return
+	}
+
 	env, err := m.hub.GetEnvironment(r.Context(), run.EnvironmentID)
 	if err != nil {
 		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
@@ -1558,8 +1570,13 @@ func (m *Module) handleRunStop(w http.ResponseWriter, r *http.Request) {
 	waitProvisioningRunDoneCtx(stopWaitCtx, doneCh)
 	stopWaitCancel()
 
+	otherRunActive := false
+	if active, aErr := m.store.GetActiveRunByEnvironment(r.Context(), env.ID); aErr == nil && active != nil && active.ID != run.ID {
+		otherRunActive = true
+	}
+
 	nodeReady := env.NodeID != "" && m.hub.NodeHub().IsNodeOnline(env.NodeID)
-	if !nodeReady && !wasProvisioning {
+	if !nodeReady && !wasProvisioning && !otherRunActive {
 		if env.NodeID == "" {
 			hub.WriteJSONError(w, http.StatusServiceUnavailable, "environment has no assigned node")
 			return
@@ -1568,7 +1585,7 @@ func (m *Module) handleRunStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if nodeReady {
+	if nodeReady && !otherRunActive {
 		callCtx, cancel := context.WithTimeout(r.Context(), runNodeCallTimeout)
 		stopErr := m.hub.NodeHub().CallNode(callCtx, env.NodeID, autoproto.RPCNodeRunStop, autoproto.RunActionParams{
 			RunID: run.ID,

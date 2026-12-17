@@ -677,3 +677,100 @@ func TestExecuteActionItemPersistsFailedOnContextCancelAndHonorsFinalizeCAS(t *t
 		t.Fatalf("expected stale writer to preserve rejected status, got %+v", staleSaved)
 	}
 }
+
+type slowSuccessBridge struct {
+	delay time.Duration
+}
+
+func (b *slowSuccessBridge) ListProjects(_ context.Context) ([]ProjectSummary, error) {
+	return []ProjectSummary{{ID: "proj_1", Slug: "payments-api", Name: "Payments API"}}, nil
+}
+
+func (b *slowSuccessBridge) LaunchWorkspace(ctx context.Context, _ WorkspaceLaunchInput) (*WorkspaceLaunchResult, error) {
+	select {
+	case <-time.After(b.delay):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return &WorkspaceLaunchResult{
+		ProjectID:     "proj_1",
+		ProjectSlug:   "payments-api",
+		EnvironmentID: "env_slow_ok",
+		RunID:         "run_slow_ok",
+		Reused:        false,
+		Mode:          "new_run",
+	}, nil
+}
+
+func TestSlowEffectorApprovalUsesFreshPostCallPersistenceContext(t *testing.T) {
+	_, wsMgr, bs, _ := newTestCircuitEnv(t)
+	ctx := context.Background()
+
+	upRes, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:        "T_CAPIM",
+		WorkspaceID:    "T_CAPIM",
+		WorkspaceName:  "Capim",
+		ChannelID:      "C_ENG",
+		ChannelName:    "eng-payments",
+		ChannelKind:    "public_channel",
+		ThreadTS:       "1734709000.000100",
+		IsActualThread: true,
+		MentionsSelf:   true,
+		MarkHydrated:   true,
+		Messages: []brainstore.ThreadMessage{{
+			MessageTS:    "1734709000.000100",
+			ThreadTS:     "1734709000.000100",
+			AuthorID:     "U_ALICE",
+			AuthorName:   "Alice",
+			RenderedText: "Slow workspace launch test",
+			MessageTime:  time.Now().UTC(),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("seed thread: %v", err)
+	}
+
+	// Configure persistTimeout (30ms) MUCH shorter than the external LaunchWorkspace duration (80ms).
+	// Previously, a single pre-created persistCtx expired before LaunchWorkspace returned and lost the result!
+	eng := NewEngine(EngineConfig{
+		Workspace:       wsMgr,
+		Store:           bs,
+		WorkspaceBridge: &slowSuccessBridge{delay: 80 * time.Millisecond},
+	})
+	eng.persistTimeout = 30 * time.Millisecond
+
+	inserted, err := bs.InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID: upRes.Thread.ID,
+		Kind:     brainstore.ActionKindLitchiWorkspace,
+		Policy:   brainstore.ActionPolicyOversee,
+		Status:   brainstore.ActionStatusPendingOversee,
+		Title:    "Slow workspace approval",
+		Payload: map[string]any{
+			"project_slug": "payments-api",
+			"prompt":       "Take > persistTimeout to launch",
+		},
+	})
+	if err != nil {
+		t.Fatalf("insert action item: %v", err)
+	}
+
+	claimed, err := bs.ClaimActionForExecution(ctx, inserted.ID)
+	if err != nil {
+		t.Fatalf("claim action: %v", err)
+	}
+
+	saved, ws, execErr := eng.ExecuteActionItem(ctx, *claimed, nil)
+	if execErr != nil {
+		t.Fatalf("ExecuteActionItem failed after slow effector: %v", execErr)
+	}
+	if saved == nil || saved.Status != brainstore.ActionStatusExecuted {
+		t.Fatalf("expected persisted status=executed after slow effector, got %+v", saved)
+	}
+	if ws == nil || ws.EnvironmentID != "env_slow_ok" {
+		t.Fatalf("expected UpsertThreadWorkspace to succeed with fresh persistence context, got %+v", ws)
+	}
+	reloaded, err := bs.GetActionItem(ctx, inserted.ID)
+	if err != nil || reloaded.Status != brainstore.ActionStatusExecuted {
+		t.Fatalf("expected SQLite row status=executed, got err=%v item=%+v", err, reloaded)
+	}
+}

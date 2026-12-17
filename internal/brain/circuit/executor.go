@@ -28,17 +28,27 @@ type EngineConfig struct {
 	LookupSecret    func(ctx context.Context, key string) (string, bool)
 }
 
+const defaultActionPersistTimeout = 15 * time.Second
+
 // Engine executes circuit DAGs in dry-run or live mode and dispatches approved effectors.
 type Engine struct {
-	workspace     *workspace.Manager
-	store         *brainstore.Store
-	jevClient     *jev.Client
-	agentRunner   *agents.Runner
-	slackClient   *brainslack.Client
-	bridge        WorkspaceBridge
-	lookupSecret  func(ctx context.Context, key string) (string, bool)
-	threadWSMu    sync.Mutex
-	threadWSLocks map[string]*sync.Mutex
+	workspace      *workspace.Manager
+	store          *brainstore.Store
+	jevClient      *jev.Client
+	agentRunner    *agents.Runner
+	slackClient    *brainslack.Client
+	bridge         WorkspaceBridge
+	lookupSecret   func(ctx context.Context, key string) (string, bool)
+	persistTimeout time.Duration
+	threadWSMu     sync.Mutex
+	threadWSLocks  map[string]*sync.Mutex
+}
+
+func (e *Engine) effectivePersistTimeout() time.Duration {
+	if e != nil && e.persistTimeout > 0 {
+		return e.persistTimeout
+	}
+	return defaultActionPersistTimeout
 }
 
 // NewEngine constructs a Brain Circuit Engine.
@@ -1083,18 +1093,21 @@ func (e *Engine) ExecuteActionItem(
 	wasPreClaimed := strings.TrimSpace(item.ID) != "" && item.Status == brainstore.ActionStatusExecuting
 	claimUpdatedAt := item.UpdatedAt
 
-	persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-	defer persistCancel()
+	newPersistCtx := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.WithoutCancel(ctx), e.effectivePersistTimeout())
+	}
 
 	finalized := false
 	defer func() {
 		if wasPreClaimed && !finalized && e.store != nil {
+			pCtx, pCancel := newPersistCtx()
+			defer pCancel()
 			fallbackItem := item
 			fallbackItem.Status = brainstore.ActionStatusFailed
 			fallbackItem.Result = map[string]any{
 				"error": "action execution interrupted",
 			}
-			_, _ = e.store.FinalizeActionExecution(persistCtx, fallbackItem, claimUpdatedAt)
+			_, _ = e.store.FinalizeActionExecution(pCtx, fallbackItem, claimUpdatedAt)
 		}
 	}()
 
@@ -1110,7 +1123,10 @@ func (e *Engine) ExecuteActionItem(
 	var th *brainstore.IncomingThread
 	var msgs []brainstore.ThreadMessage
 	if e.store != nil && strings.TrimSpace(item.ThreadID) != "" {
-		if loadedTh, loadedMsgs, err := e.store.GetThreadDetail(persistCtx, item.ThreadID); err == nil {
+		pCtx, pCancel := newPersistCtx()
+		loadedTh, loadedMsgs, err := e.store.GetThreadDetail(pCtx, item.ThreadID)
+		pCancel()
+		if err == nil {
 			th = loadedTh
 			msgs = loadedMsgs
 		}
@@ -1171,7 +1187,8 @@ func (e *Engine) ExecuteActionItem(
 		}
 
 		if e.store != nil && th != nil {
-			_, _ = e.store.UpsertThreadWithMessages(persistCtx, brainstore.UpsertThreadInput{
+			pCtx, pCancel := newPersistCtx()
+			_, _ = e.store.UpsertThreadWithMessages(pCtx, brainstore.UpsertThreadInput{
 				Profile:         th.Profile,
 				WorkspaceID:     th.WorkspaceID,
 				WorkspaceName:   th.WorkspaceName,
@@ -1200,6 +1217,7 @@ func (e *Engine) ExecuteActionItem(
 					MessageTime:  time.Now().UTC(),
 				}},
 			})
+			pCancel()
 		}
 
 		result = map[string]any{
@@ -1324,13 +1342,15 @@ func (e *Engine) ExecuteActionItem(
 			}
 
 			if e.store != nil && strings.TrimSpace(item.ThreadID) != "" && launchRes.EnvironmentID != "" {
-				ws, uErr := e.store.UpsertThreadWorkspace(persistCtx, brainstore.ThreadWorkspace{
+				pCtx, pCancel := newPersistCtx()
+				ws, uErr := e.store.UpsertThreadWorkspace(pCtx, brainstore.ThreadWorkspace{
 					ThreadID:      item.ThreadID,
 					ProjectID:     launchRes.ProjectID,
 					ProjectSlug:   launchRes.ProjectSlug,
 					EnvironmentID: launchRes.EnvironmentID,
 					LastRunID:     launchRes.RunID,
 				})
+				pCancel()
 				if uErr != nil {
 					execErr = uErr
 					return
@@ -1379,12 +1399,14 @@ func (e *Engine) ExecuteActionItem(
 		)
 		resolvedCount := 0
 		if e.store != nil && strings.TrimSpace(item.ThreadID) != "" {
+			pCtx, pCancel := newPersistCtx()
 			// Ensure item itself isn't in pending_oversee before sweeping prior open items on the thread.
 			if !wasPreClaimed && strings.TrimSpace(item.ID) != "" {
 				item.Status = brainstore.ActionStatusExecuting
-				_, _ = e.store.UpdateActionItem(persistCtx, item)
+				_, _ = e.store.UpdateActionItem(pCtx, item)
 			}
-			cnt, rErr := e.store.ResolveOpenItemsForThread(persistCtx, item.ThreadID, reason)
+			cnt, rErr := e.store.ResolveOpenItemsForThread(pCtx, item.ThreadID, reason)
+			pCancel()
 			if rErr != nil {
 				execErr = rErr
 				break
@@ -1413,14 +1435,16 @@ func (e *Engine) ExecuteActionItem(
 			finalized = true
 			return &target, nil
 		}
+		pCtx, pCancel := newPersistCtx()
+		defer pCancel()
 		if wasPreClaimed {
-			saved, uErr := e.store.FinalizeActionExecution(persistCtx, target, claimUpdatedAt)
+			saved, uErr := e.store.FinalizeActionExecution(pCtx, target, claimUpdatedAt)
 			if uErr == nil || errors.Is(uErr, brainstore.ErrActionStateConflict) {
 				finalized = true
 			}
 			return saved, uErr
 		}
-		saved, uErr := e.store.UpdateActionItem(persistCtx, target)
+		saved, uErr := e.store.UpdateActionItem(pCtx, target)
 		if uErr == nil {
 			finalized = true
 		}

@@ -383,3 +383,64 @@ func TestNodePluginRunLifecycleWatchdogLLMProxyAndHooks(t *testing.T) {
 	}
 	drv.mu.Unlock()
 }
+
+func TestStaleRunStopDoesNotEvictNewerRunOnReusedEnv(t *testing.T) {
+	home := t.TempDir()
+	claudeDir := filepath.Join(home, ".claude")
+	_ = os.MkdirAll(claudeDir, 0o700)
+	_ = os.WriteFile(filepath.Join(claudeDir, ".credentials.json"), []byte(`{"tok":"host-fallback"}`), 0o600)
+
+	drv := newFakePluginDriver()
+	d := node.New(node.Config{
+		NodeID:            "np-node-2",
+		NodeName:          "NP Node 2",
+		Driver:            drv,
+		HeartbeatInterval: time.Hour,
+	})
+	plugin, err := Attach(d, Config{
+		ClaudeAuthMode: AuthModeOAuthCopy,
+		ClaudeHome:     home,
+		DefaultTimeout: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Attach: %v", err)
+	}
+	t.Cleanup(plugin.Close)
+
+	cp := startNodeWithFakeCP(t, d)
+	<-cp.registeredParams
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var envRes protocol.EnvCreateResult
+	if err := cp.cpRPC.Call(ctx, protocol.RPCNodeEnvCreate, protocol.EnvCreateParams{EnvID: "env-reuse-1"}, &envRes); err != nil {
+		t.Fatalf("node.env.create: %v", err)
+	}
+	<-drv.vmReadyCh
+
+	// Start run-new on env-reuse-1, then send a stale RPCNodeRunStop for run-old!
+	if err := cp.cpRPC.Call(ctx, autoproto.RPCNodeRunStart, autoproto.RunStartParams{
+		RunID:      "run-new",
+		EnvID:      "env-reuse-1",
+		CLIAdapter: "claude-code",
+		Prompt:     "New run",
+	}, nil); err != nil {
+		t.Fatalf("node.run.start run-new: %v", err)
+	}
+
+	var stopOut map[string]any
+	if err := cp.cpRPC.Call(ctx, autoproto.RPCNodeRunStop, autoproto.RunActionParams{
+		RunID: "run-old",
+		EnvID: "env-reuse-1",
+		Force: true,
+	}, &stopOut); err != nil {
+		t.Fatalf("stale node.run.stop: %v", err)
+	}
+	if stopOut["ignored"] != "run_id_mismatch" {
+		t.Fatalf("expected ignored=run_id_mismatch from nodeplugin, got %+v", stopOut)
+	}
+	if cur := plugin.getRunByEnv("env-reuse-1"); cur == nil || cur.runID != "run-new" {
+		t.Fatalf("expected run-new to remain active in runByEnv after stale stop, got %+v", cur)
+	}
+}
