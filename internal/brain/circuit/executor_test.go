@@ -2,6 +2,7 @@ package circuit
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -573,5 +574,106 @@ func TestConcurrentThreadWorkspaceExecutionSerializesAndReusesOneToOne(t *testin
 	slowBridge.mu.Unlock()
 	if gotNew != 1 || gotReuses != 1 {
 		t.Fatalf("expected serialized 1:1 workspace creation (1 new launch + 1 reuse), got new=%d reuses=%d", gotNew, gotReuses)
+	}
+}
+
+type blockingCancelBridge struct {
+	entered chan struct{}
+}
+
+func (b *blockingCancelBridge) ListProjects(_ context.Context) ([]ProjectSummary, error) {
+	return []ProjectSummary{{ID: "proj_1", Slug: "payments-api", Name: "Payments API"}}, nil
+}
+
+func (b *blockingCancelBridge) LaunchWorkspace(ctx context.Context, _ WorkspaceLaunchInput) (*WorkspaceLaunchResult, error) {
+	select {
+	case b.entered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestExecuteActionItemPersistsFailedOnContextCancelAndHonorsFinalizeCAS(t *testing.T) {
+	_, wsMgr, bs, _ := newTestCircuitEnv(t)
+	ctx := context.Background()
+
+	blkBridge := &blockingCancelBridge{entered: make(chan struct{}, 1)}
+	eng := NewEngine(EngineConfig{
+		Workspace:       wsMgr,
+		Store:           bs,
+		WorkspaceBridge: blkBridge,
+	})
+
+	inserted, err := bs.InsertActionItem(ctx, brainstore.ActionItem{
+		Kind:   brainstore.ActionKindLitchiWorkspace,
+		Policy: brainstore.ActionPolicyOversee,
+		Status: brainstore.ActionStatusPendingOversee,
+		Title:  "Canceled workspace launch",
+		Payload: map[string]any{
+			"project_slug": "payments-api",
+			"prompt":       "Investigate cancellation",
+		},
+	})
+	if err != nil {
+		t.Fatalf("insert action item: %v", err)
+	}
+
+	claimed, err := bs.ClaimActionForExecution(ctx, inserted.ID)
+	if err != nil {
+		t.Fatalf("claim action: %v", err)
+	}
+
+	execCtx, execCancel := context.WithCancel(ctx)
+	doneCh := make(chan struct{})
+	var retItem *brainstore.ActionItem
+	var retErr error
+	go func() {
+		defer close(doneCh)
+		retItem, _, retErr = eng.ExecuteActionItem(execCtx, *claimed, nil)
+	}()
+
+	<-blkBridge.entered
+	execCancel()
+	<-doneCh
+
+	if !errors.Is(retErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", retErr)
+	}
+	if retItem == nil || retItem.Status != brainstore.ActionStatusFailed {
+		t.Fatalf("expected returned item status=failed on canceled context, got %+v", retItem)
+	}
+	reloaded, err := bs.GetActionItem(ctx, inserted.ID)
+	if err != nil {
+		t.Fatalf("reload action item: %v", err)
+	}
+	if reloaded.Status != brainstore.ActionStatusFailed {
+		t.Fatalf("expected persisted SQLite row status=failed (not stuck in executing), got %s", reloaded.Status)
+	}
+
+	// Verify CAS guard: if a stale claim expires and is rejected while an old writer finishes,
+	// FinalizeActionExecution refuses to clobber the newer rejected state.
+	bs.SetActionClaimTTL(20 * time.Millisecond)
+	claimed2, err := bs.ClaimActionForExecution(ctx, inserted.ID)
+	if err != nil {
+		t.Fatalf("re-claim action: %v", err)
+	}
+	time.Sleep(35 * time.Millisecond)
+	if _, rErr := bs.RejectActionItemAtomic(ctx, inserted.ID, "Operator rejected expired claim"); rErr != nil {
+		t.Fatalf("reject expired claim: %v", rErr)
+	}
+	staleSaved, _, staleErr := eng.ExecuteActionItem(ctx, brainstore.ActionItem{
+		ID:        claimed2.ID,
+		Kind:      brainstore.ActionKindOrganize,
+		Status:    brainstore.ActionStatusExecuting,
+		UpdatedAt: claimed2.UpdatedAt,
+		Title:     "Stale organize",
+		Payload:   map[string]any{"summary": "Should not overwrite rejected"},
+	}, nil)
+	if !errors.Is(staleErr, brainstore.ErrActionStateConflict) {
+		t.Fatalf("expected ErrActionStateConflict from stale writer, got %v", staleErr)
+	}
+	if staleSaved == nil || staleSaved.Status != brainstore.ActionStatusRejected {
+		t.Fatalf("expected stale writer to preserve rejected status, got %+v", staleSaved)
 	}
 }

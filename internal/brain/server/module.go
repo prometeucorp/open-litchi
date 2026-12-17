@@ -92,6 +92,9 @@ func Attach(h *hub.Hub, cfg Config) (*Module, error) {
 	if err != nil {
 		return nil, err
 	}
+	if n, rErr := bs.RecoverInterruptedActions(h.Context(), "interrupted by server restart"); rErr == nil && n > 0 {
+		log.Printf("[brain] recovered %d interrupted action item(s) to failed state", n)
+	}
 
 	brainDir := strings.TrimSpace(cfg.BrainDir)
 	var cleanupTempDir string

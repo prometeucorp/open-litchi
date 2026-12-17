@@ -564,3 +564,255 @@ func TestLaunchWorkspaceQueuesEarlyFollowupDuringProvisioningAndReplaysAfterStar
 		}
 	}
 }
+
+func TestStopDuringProvisioningFollowupReplayAbortsRemainingMessagesAndNeverRestartsAgent(t *testing.T) {
+	s := newBridgePipeStack(t)
+	fn := s.connectNode("node-bridge-stop-1")
+
+	envCreateEntered := make(chan struct{}, 4)
+	releaseEnvCreate := make(chan struct{})
+	msg1Entered := make(chan struct{}, 1)
+	releaseMsg1 := make(chan struct{})
+
+	var orderMu sync.Mutex
+	var rpcOrder []string
+	record := func(step string) {
+		orderMu.Lock()
+		rpcOrder = append(rpcOrder, step)
+		orderMu.Unlock()
+	}
+
+	fn.rpc.Handle(l1proto.RPCNodeEnvCreate, func(ctx context.Context, params json.RawMessage) (any, error) {
+		var p l1proto.EnvCreateParams
+		_ = json.Unmarshal(params, &p)
+		fn.mu.Lock()
+		fn.envCreates = append(fn.envCreates, p)
+		fn.mu.Unlock()
+		select {
+		case envCreateEntered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-releaseEnvCreate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return l1proto.EnvCreateResult{
+			InstanceName:     "litchi-" + p.EnvID,
+			SSHHostPublicKey: "ssh-ed25519 AAAAC3Fake",
+		}, nil
+	})
+	fn.rpc.Handle(autoproto.RPCNodeRunStart, func(ctx context.Context, params json.RawMessage) (any, error) {
+		var p autoproto.RunStartParams
+		_ = json.Unmarshal(params, &p)
+		fn.mu.Lock()
+		fn.runStarts = append(fn.runStarts, p)
+		fn.mu.Unlock()
+		record("run.start")
+		return map[string]bool{"ok": true}, nil
+	})
+	fn.rpc.Handle(autoproto.RPCNodeRunSendMessage, func(ctx context.Context, params json.RawMessage) (any, error) {
+		var p autoproto.RunMessageParams
+		_ = json.Unmarshal(params, &p)
+		fn.mu.Lock()
+		fn.runMsgs = append(fn.runMsgs, p)
+		fn.mu.Unlock()
+		record("send_enter:" + p.Message)
+		if p.Message == "msg1" {
+			select {
+			case msg1Entered <- struct{}{}:
+			default:
+			}
+			<-releaseMsg1
+		}
+		record("send_exit:" + p.Message)
+		return map[string]bool{"ok": true}, nil
+	})
+	fn.rpc.Handle(autoproto.RPCNodeRunStop, func(ctx context.Context, params json.RawMessage) (any, error) {
+		var p autoproto.RunActionParams
+		_ = json.Unmarshal(params, &p)
+		fn.mu.Lock()
+		fn.runStops = append(fn.runStops, p)
+		fn.mu.Unlock()
+		record("run.stop")
+		return map[string]bool{"ok": true}, nil
+	})
+
+	s.doJSON(http.MethodPost, "/api/v1/projects", map[string]any{
+		"name":           "Payments API",
+		"slug":           "payments-api",
+		"repo_url":       "https://github.com/acme/payments-api.git",
+		"default_branch": "main",
+		"blueprint_yaml": "version: 2\nagent:\n  default_cli: claude-code\n",
+	}, nil, http.StatusCreated)
+
+	ctx := context.Background()
+	first, err := s.mod.LaunchWorkspace(ctx, WorkspaceLaunchRequest{
+		ThreadID:       "th_stop_replay",
+		ProjectSlug:    "payments-api",
+		Title:          "Stop during replay test",
+		Prompt:         "Initial prompt",
+		CLIAdapter:     "claude",
+		RunMode:        "agent_run",
+		ReuseWorkspace: true,
+	})
+	if err != nil {
+		t.Fatalf("initial LaunchWorkspace: %v", err)
+	}
+
+	select {
+	case <-envCreateEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for RPCNodeEnvCreate")
+	}
+
+	// Queue 3 follow-ups (msg1, msg2, msg3) while provisioning is in flight.
+	for _, m := range []string{"msg1", "msg2", "msg3"} {
+		if _, sErr := s.mod.SendRunMessage(ctx, first.RunID, m, true); sErr != nil {
+			t.Fatalf("queue %s: %v", m, sErr)
+		}
+	}
+
+	// Unblock env creation so startRunAsync runs RPCNodeRunStart and enters RPCNodeRunSendMessage(msg1).
+	close(releaseEnvCreate)
+	select {
+	case <-msg1Entered:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for msg1 to enter RPCNodeRunSendMessage")
+	}
+
+	// Invoke POST /api/v1/runs/{id}/stop concurrently while msg1 is blocked on the node!
+	// Because sendCtx derives from runExecCtx, POST /stop cancels sendCtx immediately,
+	// dispatches compensating + explicit RPCNodeRunStop, and returns 200 OK without hanging!
+	stopDone := make(chan int, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/runs/"+first.RunID+"/stop", bytes.NewReader([]byte(`{}`)))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		s.hub.Handler().ServeHTTP(rec, req)
+		stopDone <- rec.Code
+	}()
+
+	select {
+	case code := <-stopDone:
+		if code != http.StatusOK {
+			t.Fatalf("POST /api/v1/runs/%s/stop status=%d, want 200", first.RunID, code)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for POST /stop to complete while msg1 was blocked")
+	}
+
+	// Unblock msg1 on the mock node and allow background goroutines to settle.
+	close(releaseMsg1)
+	time.Sleep(40 * time.Millisecond)
+
+	fn.mu.Lock()
+	gotMsgs := len(fn.runMsgs)
+	gotStops := len(fn.runStops)
+	fn.mu.Unlock()
+	if gotMsgs != 1 {
+		t.Fatalf("expected ONLY msg1 (1 RPCNodeRunSendMessage) and msg2/msg3 dropped on stop, got %d", gotMsgs)
+	}
+	if gotStops < 1 {
+		t.Fatalf("expected >=1 RPCNodeRunStop call (compensating + explicit stop), got %d", gotStops)
+	}
+
+	orderMu.Lock()
+	gotOrder := append([]string(nil), rpcOrder...)
+	orderMu.Unlock()
+	if len(gotOrder) < 3 || gotOrder[0] != "run.start" || gotOrder[1] != "send_enter:msg1" {
+		t.Fatalf("expected run.start -> send_enter:msg1 before run.stop, got %v", gotOrder)
+	}
+	sawStopAfterMsg1Enter := false
+	for _, step := range gotOrder[2:] {
+		if step == "run.stop" {
+			sawStopAfterMsg1Enter = true
+		}
+		if step == "send_enter:msg2" || step == "send_enter:msg3" {
+			t.Fatalf("expected msg2/msg3 NEVER to enter RPCNodeRunSendMessage, got %v", gotOrder)
+		}
+	}
+	if !sawStopAfterMsg1Enter {
+		t.Fatalf("expected run.stop after send_enter:msg1, got %v", gotOrder)
+	}
+
+	stoppedRun, err := s.mod.GetRun(ctx, first.RunID)
+	if err != nil || stoppedRun.State != autoproto.RunStateCancelled {
+		t.Fatalf("expected run final state=cancelled, got err=%v run=%+v", err, stoppedRun)
+	}
+
+	// Simulate a late VM emitStateSync(RunStateRunning) arriving after cancellation (e.g. >2s slow VM start):
+	// handleRunStateRPC MUST ignore the stale non-terminal transition (keeping state=cancelled)
+	// and dispatch a compensating RPCNodeRunStop!
+	fn.mu.Lock()
+	stopsBeforeLateSync := len(fn.runStops)
+	fn.mu.Unlock()
+	if err := fn.rpc.Call(ctx, autoproto.RPCServerRunState, autoproto.RunStateNotification{
+		RunID: first.RunID,
+		EnvID: first.EnvironmentID,
+		State: autoproto.RunStateRunning,
+	}, nil); err != nil {
+		t.Fatalf("late RPCServerRunState call failed: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		fn.mu.Lock()
+		curStops := len(fn.runStops)
+		fn.mu.Unlock()
+		if curStops > stopsBeforeLateSync {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	afterLateSync, err := s.mod.GetRun(ctx, first.RunID)
+	if err != nil || afterLateSync.State != autoproto.RunStateCancelled {
+		t.Fatalf("expected late running state sync to be ignored on cancelled run, got %+v", afterLateSync)
+	}
+	fn.mu.Lock()
+	stopsAfterLateSync := len(fn.runStops)
+	fn.mu.Unlock()
+	if stopsAfterLateSync <= stopsBeforeLateSync {
+		t.Fatalf("expected compensating RPCNodeRunStop on late running state sync (%d -> %d)", stopsBeforeLateSync, stopsAfterLateSync)
+	}
+
+	// Sending another message directly to the cancelled run MUST return 409 Conflict without touching the node!
+	s.doJSON(http.MethodPost, "/api/v1/runs/"+first.RunID+"/messages", map[string]any{
+		"message": "Should be rejected on cancelled run",
+	}, nil, http.StatusConflict)
+
+	// A GitHub PR comment webhook on a PR owned by the cancelled (terminal) run MUST fall through
+	// cleanly with 200 OK instead of returning 500 on errRunTerminal!
+	prURL := "https://github.com/acme/payments-api/pull/42"
+	if err := s.mod.Store().UpdateRunPRURL(ctx, first.RunID, prURL); err != nil {
+		t.Fatalf("set pr_url: %v", err)
+	}
+	ghPayload, _ := json.Marshal(map[string]any{
+		"action": "created",
+		"issue": map[string]any{
+			"number":   42,
+			"html_url": "https://github.com/acme/payments-api/issues/42",
+			"pull_request": map[string]any{
+				"html_url": prURL,
+			},
+		},
+		"comment": map[string]any{
+			"body": "Follow-up review comment after run was cancelled",
+			"user": map[string]any{"login": "alice"},
+		},
+	})
+	ghReq := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/github", bytes.NewReader(ghPayload))
+	ghReq.Header.Set("Content-Type", "application/json")
+	ghReq.Header.Set("X-GitHub-Event", "issue_comment")
+	ghRec := httptest.NewRecorder()
+	s.hub.Handler().ServeHTTP(ghRec, ghReq)
+	if ghRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on GitHub PR comment webhook for terminal run, got %d: %s", ghRec.Code, ghRec.Body.String())
+	}
+
+	fn.mu.Lock()
+	afterPostStopMsgs := len(fn.runMsgs)
+	fn.mu.Unlock()
+	if afterPostStopMsgs != 1 {
+		t.Fatalf("expected 0 node messages sent to cancelled run, got %d", afterPostStopMsgs)
+	}
+}

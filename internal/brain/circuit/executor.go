@@ -1080,6 +1080,24 @@ func (e *Engine) ExecuteActionItem(
 	item brainstore.ActionItem,
 	editedPayload map[string]any,
 ) (*brainstore.ActionItem, *brainstore.ThreadWorkspace, error) {
+	wasPreClaimed := strings.TrimSpace(item.ID) != "" && item.Status == brainstore.ActionStatusExecuting
+	claimUpdatedAt := item.UpdatedAt
+
+	persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer persistCancel()
+
+	finalized := false
+	defer func() {
+		if wasPreClaimed && !finalized && e.store != nil {
+			fallbackItem := item
+			fallbackItem.Status = brainstore.ActionStatusFailed
+			fallbackItem.Result = map[string]any{
+				"error": "action execution interrupted",
+			}
+			_, _ = e.store.FinalizeActionExecution(persistCtx, fallbackItem, claimUpdatedAt)
+		}
+	}()
+
 	finalPayload := cloneAnyMap(item.Payload)
 	for k, v := range item.FinalPayload {
 		finalPayload[k] = v
@@ -1092,7 +1110,7 @@ func (e *Engine) ExecuteActionItem(
 	var th *brainstore.IncomingThread
 	var msgs []brainstore.ThreadMessage
 	if e.store != nil && strings.TrimSpace(item.ThreadID) != "" {
-		if loadedTh, loadedMsgs, err := e.store.GetThreadDetail(ctx, item.ThreadID); err == nil {
+		if loadedTh, loadedMsgs, err := e.store.GetThreadDetail(persistCtx, item.ThreadID); err == nil {
 			th = loadedTh
 			msgs = loadedMsgs
 		}
@@ -1110,8 +1128,12 @@ func (e *Engine) ExecuteActionItem(
 	var result map[string]any
 	var updatedWS *brainstore.ThreadWorkspace
 	var execErr error
+	if err := ctx.Err(); err != nil {
+		execErr = err
+	}
 
-	switch item.Kind {
+	if execErr == nil {
+		switch item.Kind {
 	case brainstore.ActionKindSlackReply:
 		text := firstNonEmpty(
 			cfgString(finalPayload, "text", ""),
@@ -1149,7 +1171,7 @@ func (e *Engine) ExecuteActionItem(
 		}
 
 		if e.store != nil && th != nil {
-			_, _ = e.store.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+			_, _ = e.store.UpsertThreadWithMessages(persistCtx, brainstore.UpsertThreadInput{
 				Profile:         th.Profile,
 				WorkspaceID:     th.WorkspaceID,
 				WorkspaceName:   th.WorkspaceName,
@@ -1302,7 +1324,7 @@ func (e *Engine) ExecuteActionItem(
 			}
 
 			if e.store != nil && strings.TrimSpace(item.ThreadID) != "" && launchRes.EnvironmentID != "" {
-				ws, uErr := e.store.UpsertThreadWorkspace(ctx, brainstore.ThreadWorkspace{
+				ws, uErr := e.store.UpsertThreadWorkspace(persistCtx, brainstore.ThreadWorkspace{
 					ThreadID:      item.ThreadID,
 					ProjectID:     launchRes.ProjectID,
 					ProjectSlug:   launchRes.ProjectSlug,
@@ -1358,11 +1380,11 @@ func (e *Engine) ExecuteActionItem(
 		resolvedCount := 0
 		if e.store != nil && strings.TrimSpace(item.ThreadID) != "" {
 			// Ensure item itself isn't in pending_oversee before sweeping prior open items on the thread.
-			if strings.TrimSpace(item.ID) != "" {
+			if !wasPreClaimed && strings.TrimSpace(item.ID) != "" {
 				item.Status = brainstore.ActionStatusExecuting
-				_, _ = e.store.UpdateActionItem(ctx, item)
+				_, _ = e.store.UpdateActionItem(persistCtx, item)
 			}
-			cnt, rErr := e.store.ResolveOpenItemsForThread(ctx, item.ThreadID, reason)
+			cnt, rErr := e.store.ResolveOpenItemsForThread(persistCtx, item.ThreadID, reason)
 			if rErr != nil {
 				execErr = rErr
 				break
@@ -1383,6 +1405,26 @@ func (e *Engine) ExecuteActionItem(
 				item.Title,
 			),
 		}
+		}
+	}
+
+	persistFinal := func(target brainstore.ActionItem) (*brainstore.ActionItem, error) {
+		if e.store == nil || strings.TrimSpace(target.ID) == "" {
+			finalized = true
+			return &target, nil
+		}
+		if wasPreClaimed {
+			saved, uErr := e.store.FinalizeActionExecution(persistCtx, target, claimUpdatedAt)
+			if uErr == nil || errors.Is(uErr, brainstore.ErrActionStateConflict) {
+				finalized = true
+			}
+			return saved, uErr
+		}
+		saved, uErr := e.store.UpdateActionItem(persistCtx, target)
+		if uErr == nil {
+			finalized = true
+		}
+		return saved, uErr
 	}
 
 	if execErr != nil {
@@ -1390,24 +1432,26 @@ func (e *Engine) ExecuteActionItem(
 		item.Result = map[string]any{
 			"error": execErr.Error(),
 		}
-		if e.store != nil && strings.TrimSpace(item.ID) != "" {
-			if saved, uErr := e.store.UpdateActionItem(ctx, item); uErr == nil {
-				return saved, updatedWS, execErr
-			}
+		saved, uErr := persistFinal(item)
+		if errors.Is(uErr, brainstore.ErrActionStateConflict) && saved != nil {
+			return saved, updatedWS, uErr
+		}
+		if uErr == nil && saved != nil {
+			return saved, updatedWS, execErr
 		}
 		return &item, updatedWS, execErr
 	}
 
 	item.Status = brainstore.ActionStatusExecuted
 	item.Result = result
-	if e.store != nil && strings.TrimSpace(item.ID) != "" {
-		saved, uErr := e.store.UpdateActionItem(ctx, item)
-		if uErr != nil {
-			return &item, updatedWS, uErr
+	saved, uErr := persistFinal(item)
+	if uErr != nil {
+		if saved != nil {
+			return saved, updatedWS, uErr
 		}
-		return saved, updatedWS, nil
+		return &item, updatedWS, uErr
 	}
-	return &item, updatedWS, nil
+	return saved, updatedWS, nil
 }
 
 func (e *Engine) resolveOutreachChannelID(ctx context.Context, profile, rawTarget string) string {

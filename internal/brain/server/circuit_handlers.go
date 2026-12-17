@@ -1045,9 +1045,26 @@ func (m *Module) handleApproveAction(w http.ResponseWriter, r *http.Request) {
 	}
 	payloadChanged := payloadMeaningfullyEdited(basePayload, editedPayload)
 
-	executedItem, updatedWS, execErr := m.engine.ExecuteActionItem(r.Context(), *claimed, editedPayload)
-	unread, _ := m.store.TotalUnreadCount(r.Context())
-	pending, _ := m.store.PendingOverseeCount(r.Context())
+	execTimeout := 2 * time.Minute
+	if ttl := m.store.ActionClaimTTL(); ttl > 0 {
+		scaled := (ttl * 2) / 3
+		if scaled < 5*time.Millisecond {
+			scaled = 5 * time.Millisecond
+		}
+		if scaled < execTimeout {
+			execTimeout = scaled
+		}
+	}
+	execCtx, execCancel := context.WithTimeout(r.Context(), execTimeout)
+	defer execCancel()
+
+	executedItem, updatedWS, execErr := m.engine.ExecuteActionItem(execCtx, *claimed, editedPayload)
+
+	postCtx, postCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+	defer postCancel()
+
+	unread, _ := m.store.TotalUnreadCount(postCtx)
+	pending, _ := m.store.PendingOverseeCount(postCtx)
 
 	if executedItem != nil {
 		m.broker.Publish(BrainStreamEnvelope{
@@ -1058,8 +1075,8 @@ func (m *Module) handleApproveAction(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	if claimed.ThreadID != "" {
-		if th, msgs, tErr := m.store.GetThreadDetail(r.Context(), claimed.ThreadID); tErr == nil && th != nil {
-			tv := m.enrichSingleThread(r.Context(), *th)
+		if th, msgs, tErr := m.store.GetThreadDetail(postCtx, claimed.ThreadID); tErr == nil && th != nil {
+			tv := m.enrichSingleThread(postCtx, *th)
 			m.broker.Publish(BrainStreamEnvelope{
 				Kind:                "thread_upsert",
 				Thread:              &tv,
@@ -1070,13 +1087,17 @@ func (m *Module) handleApproveAction(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if errors.Is(execErr, brainstore.ErrActionStateConflict) {
+		hub.WriteJSONError(w, http.StatusConflict, execErr.Error())
+		return
+	}
 	if execErr != nil {
 		hub.WriteJSONError(w, http.StatusBadGateway, brainslack.RedactSecrets(execErr.Error()))
 		return
 	}
 
 	if updatedWS == nil && claimed.ThreadID != "" {
-		if ws, gErr := m.store.GetThreadWorkspace(r.Context(), claimed.ThreadID); gErr == nil {
+		if ws, gErr := m.store.GetThreadWorkspace(postCtx, claimed.ThreadID); gErr == nil {
 			updatedWS = ws
 		}
 	}
@@ -1093,7 +1114,7 @@ func (m *Module) handleApproveAction(w http.ResponseWriter, r *http.Request) {
 			ruleAdded = expected
 			_ = m.workspace.AppendMarkdownBullet("calibration_rules.md", ruleAdded)
 		}
-		calCase = m.recordCalibrationCase(r.Context(), *claimed, "edited", expected, ruleAdded)
+		calCase = m.recordCalibrationCase(postCtx, *claimed, "edited", expected, ruleAdded)
 	}
 
 	hub.WriteJSON(w, http.StatusOK, map[string]any{

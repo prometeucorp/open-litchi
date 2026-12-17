@@ -944,3 +944,139 @@ func TestClearThreadsAndDMMergeActionCleanup(t *testing.T) {
 	}
 }
 
+func TestActionClaimTTLExpiryRecoveryAndFinalizeCAS(t *testing.T) {
+	ctx := context.Background()
+	bs := openTestBrainStore(t)
+
+	if bs.ActionClaimTTL() != brainstore.DefaultActionClaimTTL {
+		t.Fatalf("expected default TTL %v, got %v", brainstore.DefaultActionClaimTTL, bs.ActionClaimTTL())
+	}
+	bs.SetActionClaimTTL(40 * time.Millisecond)
+	t.Cleanup(func() { bs.SetActionClaimTTL(0) })
+
+	// 1. RecoverInterruptedActions sweeps only "executing" rows into "failed" with error + interrupted=true.
+	stuckExec, err := bs.InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID: "th_rec",
+		Kind:     brainstore.ActionKindSlackReply,
+		Status:   brainstore.ActionStatusExecuting,
+		Title:    "Stuck executing on crash",
+		Result:   map[string]any{"prior": "meta"},
+	})
+	if err != nil {
+		t.Fatalf("InsertActionItem stuckExec: %v", err)
+	}
+	untouchedPending, err := bs.InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID: "th_rec",
+		Kind:     brainstore.ActionKindMemoryFact,
+		Status:   brainstore.ActionStatusPendingOversee,
+		Title:    "Still pending",
+	})
+	if err != nil {
+		t.Fatalf("InsertActionItem untouchedPending: %v", err)
+	}
+
+	recoveredN, err := bs.RecoverInterruptedActions(ctx, "")
+	if err != nil || recoveredN != 1 {
+		t.Fatalf("expected 1 recovered action, got %d (err=%v)", recoveredN, err)
+	}
+	afterRec, err := bs.GetActionItem(ctx, stuckExec.ID)
+	if err != nil {
+		t.Fatalf("GetActionItem stuckExec: %v", err)
+	}
+	if afterRec.Status != brainstore.ActionStatusFailed ||
+		afterRec.Result["error"] != "action execution interrupted" ||
+		afterRec.Result["interrupted"] != true ||
+		afterRec.Result["prior"] != "meta" {
+		t.Fatalf("unexpected recovered item: %+v", afterRec)
+	}
+	stillPending, err := bs.GetActionItem(ctx, untouchedPending.ID)
+	if err != nil || stillPending.Status != brainstore.ActionStatusPendingOversee {
+		t.Fatalf("expected pending item untouched by RecoverInterruptedActions, got %+v", stillPending)
+	}
+
+	// 2. Claim an action, confirm fresh in-flight executing claim rejects re-claim & reject before TTL,
+	// then after ActionClaimTTL confirm re-claim succeeds and FinalizeActionExecution CAS blocks the stale writer.
+	claim1, err := bs.ClaimActionForExecution(ctx, untouchedPending.ID)
+	if err != nil || claim1.Status != brainstore.ActionStatusExecuting {
+		t.Fatalf("ClaimActionForExecution claim1: %+v (err=%v)", claim1, err)
+	}
+
+	// Fresh claim (< 40ms) blocks both concurrent claim and reject.
+	if cur, cErr := bs.ClaimActionForExecution(ctx, untouchedPending.ID); !errors.Is(cErr, brainstore.ErrActionStateConflict) || cur == nil || cur.Status != brainstore.ActionStatusExecuting {
+		t.Fatalf("expected fresh executing conflict on claim, got cur=%+v err=%v", cur, cErr)
+	}
+	if cur, rErr := bs.RejectActionItemAtomic(ctx, untouchedPending.ID, "cancel"); !errors.Is(rErr, brainstore.ErrActionStateConflict) || cur == nil || cur.Status != brainstore.ActionStatusExecuting {
+		t.Fatalf("expected fresh executing conflict on reject, got cur=%+v err=%v", cur, rErr)
+	}
+
+	// Wait past ActionClaimTTL so claim1's lease expires.
+	time.Sleep(55 * time.Millisecond)
+
+	claim2, err := bs.ClaimActionForExecution(ctx, untouchedPending.ID)
+	if err != nil || claim2.Status != brainstore.ActionStatusExecuting {
+		t.Fatalf("expected expired executing claim to be re-claimed, got %+v (err=%v)", claim2, err)
+	}
+	if claim2.UpdatedAt.Equal(claim1.UpdatedAt) {
+		t.Fatalf("expected re-claim UpdatedAt to advance beyond claim1 (%v)", claim1.UpdatedAt)
+	}
+
+	// Stale writer #1 attempts FinalizeActionExecution with claim1.UpdatedAt -> must fail with ErrActionStateConflict!
+	staleSave := *claim1
+	staleSave.Status = brainstore.ActionStatusExecuted
+	staleSave.Result = map[string]any{"writer": "stale_1"}
+	if cur, fErr := bs.FinalizeActionExecution(ctx, staleSave, claim1.UpdatedAt); !errors.Is(fErr, brainstore.ErrActionStateConflict) || cur == nil || !cur.UpdatedAt.Equal(claim2.UpdatedAt) {
+		t.Fatalf("expected CAS conflict for stale writer #1, got cur=%+v err=%v", cur, fErr)
+	}
+
+	// Active writer #2 finalizes cleanly with claim2.UpdatedAt.
+	due := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Second)
+	validSave := *claim2
+	validSave.Status = brainstore.ActionStatusExecuted
+	validSave.FinalPayload = map[string]any{"fact": "edited fact"}
+	validSave.Result = map[string]any{"writer": "active_2"}
+	validSave.DueAt = &due
+	finalized, err := bs.FinalizeActionExecution(ctx, validSave, claim2.UpdatedAt)
+	if err != nil {
+		t.Fatalf("FinalizeActionExecution active writer: %v", err)
+	}
+	if finalized.Status != brainstore.ActionStatusExecuted ||
+		finalized.Result["writer"] != "active_2" ||
+		finalized.FinalPayload["fact"] != "edited fact" ||
+		finalized.DueAt == nil || !finalized.DueAt.Equal(due) {
+		t.Fatalf("unexpected finalized item: %+v", finalized)
+	}
+
+	// 3. Expired executing lease can also be rejected atomically via RejectActionItemAtomic,
+	// and a late FinalizeActionExecution after rejection fails with ErrActionStateConflict.
+	itemToReject, err := bs.InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID: "th_rec",
+		Kind:     brainstore.ActionKindSlackReaction,
+		Status:   brainstore.ActionStatusPendingOversee,
+		Title:    "Reaction to expire & reject",
+	})
+	if err != nil {
+		t.Fatalf("InsertActionItem itemToReject: %v", err)
+	}
+	claimRej, err := bs.ClaimActionForExecution(ctx, itemToReject.ID)
+	if err != nil {
+		t.Fatalf("ClaimActionForExecution itemToReject: %v", err)
+	}
+	time.Sleep(55 * time.Millisecond)
+
+	rejectedExpired, err := bs.RejectActionItemAtomic(ctx, itemToReject.ID, "Stuck request discarded")
+	if err != nil || rejectedExpired.Status != brainstore.ActionStatusRejected || rejectedExpired.Result["rejected_reason"] != "Stuck request discarded" {
+		t.Fatalf("expected expired executing item rejected cleanly, got %+v (err=%v)", rejectedExpired, err)
+	}
+
+	lateSave := *claimRej
+	lateSave.Status = brainstore.ActionStatusExecuted
+	if cur, fErr := bs.FinalizeActionExecution(ctx, lateSave, claimRej.UpdatedAt); !errors.Is(fErr, brainstore.ErrActionStateConflict) || cur == nil || cur.Status != brainstore.ActionStatusRejected {
+		t.Fatalf("expected late FinalizeActionExecution after reject to fail with ErrActionStateConflict, got cur=%+v err=%v", cur, fErr)
+	}
+
+	if _, err := bs.FinalizeActionExecution(ctx, brainstore.ActionItem{ID: "missing"}, time.Time{}); !errors.Is(err, l1store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing FinalizeActionExecution, got %v", err)
+	}
+}
+
+

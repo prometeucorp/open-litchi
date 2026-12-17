@@ -845,3 +845,177 @@ edges:
 		t.Fatalf("expected strictly 1 initial creation and %d 1:1 reuses under lockThreadFlow, got new=%d reuses=%d", workers-1, newCreates, reuses)
 	}
 }
+
+type cancellableServerBridge struct {
+	mu          sync.Mutex
+	blockOnCtx  bool
+	enteredCh   chan struct{}
+	launchCount int
+}
+
+func (b *cancellableServerBridge) ListProjects(_ context.Context) ([]circuit.ProjectSummary, error) {
+	return []circuit.ProjectSummary{{ID: "proj_core", Slug: "litchi-core", Name: "Open Litchi Core"}}, nil
+}
+
+func (b *cancellableServerBridge) LaunchWorkspace(ctx context.Context, _ circuit.WorkspaceLaunchInput) (*circuit.WorkspaceLaunchResult, error) {
+	b.mu.Lock()
+	block := b.blockOnCtx
+	b.launchCount++
+	b.mu.Unlock()
+	if block {
+		select {
+		case b.enteredCh <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return &circuit.WorkspaceLaunchResult{
+		ProjectID:     "proj_core",
+		ProjectSlug:   "litchi-core",
+		EnvironmentID: "env_retry_ok",
+		RunID:         "run_retry_ok",
+		Reused:        false,
+		Mode:          "new_run",
+	}, nil
+}
+
+func TestCanceledApprovalDoesNotStayStuckAndStartupRecoversInterruptedActions(t *testing.T) {
+	tmpDir := t.TempDir()
+	st, err := l1store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open memory store: %v", err)
+	}
+	defer st.Close()
+
+	// Pre-seed a leftover 'executing' row before Attach to verify startup recovery!
+	preBS, err := brainstore.New(st)
+	if err != nil {
+		t.Fatalf("new pre-attach brainstore: %v", err)
+	}
+	stuckBootItem, err := preBS.InsertActionItem(context.Background(), brainstore.ActionItem{
+		Kind:    brainstore.ActionKindMemoryFact,
+		Policy:  brainstore.ActionPolicyOversee,
+		Status:  brainstore.ActionStatusExecuting,
+		Title:   "Leftover executing from crash",
+		Payload: map[string]any{"fact": "Crash recovery test"},
+	})
+	if err != nil {
+		t.Fatalf("insert leftover executing item: %v", err)
+	}
+
+	h := hub.New(hub.Config{
+		Store:             st,
+		DataDir:           tmpDir,
+		BrainEnabled:      true,
+		IdleSweepInterval: -1,
+	})
+	defer h.Close()
+
+	bridge := &cancellableServerBridge{
+		blockOnCtx: true,
+		enteredCh:  make(chan struct{}, 2),
+	}
+	mod, err := brainserver.Attach(h, brainserver.Config{
+		BrainDir:        tmpDir + "/brain",
+		WorkspaceBridge: bridge,
+		AgentRunner:     &agents.Runner{DisableHostPath: true},
+	})
+	if err != nil {
+		t.Fatalf("attach brain server: %v", err)
+	}
+	ctx := context.Background()
+
+	// 1. Verify startup Attach automatically recovered stuckBootItem from 'executing' -> 'failed'!
+	recoveredBoot, err := mod.Store().GetActionItem(ctx, stuckBootItem.ID)
+	if err != nil {
+		t.Fatalf("get recovered boot item: %v", err)
+	}
+	if recoveredBoot.Status != brainstore.ActionStatusFailed || recoveredBoot.Result["interrupted"] != true {
+		t.Fatalf("expected Attach to recover leftover executing item to failed(interrupted=true), got %+v", recoveredBoot)
+	}
+
+	// 2. Seed 2 pending workspace actions, cancel both HTTP approvals mid-flight,
+	//    and verify neither stays stuck in 'executing': item1 retries to 'executed', item2 rejects to 'rejected'!
+	item1, err := mod.Store().InsertActionItem(ctx, brainstore.ActionItem{
+		Kind:    brainstore.ActionKindLitchiWorkspace,
+		Policy:  brainstore.ActionPolicyOversee,
+		Status:  brainstore.ActionStatusPendingOversee,
+		Title:   "Cancel then retry",
+		Payload: map[string]any{"project_slug": "litchi-core", "prompt": "Task 1"},
+	})
+	if err != nil {
+		t.Fatalf("insert item1: %v", err)
+	}
+	item2, err := mod.Store().InsertActionItem(ctx, brainstore.ActionItem{
+		Kind:    brainstore.ActionKindLitchiWorkspace,
+		Policy:  brainstore.ActionPolicyOversee,
+		Status:  brainstore.ActionStatusPendingOversee,
+		Title:   "Cancel then reject",
+		Payload: map[string]any{"project_slug": "litchi-core", "prompt": "Task 2"},
+	})
+	if err != nil {
+		t.Fatalf("insert item2: %v", err)
+	}
+
+	cancelApprove := func(actionID string) {
+		t.Helper()
+		reqCtx, reqCancel := context.WithCancel(ctx)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/brain/actions/"+actionID+"/approve", bytes.NewReader([]byte(`{}`))).WithContext(reqCtx)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			h.Handler().ServeHTTP(rec, req)
+		}()
+		select {
+		case <-bridge.enteredCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for LaunchWorkspace entry on %s", actionID)
+		}
+		reqCancel()
+		<-done
+
+		cur, gErr := mod.Store().GetActionItem(ctx, actionID)
+		if gErr != nil {
+			t.Fatalf("get action %s after canceled request: %v", actionID, gErr)
+		}
+		if cur.Status != brainstore.ActionStatusFailed {
+			t.Fatalf("expected action %s to transition to failed after client cancel (not stuck in executing), got %s", actionID, cur.Status)
+		}
+	}
+
+	cancelApprove(item1.ID)
+	cancelApprove(item2.ID)
+
+	// Unblock bridge and retry item1 -> MUST succeed (200 OK, status="executed")!
+	bridge.mu.Lock()
+	bridge.blockOnCtx = false
+	bridge.mu.Unlock()
+
+	retryReq := httptest.NewRequest(http.MethodPost, "/api/v1/brain/actions/"+item1.ID+"/approve", bytes.NewReader([]byte(`{}`)))
+	retryReq.Header.Set("Content-Type", "application/json")
+	retryRec := httptest.NewRecorder()
+	h.Handler().ServeHTTP(retryRec, retryReq)
+	if retryRec.Code != http.StatusOK {
+		t.Fatalf("retry after canceled approval failed: status=%d body=%s", retryRec.Code, retryRec.Body.String())
+	}
+	afterRetry, _ := mod.Store().GetActionItem(ctx, item1.ID)
+	if afterRetry.Status != brainstore.ActionStatusExecuted {
+		t.Fatalf("expected item1 status=executed after retry, got %s", afterRetry.Status)
+	}
+
+	// Reject item2 after canceled approval -> MUST succeed (200 OK, status="rejected")!
+	rejReq := httptest.NewRequest(http.MethodPost, "/api/v1/brain/actions/"+item2.ID+"/reject", bytes.NewReader([]byte(`{"reason":"No longer needed"}`)))
+	rejReq.Header.Set("Content-Type", "application/json")
+	rejRec := httptest.NewRecorder()
+	h.Handler().ServeHTTP(rejRec, rejReq)
+	if rejRec.Code != http.StatusOK {
+		t.Fatalf("reject after canceled approval failed: status=%d body=%s", rejRec.Code, rejRec.Body.String())
+	}
+	afterRej, _ := mod.Store().GetActionItem(ctx, item2.ID)
+	if afterRej.Status != brainstore.ActionStatusRejected {
+		t.Fatalf("expected item2 status=rejected, got %s", afterRej.Status)
+	}
+}

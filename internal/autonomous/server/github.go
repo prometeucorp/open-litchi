@@ -424,10 +424,10 @@ func (m *Module) handleGitHubPRCommentEvent(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// Primary path: find the existing run owning this PR, auto-resume its environment
-	// if hibernated, and deliver the comment directly to the agent.
+	// Primary path: find the existing active/non-terminal run owning this PR, auto-resume
+	// its environment if hibernated, and deliver the comment directly to the agent.
 	run, err := m.store.FindRunByPRURL(r.Context(), prURL)
-	if err == nil && run != nil {
+	if err == nil && run != nil && !run.State.IsTerminal() {
 		wasHibernated := false
 		if env, gErr := m.hub.GetEnvironment(r.Context(), run.EnvironmentID); gErr == nil && env != nil {
 			wasHibernated = env.State == l1proto.EnvStateHibernated

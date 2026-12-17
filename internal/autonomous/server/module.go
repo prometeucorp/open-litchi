@@ -40,6 +40,22 @@ type runRuntimeOpts struct {
 	forceLLMProxy bool
 }
 
+type provisioningRunCtrl struct {
+	ctx        context.Context
+	cancel     context.CancelFunc
+	stopped    bool
+	queueOpen  bool
+	followups  []string
+	replayDone chan struct{}
+	closeOnce  sync.Once
+}
+
+func (c *provisioningRunCtrl) markDone() {
+	c.closeOnce.Do(func() {
+		close(c.replayDone)
+	})
+}
+
 // Module implements Layer 2 Autonomous Runner orchestration (AgentRuns, VNC
 // takeover, LLMProxy budget tracking, Automations, GitHub webhooks, and
 // Notifications) strictly on top of a Layer 1 *hub.Hub via its IoC extension surface.
@@ -55,8 +71,8 @@ type Module struct {
 	priorLeases map[string]priorLeaseOwner
 	runOpts     map[string]runRuntimeOpts
 
-	followupMu            sync.Mutex
-	provisioningFollowups map[string][]string
+	followupMu       sync.Mutex
+	provisioningRuns map[string]*provisioningRunCtrl
 }
 
 // Attach wires the Layer 2 Autonomous Server onto h.
@@ -77,13 +93,13 @@ func Attach(h *hub.Hub, cfg Config) (*Module, error) {
 	}
 
 	m := &Module{
-		hub:                   h,
-		cfg:                   cfg,
-		store:                 as,
-		broker:                NewRunBroker(),
-		priorLeases:           make(map[string]priorLeaseOwner),
-		runOpts:               make(map[string]runRuntimeOpts),
-		provisioningFollowups: make(map[string][]string),
+		hub:              h,
+		cfg:              cfg,
+		store:            as,
+		broker:           NewRunBroker(),
+		priorLeases:      make(map[string]priorLeaseOwner),
+		runOpts:          make(map[string]runRuntimeOpts),
+		provisioningRuns: make(map[string]*provisioningRunCtrl),
 	}
 	m.notifier = NewNotifier(m)
 	m.llmProxy = NewLLMProxy(m, cfg.AnthropicUpstream, cfg.OpenAIUpstream, cfg.GeminiUpstream)
@@ -199,6 +215,9 @@ func (m *Module) cleanupRunsOnEnvTeardown(ctx context.Context, env *l1store.Envi
 		return
 	}
 
+	doneCh := m.cancelProvisioningRun(run.ID)
+	waitProvisioningRunDone(doneCh)
+
 	if env.NodeID != "" && m.hub.NodeHub().IsNodeOnline(env.NodeID) {
 		stopCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		_ = m.hub.NodeHub().CallNode(stopCtx, env.NodeID, autoproto.RPCNodeRunStop, autoproto.RunActionParams{
@@ -209,7 +228,6 @@ func (m *Module) cleanupRunsOnEnvTeardown(ctx context.Context, env *l1store.Envi
 		cancel()
 	}
 
-	m.clearProvisioningFollowups(run.ID)
 	m.llmProxy.RevokeRun(run.ID)
 	_ = m.store.UpdateRunTakeover(ctx, run.ID, false)
 	_ = m.store.UpdateRunState(ctx, run.ID, autoproto.RunStateCancelled, "")

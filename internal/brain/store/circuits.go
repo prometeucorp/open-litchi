@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,9 +18,44 @@ const (
 	// DefaultJevBaseURL is the default TypeSafe Jev System 1 API endpoint.
 	DefaultJevBaseURL = "https://api.typesafe.ai"
 
+	// DefaultActionClaimTTL is the maximum lease duration an ActionItem may remain in
+	// "executing" before an operator retry or reject treats the claim as expired/interrupted.
+	DefaultActionClaimTTL = 3 * time.Minute
+
 	settingKeyLiveEnabled = "live_enabled"
 	settingKeyJevBaseURL  = "jev_base_url"
 )
+
+var customActionClaimTTLs sync.Map // map[*Store]time.Duration
+
+// SetActionClaimTTL configures a custom executing-claim lease TTL on s
+// (resetting to DefaultActionClaimTTL when d <= 0).
+func (s *Store) SetActionClaimTTL(d time.Duration) {
+	if s == nil {
+		return
+	}
+	if d <= 0 {
+		customActionClaimTTLs.Delete(s)
+		return
+	}
+	customActionClaimTTLs.Store(s, d)
+}
+
+// ActionClaimTTL returns the effective executing-claim lease TTL configured on s.
+func (s *Store) ActionClaimTTL() time.Duration {
+	return s.effectiveActionClaimTTL()
+}
+
+func (s *Store) effectiveActionClaimTTL() time.Duration {
+	if s != nil {
+		if v, ok := customActionClaimTTLs.Load(s); ok {
+			if d, ok := v.(time.Duration); ok && d > 0 {
+				return d
+			}
+		}
+	}
+	return DefaultActionClaimTTL
+}
 
 // FlowRun execution modes.
 const (
@@ -778,8 +814,86 @@ func (s *Store) UpdateActionItem(ctx context.Context, item ActionItem) (*ActionI
 	return s.GetActionItem(ctx, item.ID)
 }
 
+// RecoverInterruptedActions transitions any in-flight "executing" ActionItems left over
+// from an interrupted process or canceled request into "failed", merging an error and
+// interrupted=true marker into result_json, and returns the count of recovered rows.
+func (s *Store) RecoverInterruptedActions(ctx context.Context, reason string) (int, error) {
+	errMsg := strings.TrimSpace(reason)
+	if errMsg == "" {
+		errMsg = "action execution interrupted"
+	}
+
+	var recovered int
+	err := s.base.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(
+			ctx,
+			`SELECT id, result_json FROM brain_action_items WHERE status = ?`,
+			ActionStatusExecuting,
+		)
+		if err != nil {
+			return err
+		}
+
+		type targetRow struct {
+			id         string
+			resultJSON string
+		}
+		var targets []targetRow
+		for rows.Next() {
+			var tr targetRow
+			if err := rows.Scan(&tr.id, &tr.resultJSON); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			targets = append(targets, tr)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+
+		now := time.Now().UTC()
+		for _, tr := range targets {
+			resMap := map[string]any{}
+			if strings.TrimSpace(tr.resultJSON) != "" {
+				_ = json.Unmarshal([]byte(tr.resultJSON), &resMap)
+			}
+			if resMap == nil {
+				resMap = map[string]any{}
+			}
+			resMap["error"] = errMsg
+			resMap["interrupted"] = true
+			resMap["interrupted_at"] = now.Format(time.RFC3339)
+			resBytes, mErr := json.Marshal(resMap)
+			if mErr != nil {
+				return mErr
+			}
+
+			res, execErr := tx.ExecContext(
+				ctx,
+				`UPDATE brain_action_items SET status = ?, result_json = ?, updated_at = ? WHERE id = ? AND status = ?`,
+				ActionStatusFailed,
+				string(resBytes),
+				now,
+				tr.id,
+				ActionStatusExecuting,
+			)
+			if execErr != nil {
+				return execErr
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				recovered += int(n)
+			}
+		}
+		return nil
+	})
+	return recovered, err
+}
+
 // ClaimActionForExecution atomically transitions an ActionItem from one of eligibleStatuses
-// (defaulting to pending_oversee and failed) into "executing".
+// (defaulting to pending_oversee and failed, plus expired "executing" claims older than
+// ActionClaimTTL) into "executing".
 // Returns (currentItem, ErrActionStateConflict) when the item exists in an ineligible status,
 // or (nil, store.ErrNotFound) when the item does not exist.
 func (s *Store) ClaimActionForExecution(ctx context.Context, id string, eligibleStatuses ...string) (*ActionItem, error) {
@@ -797,6 +911,7 @@ func (s *Store) ClaimActionForExecution(ctx context.Context, id string, eligible
 	if len(allowed) == 0 {
 		allowed = []string{ActionStatusPendingOversee, ActionStatusFailed}
 	}
+	ttl := s.effectiveActionClaimTTL()
 
 	var claimed *ActionItem
 	var conflictCur *ActionItem
@@ -813,6 +928,7 @@ func (s *Store) ClaimActionForExecution(ctx context.Context, id string, eligible
 			return sErr
 		}
 
+		now := time.Now().UTC()
 		isAllowed := false
 		for _, a := range allowed {
 			if cur.Status == a {
@@ -820,12 +936,19 @@ func (s *Store) ClaimActionForExecution(ctx context.Context, id string, eligible
 				break
 			}
 		}
+		if !isAllowed && cur.Status == ActionStatusExecuting && !cur.UpdatedAt.IsZero() && now.Sub(cur.UpdatedAt) >= ttl {
+			isAllowed = true
+		}
 		if !isAllowed {
 			conflictCur = cur
 			return ErrActionStateConflict
 		}
 
-		now := time.Now().UTC()
+		// Guarantee strictly monotonic updated_at so CAS lease tokens always advance on re-claim.
+		if !cur.UpdatedAt.IsZero() && !now.After(cur.UpdatedAt) {
+			now = cur.UpdatedAt.Add(time.Nanosecond)
+		}
+
 		res, execErr := tx.ExecContext(
 			ctx,
 			`UPDATE brain_action_items SET status = ?, updated_at = ? WHERE id = ? AND status = ?`,
@@ -863,15 +986,114 @@ func (s *Store) ClaimActionForExecution(ctx context.Context, id string, eligible
 	return claimed, nil
 }
 
-// RejectActionItemAtomic atomically transitions an ActionItem from pending_oversee or failed
-// into "rejected", merging rejected_reason into result_json.
-// Returns (currentItem, ErrActionStateConflict) if the item is in any other status.
+// FinalizeActionExecution atomically saves the terminal state ("executed", "failed", "watching", etc.)
+// of an ActionItem that is currently in "executing" and matches expectedUpdatedAt (when non-zero).
+// If another worker/request already recovered, rejected, or re-claimed the item, it returns
+// (currentItem, ErrActionStateConflict) without overwriting the newer state.
+func (s *Store) FinalizeActionExecution(ctx context.Context, item ActionItem, expectedUpdatedAt time.Time) (*ActionItem, error) {
+	id := strings.TrimSpace(item.ID)
+	if id == "" {
+		return nil, l1store.ErrNotFound
+	}
+
+	nextStatus := strings.TrimSpace(item.Status)
+	if nextStatus == "" {
+		nextStatus = ActionStatusExecuted
+	}
+	finalPayloadStr, err := marshalOptionalMap(item.FinalPayload, false)
+	if err != nil {
+		return nil, fmt.Errorf("marshal action final_payload: %w", err)
+	}
+	resultStr, err := marshalOptionalMap(item.Result, false)
+	if err != nil {
+		return nil, fmt.Errorf("marshal action result: %w", err)
+	}
+	var dueArg any
+	if item.DueAt != nil && !item.DueAt.IsZero() {
+		dueArg = item.DueAt.UTC()
+	}
+
+	var finalized *ActionItem
+	var conflictCur *ActionItem
+	err = s.base.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		cur, sErr := scanActionItem(tx.QueryRowContext(
+			ctx,
+			`SELECT `+actionItemSelectCols+` FROM brain_action_items WHERE id = ?`,
+			id,
+		))
+		if errors.Is(sErr, sql.ErrNoRows) {
+			return l1store.ErrNotFound
+		}
+		if sErr != nil {
+			return sErr
+		}
+
+		if cur.Status != ActionStatusExecuting {
+			conflictCur = cur
+			return ErrActionStateConflict
+		}
+		if !expectedUpdatedAt.IsZero() && !cur.UpdatedAt.Equal(expectedUpdatedAt) {
+			conflictCur = cur
+			return ErrActionStateConflict
+		}
+
+		now := time.Now().UTC()
+		if !cur.UpdatedAt.IsZero() && !now.After(cur.UpdatedAt) {
+			now = cur.UpdatedAt.Add(time.Nanosecond)
+		}
+
+		res, execErr := tx.ExecContext(
+			ctx,
+			`UPDATE brain_action_items
+			 SET status = ?, final_payload_json = ?, result_json = ?, due_at = ?, updated_at = ?
+			 WHERE id = ? AND status = ?`,
+			nextStatus,
+			finalPayloadStr,
+			resultStr,
+			dueArg,
+			now,
+			id,
+			ActionStatusExecuting,
+		)
+		if execErr != nil {
+			return execErr
+		}
+		affected, _ := res.RowsAffected()
+		if affected != 1 {
+			conflictCur = cur
+			return ErrActionStateConflict
+		}
+
+		updated, uErr := scanActionItem(tx.QueryRowContext(
+			ctx,
+			`SELECT `+actionItemSelectCols+` FROM brain_action_items WHERE id = ?`,
+			id,
+		))
+		if uErr != nil {
+			return uErr
+		}
+		finalized = updated
+		return nil
+	})
+	if errors.Is(err, ErrActionStateConflict) {
+		return conflictCur, ErrActionStateConflict
+	}
+	if err != nil {
+		return nil, err
+	}
+	return finalized, nil
+}
+
+// RejectActionItemAtomic atomically transitions an ActionItem from pending_oversee, failed,
+// or an expired "executing" lease (>= ActionClaimTTL) into "rejected", merging rejected_reason
+// into result_json. Returns (currentItem, ErrActionStateConflict) if the item is in any other status.
 func (s *Store) RejectActionItemAtomic(ctx context.Context, id, reason string) (*ActionItem, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return nil, l1store.ErrNotFound
 	}
 	reason = strings.TrimSpace(reason)
+	ttl := s.effectiveActionClaimTTL()
 
 	var rejected *ActionItem
 	var conflictCur *ActionItem
@@ -888,12 +1110,16 @@ func (s *Store) RejectActionItemAtomic(ctx context.Context, id, reason string) (
 			return sErr
 		}
 
-		if cur.Status != ActionStatusPendingOversee && cur.Status != ActionStatusFailed {
+		now := time.Now().UTC()
+		isExpiredExecuting := cur.Status == ActionStatusExecuting && !cur.UpdatedAt.IsZero() && now.Sub(cur.UpdatedAt) >= ttl
+		if cur.Status != ActionStatusPendingOversee && cur.Status != ActionStatusFailed && !isExpiredExecuting {
 			conflictCur = cur
 			return ErrActionStateConflict
 		}
+		if !cur.UpdatedAt.IsZero() && !now.After(cur.UpdatedAt) {
+			now = cur.UpdatedAt.Add(time.Nanosecond)
+		}
 
-		now := time.Now().UTC()
 		resMap := make(map[string]any, len(cur.Result)+2)
 		for k, v := range cur.Result {
 			resMap[k] = v

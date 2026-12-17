@@ -37,6 +37,8 @@ const (
 	agyAuthReqPrefix   = "agy-auth-"
 )
 
+var errRunTerminal = errors.New("run is already in a terminal state")
+
 type CreateRunRequest struct {
 	// Mode A: Attach to an existing Layer 1 Hub Environment.
 	EnvironmentID     string `json:"environment_id"`
@@ -118,6 +120,20 @@ func (m *Module) handleRunStateRPC(ctx context.Context, params json.RawMessage) 
 	if !nextState.IsValid() {
 		return nil, &l1proto.RPCError{Code: -32602, Message: fmt.Sprintf("invalid run state %q", nextState)}
 	}
+	if cur.State.IsTerminal() {
+		if !nextState.IsTerminal() {
+			// A cancelled/stopped run emitted a late non-terminal state from a slow VM start/send;
+			// ignore the stale transition and dispatch a best-effort compensating stop.
+			envID := cur.EnvironmentID
+			runID := cur.ID
+			m.hub.SpawnBackground(func() {
+				if env, gErr := m.hub.GetEnvironment(m.hub.Context(), envID); gErr == nil && env != nil {
+					m.sendCompensatingNodeRunStop(env.NodeID, runID, env.ID)
+				}
+			})
+		}
+		return map[string]bool{"ok": true}, nil
+	}
 
 	pendingID := p.PendingHumanRequestID
 	if nextState == autoproto.RunStateNeedsHuman && pendingID == "" {
@@ -140,6 +156,7 @@ func (m *Module) handleRunStateRPC(ctx context.Context, params json.RawMessage) 
 	// Retain priorLeases across non-terminal ready_for_review so follow-up messages
 	// can cleanly re-acquire over the restored shared client/SSH lease.
 	if nextState.IsTerminal() {
+		_ = m.cancelProvisioningRun(cur.ID)
 		m.llmProxy.RevokeRun(cur.ID)
 		m.releaseRunLease(ctx, cur.ID, cur.EnvironmentID, true)
 	} else if nextState == autoproto.RunStateReadyForReview {
@@ -599,26 +616,39 @@ func (m *Module) createAndStartRun(
 		forceLLMProxy: req.UseLLMProxy,
 	})
 
+	runExecCtx, runCancel := context.WithCancel(m.hub.Context())
+	ctrl := &provisioningRunCtrl{
+		ctx:        runExecCtx,
+		cancel:     runCancel,
+		queueOpen:  true,
+		replayDone: make(chan struct{}),
+	}
 	m.followupMu.Lock()
-	m.provisioningFollowups[stored.ID] = []string{}
+	m.provisioningRuns[stored.ID] = ctrl
 	m.followupMu.Unlock()
 
 	m.hub.SpawnBackground(func() {
-		m.startRunAsync(*stored, timeoutSec, extraEnvCopy, req.UseLLMProxy)
+		m.startRunAsync(*stored, timeoutSec, extraEnvCopy, req.UseLLMProxy, ctrl)
 	})
 
 	return stored, http.StatusCreated, nil, "", nil
 }
 
-func (m *Module) startRunAsync(run autostore.AgentRun, timeoutSec int, extraEnv map[string]string, forceLLMProxy bool) {
-	ctx, cancel := context.WithTimeout(m.hub.Context(), runEnvWaitTimeout)
+func (m *Module) startRunAsync(run autostore.AgentRun, timeoutSec int, extraEnv map[string]string, forceLLMProxy bool, ctrl *provisioningRunCtrl) {
+	defer m.finishProvisioningRun(run.ID, ctrl)
+
+	runExecCtx := m.hub.Context()
+	if ctrl != nil && ctrl.ctx != nil {
+		runExecCtx = ctrl.ctx
+	}
+
+	ctx, cancel := context.WithTimeout(runExecCtx, runEnvWaitTimeout)
 	defer cancel()
 
 	// 1. Ensure the underlying Layer 1 Environment is running (auto-resuming if
 	//    hibernated, or waiting on EnvBroker if still creating/resuming).
 	env, err := m.waitForEnvironmentRunning(ctx, run.EnvironmentID)
-	if m.hub.Context().Err() != nil {
-		m.clearProvisioningFollowups(run.ID)
+	if runExecCtx.Err() != nil || m.isProvisioningRunStopped(ctrl) {
 		return
 	}
 	if err != nil {
@@ -627,6 +657,9 @@ func (m *Module) startRunAsync(run autostore.AgentRun, timeoutSec int, extraEnv 
 	}
 	if env.NodeID == "" {
 		m.failRunStart(run.ID, run.EnvironmentID, "environment has no assigned node", nil)
+		return
+	}
+	if cur, gErr := m.store.GetRun(runExecCtx, run.ID); gErr != nil || cur == nil || cur.State.IsTerminal() {
 		return
 	}
 
@@ -643,7 +676,7 @@ func (m *Module) startRunAsync(run autostore.AgentRun, timeoutSec int, extraEnv 
 	llmCfg := m.buildLLMProxyConfig(ctx, run.ID, env.ID, env.ProjectID, run.CLIAdapter, run.BudgetUSD, runEnv, forceLLMProxy)
 
 	// 3. Dispatch node.run.start to the node's Layer 2 plugin.
-	startCtx, startCancel := context.WithTimeout(m.hub.Context(), runStartTimeout)
+	startCtx, startCancel := context.WithTimeout(runExecCtx, runStartTimeout)
 	defer startCancel()
 
 	err = m.hub.NodeHub().CallNode(startCtx, env.NodeID, autoproto.RPCNodeRunStart, autoproto.RunStartParams{
@@ -655,8 +688,8 @@ func (m *Module) startRunAsync(run autostore.AgentRun, timeoutSec int, extraEnv 
 		Env:        runEnv,
 		LLMProxy:   llmCfg,
 	}, nil)
-	if m.hub.Context().Err() != nil {
-		m.clearProvisioningFollowups(run.ID)
+	if runExecCtx.Err() != nil || m.isProvisioningRunStopped(ctrl) {
+		m.sendCompensatingNodeRunStop(env.NodeID, run.ID, env.ID)
 		return
 	}
 	if err != nil {
@@ -676,49 +709,66 @@ func (m *Module) startRunAsync(run autostore.AgentRun, timeoutSec int, extraEnv 
 	// Mark run as running if the node hasn't already pushed a newer state transition.
 	bgCtx, bgCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer bgCancel()
-	if cur, gErr := m.store.GetRun(bgCtx, run.ID); gErr == nil && cur.State == autoproto.RunStateProvisioning {
-		if uErr := m.store.UpdateRunState(bgCtx, run.ID, autoproto.RunStateRunning, ""); uErr == nil {
-			statePayload, _ := json.Marshal(map[string]any{"state": autoproto.RunStateRunning})
-			if ev, aErr := m.store.AppendRunEvent(bgCtx, run.ID, autoproto.EventStateChange, statePayload); aErr == nil {
-				m.broker.PublishEvent(run.ID, ev)
-			}
-			if updated, gErr2 := m.store.GetRun(bgCtx, run.ID); gErr2 == nil {
-				m.broker.PublishRun(updated)
+	if !m.isProvisioningRunStopped(ctrl) && runExecCtx.Err() == nil {
+		if cur, gErr := m.store.GetRun(bgCtx, run.ID); gErr == nil && cur.State == autoproto.RunStateProvisioning {
+			if uErr := m.store.UpdateRunState(bgCtx, run.ID, autoproto.RunStateRunning, ""); uErr == nil {
+				statePayload, _ := json.Marshal(map[string]any{"state": autoproto.RunStateRunning})
+				if ev, aErr := m.store.AppendRunEvent(bgCtx, run.ID, autoproto.EventStateChange, statePayload); aErr == nil {
+					m.broker.PublishEvent(run.ID, ev)
+				}
+				if updated, gErr2 := m.store.GetRun(bgCtx, run.ID); gErr2 == nil {
+					m.broker.PublishRun(updated)
+				}
 			}
 		}
 	}
 
-	// Drain any early follow-up messages queued while the environment/run was provisioning.
+	// Drain any early follow-up messages queued while the environment/run was provisioning,
+	// popping one message at a time so stop/cancel immediately aborts remaining queued messages.
 	for {
-		if m.hub.Context().Err() != nil {
-			m.clearProvisioningFollowups(run.ID)
+		if runExecCtx.Err() != nil || m.isProvisioningRunStopped(ctrl) {
 			return
 		}
 		m.followupMu.Lock()
-		batch := m.provisioningFollowups[run.ID]
-		if len(batch) == 0 {
-			delete(m.provisioningFollowups, run.ID)
+		if ctrl == nil || ctrl.stopped || !ctrl.queueOpen {
+			if ctrl != nil && m.provisioningRuns[run.ID] == ctrl {
+				delete(m.provisioningRuns, run.ID)
+			}
 			m.followupMu.Unlock()
 			break
 		}
-		m.provisioningFollowups[run.ID] = []string{}
+		if len(ctrl.followups) == 0 {
+			ctrl.queueOpen = false
+			if m.provisioningRuns[run.ID] == ctrl {
+				delete(m.provisioningRuns, run.ID)
+			}
+			m.followupMu.Unlock()
+			break
+		}
+		nextMsg := ctrl.followups[0]
+		ctrl.followups = ctrl.followups[1:]
 		m.followupMu.Unlock()
 
-		for _, msg := range batch {
-			if m.hub.Context().Err() != nil {
-				m.clearProvisioningFollowups(run.ID)
-				return
-			}
-			sendCtx, sendCancel := context.WithTimeout(m.hub.Context(), runNodeCallTimeout)
-			sendErr := m.hub.NodeHub().CallNode(sendCtx, env.NodeID, autoproto.RPCNodeRunSendMessage, autoproto.RunMessageParams{
-				RunID:   run.ID,
-				EnvID:   env.ID,
-				Message: msg,
-			}, nil)
-			sendCancel()
-			if sendErr != nil {
-				log.Printf("[autonomous] failed to replay queued provisioning follow-up on run %s: %v", run.ID, sendErr)
-			}
+		if runExecCtx.Err() != nil || m.isProvisioningRunStopped(ctrl) {
+			return
+		}
+		if cur, gErr := m.store.GetRun(runExecCtx, run.ID); gErr != nil || cur == nil || cur.State.IsTerminal() {
+			return
+		}
+
+		sendCtx, sendCancel := context.WithTimeout(runExecCtx, runNodeCallTimeout)
+		sendErr := m.hub.NodeHub().CallNode(sendCtx, env.NodeID, autoproto.RPCNodeRunSendMessage, autoproto.RunMessageParams{
+			RunID:   run.ID,
+			EnvID:   env.ID,
+			Message: nextMsg,
+		}, nil)
+		sendCancel()
+		if runExecCtx.Err() != nil || m.isProvisioningRunStopped(ctrl) {
+			m.sendCompensatingNodeRunStop(env.NodeID, run.ID, env.ID)
+			return
+		}
+		if sendErr != nil {
+			log.Printf("[autonomous] failed to replay queued provisioning follow-up on run %s: %v", run.ID, sendErr)
 		}
 	}
 }
@@ -805,7 +855,7 @@ func (m *Module) failRunStart(runID, envID, rawErr string, redactTokens []string
 	bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	m.clearProvisioningFollowups(runID)
+	_ = m.cancelProvisioningRun(runID)
 	m.llmProxy.RevokeRun(runID)
 	m.releaseRunLease(bgCtx, runID, envID, true)
 
@@ -836,10 +886,79 @@ func (m *Module) failRunStart(runID, envID, rawErr string, redactTokens []string
 	}
 }
 
-func (m *Module) clearProvisioningFollowups(runID string) {
+func (m *Module) cancelProvisioningRun(runID string) <-chan struct{} {
 	m.followupMu.Lock()
-	delete(m.provisioningFollowups, runID)
+	ctrl := m.provisioningRuns[runID]
+	if ctrl == nil {
+		m.followupMu.Unlock()
+		return nil
+	}
+	ctrl.stopped = true
+	ctrl.queueOpen = false
+	ctrl.followups = nil
+	delete(m.provisioningRuns, runID)
+	cancelFn := ctrl.cancel
+	doneCh := ctrl.replayDone
 	m.followupMu.Unlock()
+
+	if cancelFn != nil {
+		cancelFn()
+	}
+	return doneCh
+}
+
+func waitProvisioningRunDone(doneCh <-chan struct{}) {
+	ctx, cancel := context.WithTimeout(context.Background(), runNodeCallTimeout)
+	defer cancel()
+	waitProvisioningRunDoneCtx(ctx, doneCh)
+}
+
+func waitProvisioningRunDoneCtx(ctx context.Context, doneCh <-chan struct{}) {
+	if doneCh == nil {
+		return
+	}
+	select {
+	case <-doneCh:
+	case <-ctx.Done():
+	}
+}
+
+func (m *Module) sendCompensatingNodeRunStop(nodeID, runID, envID string) {
+	if m.hub.Context().Err() != nil || nodeID == "" || !m.hub.NodeHub().IsNodeOnline(nodeID) {
+		return
+	}
+	stopCtx, cancel := context.WithTimeout(m.hub.Context(), 5*time.Second)
+	defer cancel()
+	_ = m.hub.NodeHub().CallNode(stopCtx, nodeID, autoproto.RPCNodeRunStop, autoproto.RunActionParams{
+		RunID: runID,
+		EnvID: envID,
+		Force: true,
+	}, nil)
+}
+
+func (m *Module) finishProvisioningRun(runID string, ctrl *provisioningRunCtrl) {
+	m.followupMu.Lock()
+	if cur := m.provisioningRuns[runID]; cur == ctrl {
+		cur.queueOpen = false
+		delete(m.provisioningRuns, runID)
+	}
+	m.followupMu.Unlock()
+	if ctrl != nil {
+		if ctrl.cancel != nil {
+			ctrl.cancel()
+		}
+		ctrl.markDone()
+	}
+}
+
+func (m *Module) isProvisioningRunStopped(ctrl *provisioningRunCtrl) bool {
+	if ctrl == nil {
+		return false
+	}
+	m.followupMu.Lock()
+	stopped := ctrl.stopped
+	m.followupMu.Unlock()
+	return stopped
 }
 
 func (m *Module) enqueueProvisioningFollowupIfNotStarted(ctx context.Context, runID, envID, msg string) (*autostore.RunEvent, bool, error) {
@@ -848,12 +967,12 @@ func (m *Module) enqueueProvisioningFollowupIfNotStarted(ctx context.Context, ru
 		return nil, false, nil
 	}
 	m.followupMu.Lock()
-	queue, ok := m.provisioningFollowups[runID]
-	if !ok {
+	ctrl := m.provisioningRuns[runID]
+	if ctrl == nil || !ctrl.queueOpen || ctrl.stopped {
 		m.followupMu.Unlock()
 		return nil, false, nil
 	}
-	m.provisioningFollowups[runID] = append(queue, trimmed)
+	ctrl.followups = append(ctrl.followups, trimmed)
 	m.followupMu.Unlock()
 
 	evPayload, _ := json.Marshal(map[string]any{"message": trimmed})
@@ -868,7 +987,7 @@ func (m *Module) enqueueProvisioningFollowupIfNotStarted(ctx context.Context, ru
 
 func (m *Module) releaseRunLease(ctx context.Context, runID, envID string, clearPrior bool) {
 	if clearPrior {
-		m.clearProvisioningFollowups(runID)
+		_ = m.cancelProvisioningRun(runID)
 	}
 	m.priorMu.Lock()
 	prior, hasPrior := m.priorLeases[runID]
@@ -989,6 +1108,11 @@ func (m *Module) handleDeleteRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	doneCh := m.cancelProvisioningRun(run.ID)
+	delWaitCtx, delWaitCancel := context.WithTimeout(r.Context(), 10*time.Second)
+	waitProvisioningRunDoneCtx(delWaitCtx, doneCh)
+	delWaitCancel()
+
 	if env, gErr := m.hub.GetEnvironment(r.Context(), run.EnvironmentID); gErr == nil && env != nil {
 		if env.NodeID != "" && m.hub.NodeHub().IsNodeOnline(env.NodeID) {
 			stopCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
@@ -1001,7 +1125,6 @@ func (m *Module) handleDeleteRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	m.clearProvisioningFollowups(run.ID)
 	m.llmProxy.RevokeRun(run.ID)
 	m.releaseRunLease(r.Context(), run.ID, run.EnvironmentID, true)
 
@@ -1040,6 +1163,10 @@ func (m *Module) handleRunMessage(w http.ResponseWriter, r *http.Request) {
 		hub.WriteJSONError(w, http.StatusNotFound, "run not found")
 		return
 	}
+	if errors.Is(err, errRunTerminal) {
+		hub.WriteJSONError(w, http.StatusConflict, err.Error())
+		return
+	}
 	var conflict *l1store.LeaseConflictError
 	if errors.As(err, &conflict) {
 		cur := conflict.Current
@@ -1062,8 +1189,11 @@ func (m *Module) deliverMessageToRun(ctx context.Context, runID, msg, reqID stri
 	if err != nil {
 		return nil, err
 	}
+	if run.State.IsTerminal() {
+		return nil, fmt.Errorf("%w: run %s is %s", errRunTerminal, run.ID, run.State)
+	}
 
-	if !run.State.IsTerminal() && reqID == "" && run.PendingHumanRequestID == "" {
+	if reqID == "" && run.PendingHumanRequestID == "" {
 		ev, queued, qErr := m.enqueueProvisioningFollowupIfNotStarted(ctx, run.ID, run.EnvironmentID, msg)
 		if qErr != nil {
 			return nil, qErr
@@ -1421,25 +1551,37 @@ func (m *Module) handleRunStop(w http.ResponseWriter, r *http.Request) {
 		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if env.NodeID == "" {
-		hub.WriteJSONError(w, http.StatusServiceUnavailable, "environment has no assigned node")
+
+	wasProvisioning := run.State == autoproto.RunStateProvisioning
+	doneCh := m.cancelProvisioningRun(run.ID)
+	stopWaitCtx, stopWaitCancel := context.WithTimeout(r.Context(), runNodeCallTimeout)
+	waitProvisioningRunDoneCtx(stopWaitCtx, doneCh)
+	stopWaitCancel()
+
+	nodeReady := env.NodeID != "" && m.hub.NodeHub().IsNodeOnline(env.NodeID)
+	if !nodeReady && !wasProvisioning {
+		if env.NodeID == "" {
+			hub.WriteJSONError(w, http.StatusServiceUnavailable, "environment has no assigned node")
+			return
+		}
+		hub.WriteNodeRPCError(w, hub.ErrNodeOffline)
 		return
 	}
 
-	callCtx, cancel := context.WithTimeout(r.Context(), runNodeCallTimeout)
-	defer cancel()
-
-	// Stops ONLY the autonomous agent process inside the VM — never L1 blueprint services.
-	if err := m.hub.NodeHub().CallNode(callCtx, env.NodeID, autoproto.RPCNodeRunStop, autoproto.RunActionParams{
-		RunID: run.ID,
-		EnvID: env.ID,
-		Force: req.Force,
-	}, nil); err != nil {
-		hub.WriteNodeRPCError(w, err)
-		return
+	if nodeReady {
+		callCtx, cancel := context.WithTimeout(r.Context(), runNodeCallTimeout)
+		stopErr := m.hub.NodeHub().CallNode(callCtx, env.NodeID, autoproto.RPCNodeRunStop, autoproto.RunActionParams{
+			RunID: run.ID,
+			EnvID: env.ID,
+			Force: req.Force,
+		}, nil)
+		cancel()
+		if stopErr != nil && !(wasProvisioning && strings.Contains(strings.ToLower(stopErr.Error()), "not found")) {
+			hub.WriteNodeRPCError(w, stopErr)
+			return
+		}
 	}
 
-	m.clearProvisioningFollowups(run.ID)
 	m.llmProxy.RevokeRun(run.ID)
 	_ = m.store.UpdateRunTakeover(r.Context(), run.ID, false)
 	_ = m.store.UpdateRunState(r.Context(), run.ID, autoproto.RunStateCancelled, "")
