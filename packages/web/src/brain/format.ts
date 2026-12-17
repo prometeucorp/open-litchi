@@ -20,6 +20,7 @@ const EMOJI_SHORTCODES: Record<string, string> = {
   thinking_face: '🤔',
   warning: '⚠️',
   bug: '🐛',
+  hammer_and_wrench: '🛠️',
 };
 
 export function formatReactionEmoji(name: string): string {

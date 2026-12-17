@@ -147,6 +147,84 @@ CREATE TABLE IF NOT EXISTS brain_slack_messages (
 
 CREATE INDEX IF NOT EXISTS idx_brain_slack_messages_thread
 	ON brain_slack_messages(thread_id, message_ts);
+
+CREATE TABLE IF NOT EXISTS brain_settings (
+	key TEXT PRIMARY KEY,
+	value_json TEXT NOT NULL,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS brain_flow_runs (
+	id TEXT PRIMARY KEY,
+	thread_id TEXT NOT NULL DEFAULT '',
+	message_ts TEXT NOT NULL DEFAULT '',
+	flow_id TEXT NOT NULL DEFAULT '',
+	flow_name TEXT NOT NULL DEFAULT '',
+	mode TEXT NOT NULL DEFAULT 'live',
+	trigger_source TEXT NOT NULL DEFAULT 'manual',
+	status TEXT NOT NULL DEFAULT 'completed',
+	summary_json TEXT NOT NULL DEFAULT '{}',
+	node_traces_json TEXT NOT NULL DEFAULT '[]',
+	duration_ms INTEGER NOT NULL DEFAULT 0,
+	error TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_brain_flow_runs_thread
+	ON brain_flow_runs(thread_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_brain_flow_runs_live_dedup
+	ON brain_flow_runs(thread_id, message_ts, mode);
+
+CREATE TABLE IF NOT EXISTS brain_action_items (
+	id TEXT PRIMARY KEY,
+	thread_id TEXT NOT NULL DEFAULT '',
+	flow_run_id TEXT NOT NULL DEFAULT '',
+	source_node_id TEXT NOT NULL DEFAULT '',
+	kind TEXT NOT NULL,
+	policy TEXT NOT NULL DEFAULT 'oversee',
+	status TEXT NOT NULL DEFAULT 'pending_oversee',
+	title TEXT NOT NULL DEFAULT '',
+	rationale TEXT NOT NULL DEFAULT '',
+	confidence REAL NOT NULL DEFAULT 0,
+	blast_radius REAL NOT NULL DEFAULT 0,
+	payload_json TEXT NOT NULL DEFAULT '{}',
+	final_payload_json TEXT NOT NULL DEFAULT '',
+	result_json TEXT NOT NULL DEFAULT '',
+	due_at DATETIME,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_brain_action_items_thread
+	ON brain_action_items(thread_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_brain_action_items_status
+	ON brain_action_items(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS brain_thread_workspaces (
+	thread_id TEXT PRIMARY KEY,
+	project_id TEXT NOT NULL DEFAULT '',
+	project_slug TEXT NOT NULL DEFAULT '',
+	environment_id TEXT NOT NULL DEFAULT '',
+	last_run_id TEXT NOT NULL DEFAULT '',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS brain_calibration_cases (
+	id TEXT PRIMARY KEY,
+	thread_id TEXT NOT NULL DEFAULT '',
+	message_ts TEXT NOT NULL DEFAULT '',
+	flow_id TEXT NOT NULL DEFAULT '',
+	action_item_id TEXT NOT NULL DEFAULT '',
+	verdict TEXT NOT NULL DEFAULT '',
+	expected_behavior TEXT NOT NULL DEFAULT '',
+	rule_added TEXT NOT NULL DEFAULT '',
+	messages_snapshot_json TEXT NOT NULL DEFAULT '[]',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_brain_calibration_cases_created
+	ON brain_calibration_cases(created_at DESC);
 `
 
 func (s *Store) migrate(ctx context.Context) error {

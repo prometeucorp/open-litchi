@@ -1,51 +1,56 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ArrowLeft,
-  Brain,
+  BookOpen,
+  Box,
+  Check,
   CheckCheck,
+  Clock,
   Download,
   ExternalLink,
   FileText,
-  Hash,
+  GitBranch,
   Link2,
   Loader2,
-  Lock,
   MessageSquare,
+  Play,
   Radio,
   RefreshCw,
   Search,
+  Send,
   Settings,
   Trash2,
-  Users,
+  X,
 } from 'lucide-react';
 import { APIError } from '../../shared/api/client';
 import {
-  Badge,
   Button,
-  Disclosure,
   EmptyState,
-  Input,
   StatusDot,
-  Tabs,
-  type TabItem,
+  type StatusTone,
 } from '../../shared/components/ui';
 import { brainApi } from '../api';
+import { BrainTopBar } from '../components/BrainTopBar';
+import { JevSignalGrid } from '../components/JevSignalGrid';
 import {
   authorInitials,
-  captureReasonMeta,
   formatChannelTitle,
   formatMessageTimestamp,
   formatReactionEmoji,
-  formatRelativeAgo,
   getWSStateMeta,
-  workspacePillClass,
 } from '../format';
 import type {
+  ActionItem,
+  BrainProjectOption,
+  CalibrationCase,
   FeedKindFilter,
+  FlowRun,
   IncomingThread,
   SlackChannelKind,
   SlackStatusResponse,
+  ThreadDetailResponse,
   ThreadMessage,
+  ThreadWorkspace,
 } from '../types';
 
 function isSafeExternalUrl(raw?: string): boolean {
@@ -53,11 +58,69 @@ function isSafeExternalUrl(raw?: string): boolean {
   return /^https?:\/\//i.test(raw.trim());
 }
 
+function formatCompactAge(isoOrDate: string | undefined | null, nowMs: number): string {
+  if (!isoOrDate) return '';
+  const ts = Date.parse(isoOrDate);
+  if (Number.isNaN(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 45) return 'agora';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h`;
+  const diffDays = Math.floor(diffHr / 24);
+  if (diffDays < 30) return `${diffDays}d`;
+  return new Date(ts).toLocaleDateString([], { month: 'short', day: 'numeric' });
+}
+
+function formatCleanChannelLabel(name: string, kind: SlackChannelKind): string {
+  const clean = (name || '').trim();
+  if (!clean) return 'conversa';
+  if (kind === 'dm' || kind === 'mpim') {
+    return clean.replace(/^(DM|Group)\s*[:·]\s*/i, '');
+  }
+  return formatChannelTitle(clean, kind);
+}
+
+function stripPreviewNoise(raw: string): string {
+  return (raw || '').replace(/`/g, '').replace(/\s+/g, ' ').trim();
+}
+
+function getPayloadString(
+  payload: Record<string, unknown> | undefined,
+  keys: string[],
+  fallback = '',
+): string {
+  if (!payload) return fallback;
+  for (const k of keys) {
+    const val = payload[k];
+    if (typeof val === 'string' && val.trim()) return val;
+  }
+  return fallback;
+}
+
+function cleanMemoryPreview(raw: string): string {
+  return raw
+    .replace(/^-\s*\*\*\[[^\]]+\]\*\*\s*/, '')
+    .replace(/^-\s*/, '')
+    .replace(/`/g, '')
+    .trim();
+}
+
+const REACTION_PALETTE = ['👀', '👍', '🙌', '🛠️', '✅', ''];
+
 export interface BrainInboxViewProps {
   status: SlackStatusResponse | null;
+  liveEnabled: boolean;
+  togglingLive: boolean;
+  pendingOverseeTotal: number;
   threads: IncomingThread[];
   selectedThreadSnapshot: IncomingThread | null;
   messagesByThreadId: Record<string, ThreadMessage[]>;
+  latestRunByThreadId: Record<string, FlowRun | null>;
+  actionsByThreadId: Record<string, ActionItem[]>;
+  workspaceByThreadId: Record<string, ThreadWorkspace | null>;
+  projects: BrainProjectOption[];
   serverConfirmedQuery: string;
   serverConfirmedIds: Record<string, boolean>;
   selectedThreadId: string | null;
@@ -70,13 +133,29 @@ export interface BrainInboxViewProps {
   kindFilter: FeedKindFilter;
   searchQuery: string;
   nowMs: number;
+  onToggleLive: (next: boolean) => void;
   onWorkspaceFilterChange: (next: string) => void;
   onKindFilterChange: (next: FeedKindFilter) => void;
   onSearchQueryChange: (next: string) => void;
   onLoadMore: () => void;
   onSelectThread: (threadId: string | null) => void;
   onOpenSlackSettings: () => void;
-  onThreadLoaded: (thread: IncomingThread, messages: ThreadMessage[]) => void;
+  onSimulateInCanvas: (threadId: string, flowId?: string | null) => void;
+  onOpenEnvironment?: (envId: string) => void;
+  onThreadDetailLoaded: (detail: ThreadDetailResponse) => void;
+  onThreadProcessed: (
+    threadId: string,
+    run: FlowRun,
+    actions: ActionItem[],
+    workspace: ThreadWorkspace | null,
+  ) => void;
+  onActionUpdated: (
+    threadId: string,
+    action: ActionItem,
+    workspace?: ThreadWorkspace | null,
+    calibrationCase?: CalibrationCase | null,
+    pendingOverseeTotal?: number,
+  ) => void;
   onThreadHydrated: (
     thread: IncomingThread,
     messages: ThreadMessage[],
@@ -91,9 +170,16 @@ export interface BrainInboxViewProps {
 
 export function BrainInboxView({
   status,
+  liveEnabled,
+  togglingLive,
+  pendingOverseeTotal,
   threads,
   selectedThreadSnapshot,
   messagesByThreadId,
+  latestRunByThreadId,
+  actionsByThreadId,
+  workspaceByThreadId,
+  projects,
   serverConfirmedQuery,
   serverConfirmedIds,
   selectedThreadId,
@@ -106,13 +192,18 @@ export function BrainInboxView({
   kindFilter,
   searchQuery,
   nowMs,
+  onToggleLive,
   onWorkspaceFilterChange,
   onKindFilterChange,
   onSearchQueryChange,
   onLoadMore,
   onSelectThread,
   onOpenSlackSettings,
-  onThreadLoaded,
+  onSimulateInCanvas,
+  onOpenEnvironment,
+  onThreadDetailLoaded,
+  onThreadProcessed,
+  onActionUpdated,
   onThreadHydrated,
   onThreadMissing,
   onThreadMarkedRead,
@@ -127,29 +218,51 @@ export function BrainInboxView({
   const [actionBanner, setActionBanner] = useState<string | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
-  // Selected thread detail loading / hydrating state
   const [detailLoading, setDetailLoading] = useState(false);
   const [hydrating, setHydrating] = useState(false);
+  const [processingThread, setProcessingThread] = useState(false);
   const [openingSlack, setOpeningSlack] = useState(false);
+  const [showSignalsDrawer, setShowSignalsDrawer] = useState(false);
+
+  // Oversee Dock interactive state
+  const [expandedActionIds, setExpandedActionIds] = useState<Record<string, boolean>>({});
+  const [calibratingActionId, setCalibratingActionId] = useState<string | null>(null);
+  const [calibrationReason, setCalibrationReason] = useState('');
+  const [busyActionId, setBusyActionId] = useState<string | null>(null);
+  const [draftEdits, setDraftEdits] = useState<Record<string, Record<string, string>>>({});
+  const calibrateInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setShowSignalsDrawer(false);
+    setCalibratingActionId(null);
+    setCalibrationReason('');
+  }, [selectedThreadId]);
+
+  useEffect(() => {
+    if (calibratingActionId) {
+      calibrateInputRef.current?.focus();
+    }
+  }, [calibratingActionId]);
 
   const workspaces = useMemo(() => status?.workspaces ?? [], [status]);
   const followedWorkspaces = useMemo(
     () => workspaces.filter((w) => w.enabled),
     [workspaces],
   );
+  const anyWsConnected = useMemo(
+    () => followedWorkspaces.some((w) => w.runtime.state === 'connected'),
+    [followedWorkspaces],
+  );
 
   const hasActiveFilters =
     workspaceFilter !== 'all' || kindFilter !== 'all' || searchQuery.trim() !== '';
 
-  // Distinct workspaces available for filtering (union of known workspaces + thread workspaces
-  // so selecting one workspace filter never hides other workspace pills)
   const filterWorkspaces = useMemo(() => {
-    const map = new Map<string, { profile: string; name: string; workspaceId: string }>();
+    const map = new Map<string, { profile: string; name: string }>();
     for (const ws of workspaces) {
       map.set(ws.profile, {
         profile: ws.profile,
         name: ws.workspace_name || ws.profile,
-        workspaceId: ws.workspace_id,
       });
     }
     for (const th of threads) {
@@ -157,22 +270,38 @@ export function BrainInboxView({
         map.set(th.profile, {
           profile: th.profile,
           name: th.workspace_name || th.profile,
-          workspaceId: th.workspace_id,
         });
       }
     }
     return Array.from(map.values());
   }, [workspaces, threads]);
 
-  // Filter loaded rows using the same rules as the server: server-confirmed matches for the
-  // active debounced query (including earlier-message hits) are preserved, and cached message
-  // transcripts are also searched alongside thread labels.
+  const getThreadPendingCount = useCallback(
+    (th: IncomingThread): number => {
+      const cachedActs = actionsByThreadId[th.id];
+      if (cachedActs) {
+        return cachedActs.filter((a) => a.status === 'pending_oversee').length;
+      }
+      return th.pending_oversee_count ?? 0;
+    },
+    [actionsByThreadId],
+  );
+
   const filteredThreads = useMemo(() => {
     const trimmedQuery = searchQuery.trim();
     const q = trimmedQuery.toLowerCase();
     const queryIsConfirmed = trimmedQuery !== '' && trimmedQuery === serverConfirmedQuery;
+
     return threads.filter((th) => {
       if (workspaceFilter !== 'all' && th.profile !== workspaceFilter) {
+        return false;
+      }
+      const pendingCnt = getThreadPendingCount(th);
+      if (
+        kindFilter === 'oversee' &&
+        pendingCnt <= 0 &&
+        th.brain_status !== 'pending_oversee'
+      ) {
         return false;
       }
       if (kindFilter === 'unread' && th.unread_count <= 0) {
@@ -223,6 +352,7 @@ export function BrainInboxView({
     serverConfirmedQuery,
     serverConfirmedIds,
     messagesByThreadId,
+    getThreadPendingCount,
   ]);
 
   const selectedThread = useMemo(() => {
@@ -238,8 +368,30 @@ export function BrainInboxView({
   const selectedMessages = selectedThreadId
     ? messagesByThreadId[selectedThreadId] ?? null
     : null;
+  const selectedLatestRun = selectedThreadId
+    ? latestRunByThreadId[selectedThreadId] ?? null
+    : null;
+  const selectedActions = useMemo(
+    () => (selectedThreadId ? actionsByThreadId[selectedThreadId] ?? [] : []),
+    [selectedThreadId, actionsByThreadId],
+  );
+  const selectedWorkspace = selectedThreadId
+    ? workspaceByThreadId[selectedThreadId] ?? null
+    : null;
 
-  // Fetch full messages when a thread is selected (and mark read if unread)
+  const reloadThreadDetail = useCallback(
+    async (threadId: string, markReadIfUnread = false) => {
+      const res = await brainApi.getThread(threadId);
+      onThreadDetailLoaded(res);
+      if (markReadIfUnread && res.thread.unread_count > 0) {
+        const readRes = await brainApi.markThreadRead(threadId);
+        onThreadMarkedRead(readRes.thread, readRes.unread_total);
+      }
+    },
+    [onThreadDetailLoaded, onThreadMarkedRead],
+  );
+
+  // Fetch full messages + latest_run + actions + workspace when a thread is selected
   useEffect(() => {
     if (!selectedThreadId) return;
     let cancelled = false;
@@ -251,7 +403,7 @@ export function BrainInboxView({
       try {
         const res = await brainApi.getThread(selectedThreadId);
         if (cancelled) return;
-        onThreadLoaded(res.thread, res.messages || []);
+        onThreadDetailLoaded(res);
         if (res.thread.unread_count > 0) {
           const readRes = await brainApi.markThreadRead(selectedThreadId);
           if (!cancelled) {
@@ -264,7 +416,7 @@ export function BrainInboxView({
             onThreadMissing(selectedThreadId);
             return;
           }
-          setErrorBanner(err instanceof Error ? err.message : 'Failed to load thread messages.');
+          setErrorBanner(err instanceof Error ? err.message : 'Failed to load thread detail.');
         }
       } finally {
         if (!cancelled) setDetailLoading(false);
@@ -287,10 +439,10 @@ export function BrainInboxView({
       await onRefreshThreads();
       setActionBanner(
         res.threads_synced > 0
-          ? `Fetched ${res.threads_synced} recent thread${
+          ? `${res.threads_synced} conversa${res.threads_synced === 1 ? '' : 's'} sincronizada${
               res.threads_synced === 1 ? '' : 's'
-            } from followed channels.`
-          : 'No recent messages found in followed channels (follow channels in Slack Settings first).',
+            }.`
+          : 'Nenhuma mensagem recente nos canais seguidos.',
       );
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to fetch recent threads.');
@@ -298,6 +450,22 @@ export function BrainInboxView({
       setSyncingRecent(false);
     }
   }, [workspaceFilter, onRefreshThreads]);
+
+  const handleProcessSelected = async () => {
+    if (!selectedThread) return;
+    const targetId = selectedThread.id;
+    setProcessingThread(true);
+    setErrorBanner(null);
+    try {
+      const res = await brainApi.processThread(targetId);
+      onThreadProcessed(targetId, res.run, res.actions, res.workspace ?? null);
+      await reloadThreadDetail(targetId, false);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Falha ao processar thread no Brain.');
+    } finally {
+      setProcessingThread(false);
+    }
+  };
 
   const handleHydrateSelected = async () => {
     if (!selectedThread) return;
@@ -368,15 +536,262 @@ export function BrainInboxView({
     }
   };
 
-  const kindTabs = useMemo<TabItem<FeedKindFilter>[]>(
-    () => [
-      { id: 'all', label: 'All' },
-      { id: 'unread', label: 'Unread', count: unreadTotal > 0 ? unreadTotal : undefined },
-      { id: 'mentions', label: '@Mentions' },
-      { id: 'channels', label: 'Channels' },
-      { id: 'dms', label: 'DMs' },
-    ],
-    [unreadTotal],
+  const setActionFieldDraft = (actionId: string, field: string, value: string) => {
+    setDraftEdits((prev) => ({
+      ...prev,
+      [actionId]: {
+        ...(prev[actionId] || {}),
+        [field]: value,
+      },
+    }));
+  };
+
+  const buildEditedPayload = (act: ActionItem): {
+    payload: Record<string, unknown>;
+    edited: boolean;
+  } => {
+    const edits = draftEdits[act.id];
+    const base = { ...(act.payload || {}) };
+    if (!edits || Object.keys(edits).length === 0) {
+      return { payload: base, edited: false };
+    }
+
+    let edited = false;
+    if (act.kind === 'slack_reply') {
+      if (edits.text !== undefined) {
+        base.text = edits.text;
+        if ('draft_text' in base) base.draft_text = edits.text;
+        if ('message' in base) base.message = edits.text;
+        edited = true;
+      }
+      if (edits.reaction !== undefined) {
+        base.reaction = edits.reaction;
+        if ('emoji' in base) base.emoji = edits.reaction;
+        edited = true;
+      }
+    } else if (act.kind === 'litchi_workspace') {
+      if (edits.project_slug !== undefined) {
+        base.project_slug = edits.project_slug;
+        edited = true;
+      }
+      if (edits.cli_adapter !== undefined) {
+        base.cli_adapter = edits.cli_adapter;
+        if ('cli_harness' in base) base.cli_harness = edits.cli_adapter;
+        edited = true;
+      }
+      if (edits.prompt !== undefined) {
+        base.prompt = edits.prompt;
+        if ('prompt_text' in base) base.prompt_text = edits.prompt;
+        edited = true;
+      }
+    } else if (act.kind === 'memory_fact') {
+      if (edits.fact !== undefined) {
+        base.fact = edits.fact;
+        base.text = edits.fact;
+        if ('content' in base) base.content = edits.fact;
+        edited = true;
+      }
+    } else if (act.kind === 'slack_outreach') {
+      if (edits.channel !== undefined) {
+        base.channel = edits.channel;
+        if ('channel_id' in base) base.channel_id = edits.channel;
+        edited = true;
+      }
+      if (edits.text !== undefined) {
+        base.text = edits.text;
+        if ('message' in base) base.message = edits.text;
+        edited = true;
+      }
+    } else if (edits.text !== undefined) {
+      base.text = edits.text;
+      base.note = edits.text;
+      base.summary = edits.text;
+      edited = true;
+    }
+
+    return { payload: base, edited };
+  };
+
+  const handleApproveAction = async (act: ActionItem, pairedReactionAct?: ActionItem) => {
+    if (!selectedThread) return;
+    setBusyActionId(act.id);
+    setErrorBanner(null);
+    try {
+      const { payload, edited } = buildEditedPayload(act);
+      const res = await brainApi.approveAction(act.id, {
+        payload: edited ? payload : act.payload,
+      });
+      onActionUpdated(
+        selectedThread.id,
+        res.action,
+        res.workspace,
+        res.calibration_case,
+        res.pending_oversee_total,
+      );
+      if (pairedReactionAct && pairedReactionAct.status === 'pending_oversee') {
+        const chosenReaction =
+          draftEdits[act.id]?.reaction ??
+          getPayloadString(pairedReactionAct.payload, ['emoji', 'reaction']);
+        if (chosenReaction) {
+          const rRes = await brainApi.approveAction(pairedReactionAct.id, {
+            payload: {
+              ...pairedReactionAct.payload,
+              emoji: chosenReaction,
+              reaction: chosenReaction,
+            },
+          });
+          onActionUpdated(
+            selectedThread.id,
+            rRes.action,
+            rRes.workspace,
+            rRes.calibration_case,
+            rRes.pending_oversee_total,
+          );
+        }
+      }
+      setExpandedActionIds((prev) => ({ ...prev, [act.id]: false }));
+      await reloadThreadDetail(selectedThread.id, false);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Falha ao executar ação.');
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
+  const handleRejectAndCalibrate = async (act: ActionItem) => {
+    if (!selectedThread) return;
+    const cleanReason =
+      calibrationReason.trim() ||
+      `Não executar ${act.kind} automaticamente neste padrão de conversa.`;
+    setBusyActionId(act.id);
+    setErrorBanner(null);
+    try {
+      const res = await brainApi.rejectAction(act.id, {
+        reason: cleanReason,
+        append_rule: true,
+      });
+      onActionUpdated(
+        selectedThread.id,
+        res.action,
+        undefined,
+        res.calibration_case,
+        res.pending_oversee_total,
+      );
+      setCalibratingActionId(null);
+      setCalibrationReason('');
+      setActionBanner('Ação dispensada e regra adicionada em calibration_rules.md.');
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Falha ao rejeitar e calibrar.');
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
+  const filterPills: Array<{ id: FeedKindFilter; label: string }> = [
+    { id: 'all', label: 'All' },
+    {
+      id: 'oversee',
+      label:
+        pendingOverseeTotal > 0 ? `Oversee · ${pendingOverseeTotal}` : 'Oversee',
+    },
+    {
+      id: 'unread',
+      label: unreadTotal > 0 ? `Unread · ${unreadTotal}` : 'Unread',
+    },
+    { id: 'mentions', label: '@Mentions' },
+    { id: 'channels', label: 'Channels' },
+    { id: 'dms', label: 'DMs' },
+  ];
+
+  const topBarLeftSlot =
+    followedWorkspaces.length > 0 ? (
+      <div className="hidden items-center gap-1.5 md:flex">
+        {followedWorkspaces.slice(0, 2).map((ws) => {
+          const wsMeta = getWSStateMeta(ws.runtime.state);
+          return (
+            <button
+              key={ws.profile}
+              type="button"
+              onClick={onOpenSlackSettings}
+              title={`${ws.workspace_name || ws.profile}: ${wsMeta.label}`}
+              className="inline-flex h-6 items-center gap-1.5 rounded-full border border-line-subtle bg-surface px-2 text-[11px] text-ink-secondary transition-colors hover:border-line hover:text-ink cursor-pointer"
+            >
+              <StatusDot tone={wsMeta.tone} size="sm" />
+              <span className="max-w-[110px] truncate">{ws.workspace_name || ws.profile}</span>
+            </button>
+          );
+        })}
+      </div>
+    ) : null;
+
+  const topBarRightSlot = (
+    <div className="flex items-center gap-1">
+      {unreadTotal > 0 && (
+        <Button
+          variant="ghost"
+          size="xs"
+          loading={markingAllRead}
+          icon={<CheckCheck className="h-3.5 w-3.5" />}
+          onClick={() => void handleMarkAllRead()}
+          title="Mark all unread threads as read"
+        >
+          <span className="hidden sm:inline">Mark read</span>
+        </Button>
+      )}
+
+      <Button
+        variant="ghost"
+        size="xs"
+        loading={syncingRecent}
+        icon={<Download className="h-3.5 w-3.5" />}
+        onClick={() => void handleFetchRecent()}
+        title="Sync recent threads from followed channels"
+      >
+        <span className="hidden sm:inline">Sync</span>
+      </Button>
+
+      {threads.length > 0 &&
+        (clearingConfirm ? (
+          <div className="flex items-center gap-1">
+            <Button
+              variant="ghost"
+              size="xs"
+              disabled={clearing}
+              onClick={() => setClearingConfirm(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="danger"
+              size="xs"
+              loading={clearing}
+              onClick={() => void handleClearFeed()}
+            >
+              Clear
+            </Button>
+          </div>
+        ) : (
+          <Button
+            variant="ghost"
+            size="xs"
+            iconOnly
+            aria-label="Clear captured threads"
+            title="Clear captured threads"
+            icon={<Trash2 className="h-3.5 w-3.5" />}
+            onClick={() => setClearingConfirm(true)}
+          />
+        ))}
+
+      <Button
+        variant="ghost"
+        size="xs"
+        iconOnly
+        aria-label="Slack Settings"
+        title="Slack Settings"
+        icon={<Settings className="h-3.5 w-3.5" />}
+        onClick={onOpenSlackSettings}
+      />
+    </div>
   );
 
   // Onboarding state when no workspaces are followed yet and no threads exist
@@ -390,28 +805,26 @@ export function BrainInboxView({
   ) {
     return (
       <div className="flex h-full flex-1 flex-col overflow-hidden bg-canvas text-ink">
-        <header className="flex shrink-0 items-center justify-between border-b border-line-subtle px-5 py-3.5">
-          <div className="flex items-center gap-2.5">
-            <Brain className="h-4 w-4 text-ink-secondary" />
-            <h1 className="text-[16px] font-semibold tracking-tight text-ink">
-              Brain · Incoming Threads
-            </h1>
-            <Badge size="sm" tone="info">
-              Observation only
-            </Badge>
-          </div>
-          <Button
-            variant="secondary"
-            size="xs"
-            icon={<Settings className="h-3.5 w-3.5" />}
-            onClick={onOpenSlackSettings}
-          >
-            Slack Settings
-          </Button>
-        </header>
+        <BrainTopBar
+          title="Threads"
+          liveEnabled={liveEnabled}
+          togglingLive={togglingLive}
+          wsConnected={anyWsConnected}
+          rightSlot={
+            <Button
+              variant="ghost"
+              size="xs"
+              icon={<Settings className="h-3.5 w-3.5" />}
+              onClick={onOpenSlackSettings}
+            >
+              Slack Settings
+            </Button>
+          }
+          onToggleLive={onToggleLive}
+        />
 
         <div className="flex flex-1 items-center justify-center p-6">
-          <div className="w-full max-w-lg rounded-2xl border border-line bg-surface p-2">
+          <div className="w-full max-w-md rounded-xl border border-line bg-surface p-2">
             <EmptyState
               icon={<Radio className="h-5 w-5" />}
               title="No Slack workspace followed yet"
@@ -419,8 +832,8 @@ export function BrainInboxView({
                 workspaces.length > 0
                   ? `You have ${workspaces.length} workspace${
                       workspaces.length === 1 ? '' : 's'
-                    } authenticated in slackcli. Open Slack Settings to choose which workspace(s) Brain Core should follow.`
-                  : 'Connect your Slack workspace(s) via slackcli and enable real-time WebSocket observation to watch incoming threads arrive live.'
+                    } authenticated in slackcli. Choose which workspace(s) Brain should follow.`
+                  : 'Connect your Slack workspace via slackcli to observe incoming threads and run neural triage circuits.'
               }
               action={
                 <Button
@@ -439,112 +852,102 @@ export function BrainInboxView({
     );
   }
 
+  // Active linked workspace info for selected thread
+  const linkedEnvId =
+    selectedWorkspace?.environment_id || selectedThread?.linked_environment_id || '';
+  const linkedProjectSlug =
+    selectedWorkspace?.project_slug || selectedThread?.linked_project_slug || 'workspace';
+
+  // Separate selected thread actions into companion rows vs reply composer
+  const replyActions = selectedActions.filter((a) => a.kind === 'slack_reply');
+  const pendingReplyAct = replyActions.find((a) => a.status === 'pending_oversee');
+  const pairedPendingReaction = pendingReplyAct
+    ? selectedActions.find(
+        (a) => a.kind === 'slack_reaction' && a.status === 'pending_oversee',
+      )
+    : undefined;
+  const companionActions = selectedActions.filter(
+    (a) => a.kind !== 'slack_reply' && a.id !== pairedPendingReaction?.id,
+  );
+
+  const visibleDockItemsCount =
+    companionActions.filter((a) =>
+      ['pending_oversee', 'approved', 'executed', 'executing', 'rejected'].includes(a.status),
+    ).length +
+    replyActions.filter((a) => ['pending_oversee', 'rejected'].includes(a.status)).length;
+
+  const projectSlugSet = new Set<string>(['auto']);
+  for (const p of projects) {
+    projectSlugSet.add(p.slug || p.name);
+  }
+  for (const a of companionActions) {
+    if (a.kind === 'litchi_workspace') {
+      const s = getPayloadString(a.payload, ['project_slug']);
+      if (s) projectSlugSet.add(s);
+    }
+  }
+  if (projectSlugSet.size === 1) {
+    projectSlugSet.add('open-litchi');
+  }
+  const projectSlugOptions = Array.from(projectSlugSet);
+
+  const renderInlineCalibrateBar = (act: ActionItem) => (
+    <div
+      key={`calib-${act.id}`}
+      className="flex items-center gap-2 border-b border-line-subtle bg-canvas px-3 py-2 last:border-b-0"
+    >
+      <input
+        ref={calibrateInputRef}
+        type="text"
+        value={calibrationReason}
+        disabled={busyActionId === act.id}
+        onChange={(e) => setCalibrationReason(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            void handleRejectAndCalibrate(act);
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            setCalibratingActionId(null);
+            setCalibrationReason('');
+          }
+        }}
+        placeholder="O que fazer diferente? (vira regra)"
+        className="h-7 min-w-0 flex-1 rounded-md border border-line bg-surface px-2.5 text-[12px] text-ink outline-none focus:border-accent"
+      />
+      <Button
+        variant="primary"
+        size="xs"
+        loading={busyActionId === act.id}
+        onClick={() => void handleRejectAndCalibrate(act)}
+      >
+        Salvar
+      </Button>
+      <button
+        type="button"
+        disabled={busyActionId === act.id}
+        onClick={() => {
+          setCalibratingActionId(null);
+          setCalibrationReason('');
+        }}
+        className="rounded px-1.5 py-1 text-[11.5px] text-ink-muted transition-colors hover:bg-elevated hover:text-ink cursor-pointer"
+      >
+        Cancelar
+      </button>
+    </div>
+  );
+
   return (
     <div className="flex h-full flex-1 flex-col overflow-hidden bg-canvas text-ink">
-      {/* Top Bar */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-line-subtle bg-canvas px-4 py-2.5 sm:px-5">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <Brain className="h-4 w-4 shrink-0 text-ink-secondary" />
-          <h1 className="text-[15.5px] font-semibold tracking-tight text-ink">
-            Brain · Incoming Threads
-          </h1>
-          <Badge size="sm" tone="info">
-            Observation only
-          </Badge>
-
-          {/* Live per-workspace WebSocket status chips */}
-          <div className="hidden flex-wrap items-center gap-1.5 sm:flex sm:ml-1">
-            {followedWorkspaces.map((ws) => {
-              const wsMeta = getWSStateMeta(ws.runtime.state);
-              return (
-                <button
-                  key={ws.profile}
-                  type="button"
-                  onClick={onOpenSlackSettings}
-                  title={`${ws.workspace_name}: ${wsMeta.label}${
-                    ws.runtime.last_error ? ` (${ws.runtime.last_error})` : ''
-                  } — Click to configure`}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink cursor-pointer"
-                >
-                  <StatusDot tone={wsMeta.tone} size="sm" />
-                  <span className="max-w-[130px] truncate">
-                    {ws.workspace_name || ws.profile}
-                  </span>
-                  <span className="text-ink-muted">· {wsMeta.label}</span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          {unreadTotal > 0 && (
-            <Button
-              variant="ghost"
-              size="xs"
-              loading={markingAllRead}
-              icon={<CheckCheck className="h-3.5 w-3.5" />}
-              onClick={() => void handleMarkAllRead()}
-            >
-              {workspaceFilter === 'all'
-                ? `Mark read (${unreadTotal})`
-                : 'Mark workspace read'}
-            </Button>
-          )}
-
-          <Button
-            variant="secondary"
-            size="xs"
-            loading={syncingRecent}
-            icon={<Download className="h-3.5 w-3.5" />}
-            onClick={() => void handleFetchRecent()}
-            title="Pull recent threads from followed channels via slackcli"
-          >
-            Fetch Recent
-          </Button>
-
-          {threads.length > 0 &&
-            (clearingConfirm ? (
-              <div className="flex items-center gap-1">
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  disabled={clearing}
-                  onClick={() => setClearingConfirm(false)}
-                >
-                  Cancel
-                </Button>
-                <Button
-                  variant="danger"
-                  size="xs"
-                  loading={clearing}
-                  onClick={() => void handleClearFeed()}
-                >
-                  Clear feed
-                </Button>
-              </div>
-            ) : (
-              <Button
-                variant="ghost"
-                size="xs"
-                iconOnly
-                aria-label="Clear captured threads"
-                title="Clear captured threads"
-                icon={<Trash2 className="h-3.5 w-3.5" />}
-                onClick={() => setClearingConfirm(true)}
-              />
-            ))}
-
-          <Button
-            variant="ghost"
-            size="xs"
-            icon={<Settings className="h-3.5 w-3.5" />}
-            onClick={onOpenSlackSettings}
-          >
-            Slack Settings
-          </Button>
-        </div>
-      </header>
+      <BrainTopBar
+        title="Threads"
+        liveEnabled={liveEnabled}
+        togglingLive={togglingLive}
+        wsConnected={anyWsConnected}
+        leftSlot={topBarLeftSlot}
+        rightSlot={topBarRightSlot}
+        onToggleLive={onToggleLive}
+      />
 
       {errorBanner && (
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-status-danger/30 bg-status-danger-soft px-4 py-1.5 text-[12px] text-status-danger">
@@ -554,7 +957,7 @@ export function BrainInboxView({
             onClick={() => setErrorBanner(null)}
             className="underline cursor-pointer"
           >
-            Dismiss
+            Fechar
           </button>
         </div>
       )}
@@ -567,30 +970,41 @@ export function BrainInboxView({
             onClick={() => setActionBanner(null)}
             className="underline cursor-pointer"
           >
-            Dismiss
+            Fechar
           </button>
         </div>
       )}
 
       {/* Split Master-Detail Body */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Left Pane: Incoming Thread Stream */}
+        {/* Left Flat Hairline Thread List */}
         <aside
-          className={`flex w-full shrink-0 flex-col border-r border-line-subtle bg-surface/40 lg:w-[390px] xl:w-[430px] ${
+          className={`flex w-full shrink-0 flex-col border-r border-line-subtle bg-rail lg:w-[316px] xl:w-[336px] ${
             selectedThread ? 'hidden lg:flex' : 'flex'
           }`}
         >
-          {/* Filters Bar */}
-          <div className="shrink-0 space-y-2.5 border-b border-line-subtle p-3">
+          {/* Minimal Search & Filter Pills */}
+          <div className="shrink-0 border-b border-line-subtle px-3 pt-2.5 pb-2">
+            <div className="relative flex items-center">
+              <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-ink-muted" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => onSearchQueryChange(e.target.value)}
+                placeholder="Buscar..."
+                className="h-[29px] w-full rounded-md border border-line-subtle bg-surface pl-8 pr-2.5 text-[12px] text-ink placeholder:text-ink-muted outline-none transition-colors focus:border-line-strong"
+              />
+            </div>
+
             {filterWorkspaces.length > 1 && (
-              <div className="flex flex-wrap items-center gap-1">
+              <div className="mt-2 flex items-center gap-1 overflow-x-auto">
                 <button
                   type="button"
                   onClick={() => onWorkspaceFilterChange('all')}
-                  className={`rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                  className={`rounded px-2 py-0.5 text-[10.5px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
                     workspaceFilter === 'all'
-                      ? 'border-line-strong bg-elevated text-ink'
-                      : 'border-transparent text-ink-secondary hover:text-ink'
+                      ? 'bg-elevated text-ink'
+                      : 'text-ink-muted hover:text-ink'
                   }`}
                 >
                   All Workspaces
@@ -600,10 +1014,10 @@ export function BrainInboxView({
                     key={ws.profile}
                     type="button"
                     onClick={() => onWorkspaceFilterChange(ws.profile)}
-                    className={`rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                    className={`rounded px-2 py-0.5 text-[10.5px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
                       workspaceFilter === ws.profile
-                        ? workspacePillClass(ws.workspaceId || ws.profile)
-                        : 'border-transparent text-ink-secondary hover:text-ink'
+                        ? 'bg-elevated text-ink'
+                        : 'text-ink-muted hover:text-ink'
                     }`}
                   >
                     {ws.name}
@@ -612,154 +1026,145 @@ export function BrainInboxView({
               </div>
             )}
 
-            <Tabs<FeedKindFilter>
-              variant="pills"
-              size="sm"
-              ariaLabel="Thread stream filter"
-              value={kindFilter}
-              onChange={onKindFilterChange}
-              className="overflow-x-auto"
-              items={kindTabs}
-            />
-
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted" />
-              <Input
-                value={searchQuery}
-                onChange={(e) => onSearchQueryChange(e.target.value)}
-                placeholder="Search threads, channels, people…"
-                className="pl-8"
-              />
+            <div className="mt-2 flex items-center gap-0.5 overflow-x-auto">
+              {filterPills.map((pill) => {
+                const active = kindFilter === pill.id;
+                return (
+                  <button
+                    key={pill.id}
+                    type="button"
+                    onClick={() => onKindFilterChange(pill.id)}
+                    className={`rounded-[5px] px-1.5 py-0.5 text-[11px] whitespace-nowrap transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-elevated font-semibold text-ink'
+                        : 'font-medium text-ink-muted hover:bg-elevated/50 hover:text-ink'
+                    }`}
+                  >
+                    {pill.label}
+                  </button>
+                );
+              })}
             </div>
           </div>
 
-          {/* Thread Cards List */}
+          {/* Flat 2-Line Rows */}
           <div className="flex-1 overflow-y-auto">
             {loadingThreads && threads.length === 0 ? (
-              <div className="flex items-center justify-center gap-2 py-14 text-[12.5px] text-ink-muted">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                Loading incoming threads…
+              <div className="flex items-center justify-center gap-2 py-14 text-[12px] text-ink-muted">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                Carregando conversas…
               </div>
             ) : filteredThreads.length === 0 ? (
-              <div className="p-5">
-                <EmptyState
-                  compact
-                  icon={<Radio className="h-4 w-4" />}
-                  title={
-                    !hasActiveFilters
-                      ? 'Listening for incoming Slack threads…'
-                      : 'No threads match current filters'
-                  }
-                  description={
-                    !hasActiveFilters
-                      ? 'New messages in your followed workspaces, channels, DMs, and @mentions will appear here automatically in real time — or pull recent threads now.'
-                      : 'Try clearing the search query or switching workspace/category filters.'
-                  }
-                  action={
-                    !hasActiveFilters ? (
-                      <Button
-                        variant="secondary"
-                        size="xs"
-                        loading={syncingRecent}
-                        icon={<Download className="h-3.5 w-3.5" />}
-                        onClick={() => void handleFetchRecent()}
-                      >
-                        Fetch Recent Threads
-                      </Button>
-                    ) : hasMore ? (
-                      <Button
-                        variant="secondary"
-                        size="xs"
-                        loading={loadingMore}
-                        onClick={onLoadMore}
-                      >
-                        Load older threads
-                      </Button>
-                    ) : undefined
-                  }
-                />
+              <div className="px-4 py-10 text-center">
+                <p className="text-[12px] text-ink-muted">
+                  {!hasActiveFilters
+                    ? 'Aguardando novas conversas do Slack…'
+                    : 'Nenhuma conversa neste filtro.'}
+                </p>
+                {!hasActiveFilters ? (
+                  <div className="mt-3">
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      loading={syncingRecent}
+                      icon={<Download className="h-3.5 w-3.5" />}
+                      onClick={() => void handleFetchRecent()}
+                    >
+                      Buscar recentes
+                    </Button>
+                  </div>
+                ) : hasMore ? (
+                  <div className="mt-3">
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      loading={loadingMore}
+                      onClick={onLoadMore}
+                    >
+                      Carregar anteriores
+                    </Button>
+                  </div>
+                ) : null}
               </div>
             ) : (
-              <div className="divide-y divide-line-subtle">
+              <div className="flex flex-col">
                 {filteredThreads.map((th) => {
-                  const isActive = th.id === selectedThreadId;
-                  const reason = captureReasonMeta(th.capture_reason);
+                  const isSelected = th.id === selectedThreadId;
+                  const pendingCnt = getThreadPendingCount(th);
+                  const hasPending = pendingCnt > 0 || th.brain_status === 'pending_oversee';
+                  const hasActiveWs =
+                    Boolean(th.linked_environment_id) ||
+                    th.brain_status === 'active_workspace';
                   const unread = th.unread_count > 0;
+                  const isMuted =
+                    !hasPending &&
+                    !unread &&
+                    (th.brain_status === 'ignored' || th.brain_status === 'resolved');
+
+                  let dotTone: StatusTone = 'neutral';
+                  let dotPulse = false;
+                  if (hasPending) {
+                    dotTone = 'attention';
+                    dotPulse = true;
+                  } else if (hasActiveWs) {
+                    dotTone = 'success';
+                  } else if (unread || th.brain_status === 'watching') {
+                    dotTone = 'info';
+                  }
+
+                  const cleanChan = formatCleanChannelLabel(th.channel_name, th.channel_kind);
+                  const titleText =
+                    filterWorkspaces.length > 1 && th.workspace_name
+                      ? `${th.workspace_name} · ${cleanChan}`
+                      : cleanChan;
+                  const cleanAuthor = (th.last_author_name || '').replace(/^@/, '').trim();
+                  const cleanPreview = stripPreviewNoise(th.preview_text);
+                  const previewLine = cleanAuthor
+                    ? `${cleanAuthor}: ${cleanPreview || '...'}`
+                    : cleanPreview || '(sem texto)';
 
                   return (
                     <button
                       key={th.id}
                       type="button"
                       onClick={() => onSelectThread(th.id)}
-                      className={`flex w-full flex-col gap-1.5 px-3.5 py-3 text-left transition-colors cursor-pointer ${
-                        isActive
-                          ? 'bg-elevated/85'
-                          : unread
-                            ? 'bg-status-info-soft/20 hover:bg-elevated/45'
-                            : 'hover:bg-elevated/40'
-                      }`}
+                      className={`w-full border-b border-line-subtle px-3.5 py-[11px] text-left transition-colors cursor-pointer ${
+                        isSelected
+                          ? 'bg-elevated shadow-[inset_2px_0_0_var(--accent)]'
+                          : 'bg-transparent hover:bg-elevated/45'
+                      } ${isMuted && !isSelected ? 'opacity-70 hover:opacity-100' : ''}`}
                     >
-                      {/* Top row: Workspace badge + Channel + Timestamp */}
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          {unread && <StatusDot tone="info" size="sm" label="Unread" />}
+                      {/* Line 1: Status dot + channel + @mention + pending indicator + relative age */}
+                      <div className="mb-[3px] flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-[7px]">
+                          <StatusDot tone={dotTone} pulse={dotPulse} size="sm" />
                           <span
-                            className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${workspacePillClass(
-                              th.workspace_id || th.profile,
-                            )}`}
+                            className={`truncate text-[12.8px] text-ink ${
+                              hasPending || unread ? 'font-semibold' : 'font-medium'
+                            }`}
                           >
-                            {th.workspace_name || th.profile}
+                            {titleText}
                           </span>
-                          <span className="inline-flex min-w-0 items-center gap-1 truncate text-[12.5px] font-semibold text-ink">
-                            <ChannelKindIcon kind={th.channel_kind} />
-                            <span className="truncate">
-                              {formatChannelTitle(th.channel_name, th.channel_kind)}
+                          {(th.mentions_self || th.capture_reason === 'mention') && (
+                            <span className="shrink-0 rounded bg-accent-soft px-1.5 py-0 text-[10px] font-semibold text-accent">
+                              @você
                             </span>
-                          </span>
+                          )}
                         </div>
 
-                        <span className="shrink-0 font-mono text-[10.5px] text-ink-muted">
-                          {formatRelativeAgo(th.last_event_at, nowMs)}
-                        </span>
+                        <div className="flex shrink-0 items-center gap-1.5 text-[11px] text-ink-muted tabular-nums">
+                          {pendingCnt > 0 && (
+                            <span className="text-[10.8px] font-medium text-status-attention">
+                              {pendingCnt} {pendingCnt === 1 ? 'ação' : 'ações'}
+                            </span>
+                          )}
+                          <span>{formatCompactAge(th.last_event_at, nowMs)}</span>
+                        </div>
                       </div>
 
-                      {/* Middle row: Last author + preview text */}
-                      <p className="line-clamp-2 text-[12px] leading-snug text-ink-secondary">
-                        {th.last_author_name && (
-                          <span className="font-medium text-ink">{th.last_author_name}: </span>
-                        )}
-                        {th.preview_text || '(no text preview)'}
-                      </p>
-
-                      {/* Bottom row: Capture reason + message count + hydration status */}
-                      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <Badge size="sm" tone={reason.tone}>
-                            {reason.label}
-                          </Badge>
-                          {th.mentions_self && th.capture_reason !== 'mention' && (
-                            <Badge size="sm" tone="attention">
-                              @you
-                            </Badge>
-                          )}
-                          {!th.hydrated_at && (
-                            <span className="inline-flex items-center gap-1 text-[10.5px] text-ink-muted">
-                              <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                              hydrating
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-1.5 text-[11px] text-ink-muted">
-                          {unread && (
-                            <span className="rounded-full bg-status-info px-1.5 py-0.2 font-mono text-[10px] font-semibold text-white">
-                              {th.unread_count} new
-                            </span>
-                          )}
-                          <span className="font-mono">
-                            {th.message_count} msg{th.message_count === 1 ? '' : 's'}
-                          </span>
-                        </div>
+                      {/* Line 2: Clean 1-line message preview */}
+                      <div className="truncate pl-[13px] text-[12px] text-ink-secondary">
+                        {previewLine}
                       </div>
                     </button>
                   );
@@ -773,7 +1178,7 @@ export function BrainInboxView({
                       loading={loadingMore}
                       onClick={onLoadMore}
                     >
-                      Load older threads
+                      Carregar anteriores
                     </Button>
                   </div>
                 )}
@@ -782,7 +1187,7 @@ export function BrainInboxView({
           </div>
         </aside>
 
-        {/* Right Pane: Thread Conversation Inspector */}
+        {/* Right Detail: Flat Header + Breathable Conversation + Minimalist Oversee Dock */}
         <section
           className={`min-w-0 flex-1 flex-col overflow-hidden bg-canvas ${
             selectedThread ? 'flex' : 'hidden lg:flex'
@@ -793,161 +1198,794 @@ export function BrainInboxView({
               <EmptyState
                 compact
                 icon={<MessageSquare className="h-4 w-4" />}
-                title="Select an incoming thread"
-                description="Inspect the full chronological Slack thread, participants, mentions, attachments, and structured Brain signal metadata."
+                title="Selecione uma conversa"
+                description="Leia a thread limpa, revise ações propostas no dock minimalista ou simule o circuito no Canvas."
               />
             </div>
           ) : (
             <>
-              {/* Thread Detail Header */}
-              <div className="shrink-0 border-b border-line-subtle bg-surface/35 px-4 py-3 sm:px-5">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
+              {/* Flat Minimal Thread Header */}
+              <div className="flex h-[46px] shrink-0 items-center justify-between gap-3 border-b border-line-subtle bg-canvas px-4 sm:px-6">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => onSelectThread(null)}
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-line bg-surface px-2 text-[11.5px] text-ink-secondary hover:text-ink lg:hidden cursor-pointer"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                  </button>
+
+                  <h2 className="truncate text-[14px] font-semibold tracking-tight text-ink">
+                    {formatCleanChannelLabel(
+                      selectedThread.channel_name,
+                      selectedThread.channel_kind,
+                    )}
+                  </h2>
+
+                  <span className="shrink-0 text-[12px] text-ink-muted tabular-nums">
+                    {(selectedMessages?.length ?? selectedThread.message_count) || 0}{' '}
+                    {(selectedMessages?.length ?? selectedThread.message_count) === 1
+                      ? 'msg'
+                      : 'msgs'}
+                  </span>
+
+                  {linkedEnvId &&
+                    (onOpenEnvironment ? (
                       <button
                         type="button"
-                        onClick={() => onSelectThread(null)}
-                        className="mr-1 inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2 py-1 text-[11.5px] text-ink-secondary hover:text-ink lg:hidden cursor-pointer"
+                        onClick={() => onOpenEnvironment(linkedEnvId)}
+                        title="Abrir workspace vinculado 1:1"
+                        className="inline-flex items-center gap-1.5 rounded-full border border-status-success/30 bg-status-success-soft px-2.5 py-0.5 text-[11px] font-medium text-status-success transition-colors hover:border-status-success/60 cursor-pointer"
                       >
-                        <ArrowLeft className="h-3.5 w-3.5" />
-                        Stream
+                        <span>● {linkedProjectSlug}</span>
+                        <span className="font-mono opacity-85">({linkedEnvId})</span>
                       </button>
-
-                      <span
-                        className={`rounded-md border px-2 py-0.5 text-[11.5px] font-semibold ${workspacePillClass(
-                          selectedThread.workspace_id || selectedThread.profile,
-                        )}`}
-                      >
-                        {selectedThread.workspace_name || selectedThread.profile}
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 rounded-full border border-status-success/30 bg-status-success-soft px-2.5 py-0.5 text-[11px] font-medium text-status-success">
+                        <span>● {linkedProjectSlug}</span>
+                        <span className="font-mono opacity-85">({linkedEnvId})</span>
                       </span>
+                    ))}
 
-                      <h2 className="truncate text-[15px] font-semibold text-ink">
-                        {formatChannelTitle(
-                          selectedThread.channel_name,
-                          selectedThread.channel_kind,
-                        )}
-                      </h2>
+                  {!selectedThread.hydrated_at && (
+                    <span className="hidden items-center gap-1 text-[11px] text-ink-muted sm:inline-flex">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      hidratando…
+                    </span>
+                  )}
+                </div>
 
-                      <Badge
-                        size="sm"
-                        tone={captureReasonMeta(selectedThread.capture_reason).tone}
-                      >
-                        {captureReasonMeta(selectedThread.capture_reason).label}
-                      </Badge>
+                <div className="flex shrink-0 items-center gap-1">
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => setShowSignalsDrawer((v) => !v)}
+                  >
+                    Sinais {showSignalsDrawer ? '▴' : '▾'}
+                  </Button>
 
-                      {selectedThread.is_actual_thread ? (
-                        <Badge size="sm" tone="neutral">
-                          Slack thread
-                        </Badge>
-                      ) : (
-                        <Badge size="sm" tone="neutral">
-                          Conversation
-                        </Badge>
-                      )}
-                    </div>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    loading={processingThread}
+                    icon={<Play className="h-3 w-3" />}
+                    onClick={() => void handleProcessSelected()}
+                    title="Executar circuito do Brain nesta thread agora"
+                  >
+                    Processar
+                  </Button>
 
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-ink-secondary">
-                      <span>
-                        {selectedThread.message_count} message
-                        {selectedThread.message_count === 1 ? '' : 's'}
-                      </span>
-                      {selectedThread.participant_names.length > 0 && (
-                        <span className="truncate">
-                          Participants: {selectedThread.participant_names.join(', ')}
-                        </span>
-                      )}
-                      {selectedThread.hydrated_at ? (
-                        <span className="text-ink-muted">
-                          Hydrated {formatRelativeAgo(selectedThread.hydrated_at, nowMs)}
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 text-status-info">
-                          <Loader2 className="h-3 w-3 animate-spin" />
-                          Hydrating full context via slackcli…
-                        </span>
-                      )}
-                    </div>
-                  </div>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    icon={<GitBranch className="h-3.5 w-3.5" />}
+                    onClick={() =>
+                      onSimulateInCanvas(selectedThread.id, selectedLatestRun?.flow_id)
+                    }
+                    title="Abrir esta thread no Visual Circuit Canvas"
+                  >
+                    <span className="hidden sm:inline">Simular no Canvas</span>
+                    <span className="sm:hidden">Canvas</span>
+                  </Button>
 
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <Button
-                      variant="secondary"
-                      size="xs"
-                      loading={hydrating}
-                      icon={<RefreshCw className="h-3.5 w-3.5" />}
-                      onClick={() => void handleHydrateSelected()}
-                      title="Re-read full thread context from Slack via slackcli"
-                    >
-                      Refresh Thread
-                    </Button>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    iconOnly
+                    loading={hydrating}
+                    aria-label="Atualizar thread do Slack"
+                    title="Atualizar mensagens do Slack via slackcli"
+                    icon={<RefreshCw className="h-3.5 w-3.5" />}
+                    onClick={() => void handleHydrateSelected()}
+                  />
 
-                    <Button
-                      variant="secondary"
-                      size="xs"
-                      loading={openingSlack}
-                      icon={<ExternalLink className="h-3.5 w-3.5" />}
-                      onClick={() => void handleOpenInSlack(selectedThread)}
-                    >
-                      Open in Slack
-                    </Button>
-                  </div>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    iconOnly
+                    loading={openingSlack}
+                    aria-label="Abrir no Slack"
+                    title="Abrir no Slack"
+                    icon={<ExternalLink className="h-3.5 w-3.5" />}
+                    onClick={() => void handleOpenInSlack(selectedThread)}
+                  />
                 </div>
               </div>
 
-              {/* Chronological Transcript + Raw Signal Footer */}
-              <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-6">
-                <div className="mx-auto max-w-3xl space-y-3">
+              {/* Breathable Conversation Column */}
+              <div className="flex-1 overflow-y-auto px-5 pt-6 pb-12 sm:px-7">
+                <div className="mx-auto flex max-w-3xl flex-col">
+                  {/* Collapsible Signals Disclosure (Hidden by default!) */}
+                  {showSignalsDrawer && (
+                    <div className="mb-6 rounded-lg border border-line-subtle bg-surface px-3.5 py-3">
+                      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-muted">
+                        {selectedLatestRun ? (
+                          <span className="font-mono">
+                            Circuito:{' '}
+                            <strong className="text-ink">
+                              {selectedLatestRun.flow_name || selectedLatestRun.flow_id}
+                            </strong>{' '}
+                            · {selectedLatestRun.duration_ms}ms
+                          </span>
+                        ) : (
+                          <span>Esta thread ainda não foi avaliada por um circuito.</span>
+                        )}
+                        <button
+                          type="button"
+                          disabled={processingThread}
+                          onClick={() => void handleProcessSelected()}
+                          className="rounded px-2 py-0.5 text-[11.5px] text-ink-secondary transition-colors hover:bg-elevated hover:text-ink cursor-pointer disabled:opacity-50"
+                        >
+                          ↻ Reprocessar
+                        </button>
+                      </div>
+
+                      <JevSignalGrid signals={selectedLatestRun?.signals ?? {}} />
+                    </div>
+                  )}
+
+                  {/* Flat Messages Directly on Canvas */}
                   {detailLoading && !selectedMessages ? (
                     <div className="flex items-center justify-center gap-2 py-12 text-[12.5px] text-ink-muted">
                       <Loader2 className="h-4 w-4 animate-spin" />
-                      Loading thread messages…
+                      Carregando mensagens…
                     </div>
                   ) : (selectedMessages ?? []).length === 0 ? (
-                    <div className="rounded-xl border border-line bg-surface p-6 text-center text-[12.5px] text-ink-muted">
-                      No messages recorded in this thread yet. Click <strong>Refresh Thread</strong>{' '}
-                      to pull from Slack.
+                    <div className="py-10 text-center text-[12.5px] text-ink-muted">
+                      Nenhuma mensagem hidratada ainda. Clique no ícone de atualizar para buscar do
+                      Slack.
                     </div>
                   ) : (
-                    (selectedMessages ?? []).map((msg) => (
-                      <MessageBubbleCard
-                        key={`${msg.message_ts}-${msg.id}`}
-                        message={msg}
-                        onOpenMessageInSlack={() =>
-                          void handleOpenInSlack(selectedThread, msg.message_ts)
-                        }
-                      />
-                    ))
+                    <div className="flex flex-col gap-5">
+                      {(selectedMessages ?? []).map((msg) => (
+                        <FlatMessageRow
+                          key={`${msg.message_ts}-${msg.id}`}
+                          message={msg}
+                          onOpenMessageInSlack={() =>
+                            void handleOpenInSlack(selectedThread, msg.message_ts)
+                          }
+                        />
+                      ))}
+                    </div>
                   )}
 
-                  {/* Structured Brain Core Signal Inspector */}
-                  <div className="pt-4">
-                    <Disclosure title="Raw Brain Core Signal Metadata">
-                      <pre className="overflow-x-auto rounded-lg border border-line bg-rail p-3 font-mono text-[11.5px] leading-relaxed text-ink-secondary">
-                        {JSON.stringify(
-                          {
-                            id: selectedThread.id,
-                            profile: selectedThread.profile,
-                            workspace_id: selectedThread.workspace_id,
-                            workspace_name: selectedThread.workspace_name,
-                            channel_id: selectedThread.channel_id,
-                            channel_name: selectedThread.channel_name,
-                            channel_kind: selectedThread.channel_kind,
-                            thread_ts: selectedThread.thread_ts,
-                            is_actual_thread: selectedThread.is_actual_thread,
-                            capture_reason: selectedThread.capture_reason,
-                            mentions_self: selectedThread.mentions_self,
-                            participant_names: selectedThread.participant_names,
-                            message_count: selectedThread.message_count,
-                            first_message_ts: selectedThread.first_message_ts,
-                            last_message_ts: selectedThread.last_message_ts,
-                            hydrated_at: selectedThread.hydrated_at ?? null,
-                          },
-                          null,
-                          2,
-                        )}
-                      </pre>
-                    </Disclosure>
-                  </div>
+                  {/* Unified Minimalist Oversee Dock */}
+                  {visibleDockItemsCount > 0 && (
+                    <div className="mt-7 overflow-hidden rounded-xl border border-line bg-surface">
+                      {/* 1. Companion 1-Line Rows */}
+                      {companionActions.map((act) => {
+                        const isCalibrating = calibratingActionId === act.id;
+                        const isExpanded = Boolean(expandedActionIds[act.id]);
+                        const edits = draftEdits[act.id] || {};
+
+                        if (act.status === 'pending_oversee') {
+                          if (isCalibrating) {
+                            return renderInlineCalibrateBar(act);
+                          }
+
+                          if (act.kind === 'litchi_workspace') {
+                            const projSlug =
+                              edits.project_slug ??
+                              getPayloadString(
+                                act.payload,
+                                ['project_slug', 'project'],
+                                'auto',
+                              );
+                            const cliAdapter =
+                              edits.cli_adapter ??
+                              getPayloadString(
+                                act.payload,
+                                ['cli_adapter', 'cli_harness', 'harness'],
+                                'claude',
+                              );
+                            const promptVal =
+                              edits.prompt ??
+                              getPayloadString(
+                                act.payload,
+                                ['prompt', 'prompt_text'],
+                                act.rationale || act.title,
+                              );
+
+                            return (
+                              <div
+                                key={act.id}
+                                className="border-b border-line-subtle last:border-b-0"
+                              >
+                                <div className="flex min-h-[40px] items-center justify-between gap-2.5 px-3.5 py-2 text-[12.5px]">
+                                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                                    <Box className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+                                    <span className="truncate text-ink-secondary">
+                                      Subir workspace ·{' '}
+                                      <strong className="font-medium text-ink">{projSlug}</strong>{' '}
+                                      <span className="text-ink-muted">({cliAdapter})</span>
+                                    </span>
+                                  </div>
+                                  <div className="flex shrink-0 items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedActionIds((p) => ({
+                                          ...p,
+                                          [act.id]: !isExpanded,
+                                        }))
+                                      }
+                                      className="rounded px-1.5 py-0.5 text-[11.5px] text-ink-muted transition-colors hover:bg-elevated hover:text-ink cursor-pointer"
+                                    >
+                                      {isExpanded ? 'Fechar' : 'Editar'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      title="Rejeitar e calibrar"
+                                      onClick={() => {
+                                        setCalibratingActionId(act.id);
+                                        setCalibrationReason('');
+                                      }}
+                                      className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-muted transition-colors hover:bg-status-danger-soft hover:text-status-danger cursor-pointer"
+                                    >
+                                      <X className="h-3.5 w-3.5" />
+                                    </button>
+                                    <Button
+                                      variant="secondary"
+                                      size="xs"
+                                      loading={busyActionId === act.id}
+                                      onClick={() => void handleApproveAction(act)}
+                                    >
+                                      Subir
+                                    </Button>
+                                  </div>
+                                </div>
+
+                                {isExpanded && (
+                                  <div className="flex flex-col gap-2 border-t border-line-subtle bg-canvas px-3.5 py-2.5">
+                                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                      <select
+                                        value={projSlug}
+                                        onChange={(e) =>
+                                          setActionFieldDraft(
+                                            act.id,
+                                            'project_slug',
+                                            e.target.value,
+                                          )
+                                        }
+                                        className="h-7 rounded-md border border-line bg-surface px-2 font-mono text-[12px] text-ink outline-none focus:border-accent"
+                                      >
+                                        {projectSlugOptions.map((opt) => (
+                                          <option key={opt} value={opt}>
+                                            {opt}
+                                          </option>
+                                        ))}
+                                      </select>
+
+                                      <select
+                                        value={cliAdapter}
+                                        onChange={(e) =>
+                                          setActionFieldDraft(
+                                            act.id,
+                                            'cli_adapter',
+                                            e.target.value,
+                                          )
+                                        }
+                                        className="h-7 rounded-md border border-line bg-surface px-2 font-mono text-[12px] text-ink outline-none focus:border-accent"
+                                      >
+                                        <option value="claude">claude</option>
+                                        <option value="codex">codex</option>
+                                        <option value="antigravity">antigravity</option>
+                                      </select>
+                                    </div>
+                                    <textarea
+                                      rows={2}
+                                      value={promptVal}
+                                      onChange={(e) =>
+                                        setActionFieldDraft(act.id, 'prompt', e.target.value)
+                                      }
+                                      className="w-full rounded-md border border-line bg-surface px-2.5 py-1.5 text-[12px] leading-relaxed text-ink outline-none focus:border-accent"
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          }
+
+                          if (act.kind === 'memory_fact') {
+                            const factVal =
+                              edits.fact ??
+                              getPayloadString(
+                                act.payload,
+                                ['fact', 'text', 'content', 'fact_text'],
+                                act.title,
+                              );
+
+                            return (
+                              <div
+                                key={act.id}
+                                className="border-b border-line-subtle last:border-b-0"
+                              >
+                                <div className="flex min-h-[40px] items-center justify-between gap-2.5 px-3.5 py-2 text-[12.5px]">
+                                  <div
+                                    onClick={() =>
+                                      setExpandedActionIds((p) => ({
+                                        ...p,
+                                        [act.id]: !isExpanded,
+                                      }))
+                                    }
+                                    className="flex min-w-0 flex-1 items-center gap-2.5 cursor-pointer"
+                                    title="Clique para editar"
+                                  >
+                                    <BookOpen className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+                                    <span className="truncate text-ink-secondary">
+                                      Lembrar:{' '}
+                                      <strong className="font-medium text-ink">
+                                        &ldquo;{cleanMemoryPreview(factVal)}&rdquo;
+                                      </strong>
+                                    </span>
+                                  </div>
+                                  <div className="flex shrink-0 items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedActionIds((p) => ({
+                                          ...p,
+                                          [act.id]: !isExpanded,
+                                        }))
+                                      }
+                                      className="rounded px-1.5 py-0.5 text-[11.5px] text-ink-muted transition-colors hover:bg-elevated hover:text-ink cursor-pointer"
+                                    >
+                                      {isExpanded ? 'Fechar' : 'Editar'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      title="Rejeitar e calibrar"
+                                      onClick={() => {
+                                        setCalibratingActionId(act.id);
+                                        setCalibrationReason('');
+                                      }}
+                                      className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-muted transition-colors hover:bg-status-danger-soft hover:text-status-danger cursor-pointer"
+                                    >
+                                      <X className="h-3.5 w-3.5" />
+                                    </button>
+                                    <Button
+                                      variant="secondary"
+                                      size="xs"
+                                      loading={busyActionId === act.id}
+                                      onClick={() => void handleApproveAction(act)}
+                                    >
+                                      Salvar
+                                    </Button>
+                                  </div>
+                                </div>
+
+                                {isExpanded && (
+                                  <div className="border-t border-line-subtle bg-canvas px-3.5 py-2.5">
+                                    <textarea
+                                      rows={2}
+                                      value={factVal}
+                                      onChange={(e) =>
+                                        setActionFieldDraft(act.id, 'fact', e.target.value)
+                                      }
+                                      className="w-full rounded-md border border-line bg-surface px-2.5 py-1.5 text-[12px] leading-relaxed text-ink outline-none focus:border-accent"
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          }
+
+                          if (act.kind === 'slack_outreach') {
+                            const targetChan =
+                              edits.channel ??
+                              getPayloadString(
+                                act.payload,
+                                ['channel', 'target_channel', 'channel_id'],
+                                '#canal',
+                              );
+                            const msgText =
+                              edits.text ??
+                              getPayloadString(
+                                act.payload,
+                                ['text', 'message'],
+                                act.title,
+                              );
+
+                            return (
+                              <div
+                                key={act.id}
+                                className="border-b border-line-subtle last:border-b-0"
+                              >
+                                <div className="flex min-h-[40px] items-center justify-between gap-2.5 px-3.5 py-2 text-[12.5px]">
+                                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                                    <Send className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+                                    <span className="truncate text-ink-secondary">
+                                      Alinhar em{' '}
+                                      <strong className="font-medium text-ink">{targetChan}</strong>
+                                      : {msgText}
+                                    </span>
+                                  </div>
+                                  <div className="flex shrink-0 items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedActionIds((p) => ({
+                                          ...p,
+                                          [act.id]: !isExpanded,
+                                        }))
+                                      }
+                                      className="rounded px-1.5 py-0.5 text-[11.5px] text-ink-muted transition-colors hover:bg-elevated hover:text-ink cursor-pointer"
+                                    >
+                                      {isExpanded ? 'Fechar' : 'Editar'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      title="Rejeitar e calibrar"
+                                      onClick={() => {
+                                        setCalibratingActionId(act.id);
+                                        setCalibrationReason('');
+                                      }}
+                                      className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-muted transition-colors hover:bg-status-danger-soft hover:text-status-danger cursor-pointer"
+                                    >
+                                      <X className="h-3.5 w-3.5" />
+                                    </button>
+                                    <Button
+                                      variant="secondary"
+                                      size="xs"
+                                      loading={busyActionId === act.id}
+                                      onClick={() => void handleApproveAction(act)}
+                                    >
+                                      Enviar
+                                    </Button>
+                                  </div>
+                                </div>
+
+                                {isExpanded && (
+                                  <div className="flex flex-col gap-2 border-t border-line-subtle bg-canvas px-3.5 py-2.5">
+                                    <input
+                                      type="text"
+                                      value={targetChan}
+                                      onChange={(e) =>
+                                        setActionFieldDraft(act.id, 'channel', e.target.value)
+                                      }
+                                      placeholder="#canal ou ID"
+                                      className="h-7 rounded-md border border-line bg-surface px-2.5 font-mono text-[12px] text-ink outline-none focus:border-accent"
+                                    />
+                                    <textarea
+                                      rows={2}
+                                      value={msgText}
+                                      onChange={(e) =>
+                                        setActionFieldDraft(act.id, 'text', e.target.value)
+                                      }
+                                      className="w-full rounded-md border border-line bg-surface px-2.5 py-1.5 text-[12px] leading-relaxed text-ink outline-none focus:border-accent"
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          }
+
+                          // Generic companion row (followup_watch, organize, resolve_items, standalone slack_reaction)
+                          const summaryVal =
+                            edits.text ??
+                            getPayloadString(
+                              act.payload,
+                              ['summary', 'note', 'text', 'reason', 'emoji', 'reaction'],
+                              act.title || act.rationale || act.kind,
+                            );
+                          const rowPrefix =
+                            act.kind === 'followup_watch'
+                              ? 'Watch'
+                              : act.kind === 'organize'
+                                ? 'Organizar'
+                                : act.kind === 'resolve_items'
+                                  ? 'Dar baixa'
+                                  : act.kind === 'slack_reaction'
+                                    ? 'Reagir'
+                                    : act.kind;
+                          const ctaLabel =
+                            act.kind === 'followup_watch'
+                              ? 'Monitorar'
+                              : act.kind === 'slack_reaction'
+                                ? 'Reagir'
+                                : 'Salvar';
+
+                          return (
+                            <div
+                              key={act.id}
+                              className="border-b border-line-subtle last:border-b-0"
+                            >
+                              <div className="flex min-h-[40px] items-center justify-between gap-2.5 px-3.5 py-2 text-[12.5px]">
+                                <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                                  {act.kind === 'followup_watch' ? (
+                                    <Clock className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+                                  ) : act.kind === 'resolve_items' ? (
+                                    <Check className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+                                  ) : (
+                                    <FileText className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+                                  )}
+                                  <span className="truncate text-ink-secondary">
+                                    {rowPrefix}:{' '}
+                                    <strong className="font-medium text-ink">{summaryVal}</strong>
+                                  </span>
+                                </div>
+                                <div className="flex shrink-0 items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedActionIds((p) => ({
+                                        ...p,
+                                        [act.id]: !isExpanded,
+                                      }))
+                                    }
+                                    className="rounded px-1.5 py-0.5 text-[11.5px] text-ink-muted transition-colors hover:bg-elevated hover:text-ink cursor-pointer"
+                                  >
+                                    {isExpanded ? 'Fechar' : 'Editar'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="Rejeitar e calibrar"
+                                    onClick={() => {
+                                      setCalibratingActionId(act.id);
+                                      setCalibrationReason('');
+                                    }}
+                                    className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-muted transition-colors hover:bg-status-danger-soft hover:text-status-danger cursor-pointer"
+                                  >
+                                    <X className="h-3.5 w-3.5" />
+                                  </button>
+                                  <Button
+                                    variant="secondary"
+                                    size="xs"
+                                    loading={busyActionId === act.id}
+                                    onClick={() => void handleApproveAction(act)}
+                                  >
+                                    {ctaLabel}
+                                  </Button>
+                                </div>
+                              </div>
+
+                              {isExpanded && (
+                                <div className="border-t border-line-subtle bg-canvas px-3.5 py-2.5">
+                                  <textarea
+                                    rows={2}
+                                    value={summaryVal}
+                                    onChange={(e) =>
+                                      setActionFieldDraft(act.id, 'text', e.target.value)
+                                    }
+                                    className="w-full rounded-md border border-line bg-surface px-2.5 py-1.5 text-[12px] leading-relaxed text-ink outline-none focus:border-accent"
+                                  />
+                                </div>
+                              )}
+                            </div>
+                          );
+                        }
+
+                        if (
+                          act.status === 'approved' ||
+                          act.status === 'executed' ||
+                          act.status === 'executing'
+                        ) {
+                          if (act.kind === 'litchi_workspace') {
+                            const envId =
+                              getPayloadString(act.result, ['environment_id']) || linkedEnvId;
+                            const proj =
+                              getPayloadString(
+                                act.final_payload ?? act.payload,
+                                ['project_slug'],
+                                linkedProjectSlug,
+                              );
+                            return (
+                              <div
+                                key={act.id}
+                                className="flex min-h-[38px] items-center justify-between gap-2 border-b border-line-subtle px-3.5 py-1.5 text-[12.2px] last:border-b-0"
+                              >
+                                <span className="truncate text-status-success">
+                                  ✓ Workspace <strong>{proj}</strong> ativo
+                                  {envId ? ` (${envId})` : ''}
+                                </span>
+                                {envId && onOpenEnvironment && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onOpenEnvironment(envId)}
+                                    className="shrink-0 rounded px-1.5 py-0.5 text-[11.5px] text-ink-secondary hover:bg-elevated hover:text-ink cursor-pointer"
+                                  >
+                                    Abrir →
+                                  </button>
+                                )}
+                              </div>
+                            );
+                          }
+
+                          return (
+                            <div
+                              key={act.id}
+                              className="flex min-h-[38px] items-center gap-2 border-b border-line-subtle px-3.5 py-1.5 text-[12.2px] text-ink-secondary last:border-b-0"
+                            >
+                              <span className="font-semibold text-status-success">✓</span>
+                              <span className="truncate">
+                                {act.kind === 'memory_fact'
+                                  ? 'Salvo na memória (learned_memory.md)'
+                                  : `${act.title || act.kind} executado`}
+                              </span>
+                            </div>
+                          );
+                        }
+
+                        if (act.status === 'rejected') {
+                          return (
+                            <div
+                              key={act.id}
+                              className="flex min-h-[36px] items-center border-b border-line-subtle px-3.5 py-1.5 text-[12px] text-ink-muted opacity-70 last:border-b-0"
+                            >
+                              ✕ {act.title || act.kind} dispensado · regra salva
+                            </div>
+                          );
+                        }
+
+                        return null;
+                      })}
+
+                      {/* 2. Natural Borderless Reply Composer */}
+                      {replyActions.map((act) => {
+                        if (act.status === 'pending_oversee') {
+                          if (calibratingActionId === act.id) {
+                            return renderInlineCalibrateBar(act);
+                          }
+
+                          const edits = draftEdits[act.id] || {};
+                          const replyText =
+                            edits.text ??
+                            getPayloadString(
+                              act.payload,
+                              ['text', 'draft_text', 'reply_text', 'message'],
+                              '',
+                            );
+                          const currentReaction =
+                            edits.reaction !== undefined
+                              ? edits.reaction
+                              : getPayloadString(
+                                  act.payload,
+                                  ['reaction', 'emoji'],
+                                  pairedPendingReaction
+                                    ? getPayloadString(pairedPendingReaction.payload, [
+                                        'emoji',
+                                        'reaction',
+                                      ])
+                                    : '👀',
+                                );
+
+                          const cycleReaction = () => {
+                            const idx = REACTION_PALETTE.indexOf(currentReaction);
+                            const next =
+                              REACTION_PALETTE[(idx + 1) % REACTION_PALETTE.length];
+                            setActionFieldDraft(act.id, 'reaction', next);
+                          };
+
+                          return (
+                            <div
+                              key={act.id}
+                              className="flex flex-col border-b border-line-subtle bg-surface last:border-b-0"
+                            >
+                              <textarea
+                                rows={3}
+                                value={replyText}
+                                onChange={(e) =>
+                                  setActionFieldDraft(act.id, 'text', e.target.value)
+                                }
+                                placeholder="Escreva uma resposta..."
+                                className="min-h-[68px] w-full resize-y border-0 bg-transparent px-4 pt-3.5 pb-1.5 text-[13.2px] leading-[1.52] text-ink placeholder:text-ink-muted outline-none"
+                              />
+                              <div className="flex items-center justify-between gap-2 px-3 pt-1.5 pb-2.5">
+                                <button
+                                  type="button"
+                                  onClick={cycleReaction}
+                                  title="Clique para alternar reação no Slack"
+                                  className="inline-flex h-[26px] items-center gap-1.5 rounded-full border border-line-subtle bg-canvas px-2.5 text-[12px] text-ink-secondary transition-colors hover:border-line-strong hover:text-ink cursor-pointer"
+                                >
+                                  <span>{currentReaction || '—'}</span>
+                                  <span className="text-[11px] text-ink-muted">
+                                    {currentReaction ? 'reagir' : 'sem reação'}
+                                  </span>
+                                </button>
+
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    title="Rejeitar rascunho e calibrar"
+                                    onClick={() => {
+                                      setCalibratingActionId(act.id);
+                                      setCalibrationReason('');
+                                    }}
+                                    className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-muted transition-colors hover:bg-status-danger-soft hover:text-status-danger cursor-pointer"
+                                  >
+                                    <X className="h-3.5 w-3.5" />
+                                  </button>
+                                  <Button
+                                    variant="primary"
+                                    size="xs"
+                                    loading={busyActionId === act.id}
+                                    disabled={!replyText.trim() && !currentReaction}
+                                    onClick={() =>
+                                      void handleApproveAction(act, pairedPendingReaction)
+                                    }
+                                  >
+                                    Enviar no Slack
+                                  </Button>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        }
+
+                        if (act.status === 'rejected') {
+                          return (
+                            <div
+                              key={act.id}
+                              className="flex min-h-[36px] items-center border-b border-line-subtle px-3.5 py-1.5 text-[12px] text-ink-muted opacity-70 last:border-b-0"
+                            >
+                              ✕ Resposta dispensada · regra salva
+                            </div>
+                          );
+                        }
+
+                        return null;
+                      })}
+                    </div>
+                  )}
+
+                  {/* Quiet 1-Line Status Banners when thread is watching, resolved, or ignored */}
+                  {visibleDockItemsCount === 0 &&
+                    selectedThread.brain_status === 'watching' && (
+                      <div className="mt-6 flex min-h-[38px] items-center justify-between gap-2.5 rounded-lg border border-line-subtle bg-surface px-3.5 py-1.5 text-[12.3px] text-ink-secondary">
+                        <div className="flex items-center gap-2">
+                          <span>⏱</span>
+                          <span>Monitorando retorno / follow-up nesta conversa</span>
+                        </div>
+                      </div>
+                    )}
+
+                  {visibleDockItemsCount === 0 &&
+                    selectedThread.brain_status === 'resolved' && (
+                      <div className="mt-6 flex min-h-[38px] items-center justify-between gap-2.5 rounded-lg border border-line-subtle bg-surface px-3.5 py-1.5 text-[12.3px] text-ink-secondary">
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold text-status-success">✓</span>
+                          <span>
+                            Pendência encerrada automaticamente
+                            {selectedThread.last_author_name ? (
+                              <>
+                                {' '}
+                                após mensagem de{' '}
+                                <strong className="font-medium text-ink">
+                                  {selectedThread.last_author_name}
+                                </strong>
+                              </>
+                            ) : null}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                  {visibleDockItemsCount === 0 &&
+                    selectedThread.brain_status === 'ignored' && (
+                      <div className="mt-6 flex min-h-[38px] items-center justify-between gap-2.5 rounded-lg border border-line-subtle bg-surface px-3.5 py-1.5 text-[12.3px] text-ink-muted">
+                        <span>Silenciado automaticamente (sem ação necessária)</span>
+                      </div>
+                    )}
                 </div>
               </div>
             </>
@@ -958,14 +1996,7 @@ export function BrainInboxView({
   );
 }
 
-function ChannelKindIcon({ kind }: { kind: SlackChannelKind }) {
-  if (kind === 'dm') return <MessageSquare className="h-3 w-3 shrink-0 text-ink-muted" />;
-  if (kind === 'mpim') return <Users className="h-3 w-3 shrink-0 text-ink-muted" />;
-  if (kind === 'private_channel') return <Lock className="h-3 w-3 shrink-0 text-ink-muted" />;
-  return <Hash className="h-3 w-3 shrink-0 text-ink-muted" />;
-}
-
-function MessageBubbleCard({
+function FlatMessageRow({
   message,
   onOpenMessageInSlack,
 }: {
@@ -973,176 +2004,146 @@ function MessageBubbleCard({
   onOpenMessageInSlack: () => void;
 }) {
   const displayText = message.rendered_text || message.raw_text || '';
+  const cleanAuthor = (message.author_name || message.author_id || 'Unknown').replace(
+    /^@/,
+    '',
+  );
 
   return (
-    <article
-      className={`rounded-xl border p-3.5 transition-colors ${
-        message.is_self
-          ? 'border-accent/25 bg-accent-soft/20'
-          : 'border-line bg-surface'
-      }`}
-    >
-      <div className="flex items-start gap-3">
-        {/* Author Avatar */}
-        <div
-          className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border text-[11px] font-semibold select-none ${
-            message.is_self
-              ? 'border-accent/35 bg-accent-soft text-accent'
-              : 'border-line bg-elevated text-ink-secondary'
-          }`}
-        >
-          {authorInitials(message.author_name || message.author_id)}
-        </div>
-
-        <div className="min-w-0 flex-1 space-y-1.5">
-          {/* Author & Timestamp Header */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[13px] font-semibold text-ink">
-                {message.author_name || message.author_id || 'Unknown'}
-              </span>
-              {message.is_self && (
-                <Badge size="sm" tone="accent">
-                  You
-                </Badge>
-              )}
-              {message.is_bot && (
-                <Badge size="sm" tone="neutral">
-                  Bot
-                </Badge>
-              )}
-              <span className="font-mono text-[10.5px] text-ink-muted">
-                {formatMessageTimestamp(message.message_time)}
-              </span>
-            </div>
-
-            <button
-              type="button"
-              onClick={onOpenMessageInSlack}
-              title={`Open message (${message.message_ts}) in Slack`}
-              className="font-mono text-[10.5px] text-ink-muted hover:text-ink cursor-pointer"
-            >
-              {message.message_ts}
-            </button>
-          </div>
-
-          {/* Message Body with highlighted @mentions */}
-          {displayText && (
-            <div className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-ink">
-              {renderTextWithMentions(displayText)}
-            </div>
-          )}
-
-          {/* Attached Files */}
-          {message.files && message.files.length > 0 && (
-            <div className="space-y-1.5 pt-1">
-              {message.files.map((f) => (
-                <div
-                  key={f.id || f.name}
-                  className="rounded-lg border border-line-subtle bg-rail px-3 py-2 text-[12px]"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-2">
-                      <FileText className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
-                      <span className="truncate font-medium text-ink">
-                        {f.title || f.name}
-                      </span>
-                      {f.filetype && (
-                        <span className="font-mono text-[10.5px] uppercase text-ink-muted">
-                          {f.filetype}
-                        </span>
-                      )}
-                    </div>
-                    {isSafeExternalUrl(f.permalink) && (
-                      <a
-                        href={f.permalink}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex shrink-0 items-center gap-1 text-[11px] text-ink-secondary hover:text-ink"
-                      >
-                        Open <ExternalLink className="h-3 w-3" />
-                      </a>
-                    )}
-                  </div>
-                  {f.preview && (
-                    <pre className="mt-1.5 max-h-36 overflow-auto whitespace-pre-wrap rounded border border-line-subtle bg-canvas p-2 font-mono text-[11px] text-ink-secondary">
-                      {f.preview}
-                    </pre>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-
-          {/* Unfurls & Shared Messages */}
-          {message.attachments && message.attachments.length > 0 && (
-            <div className="space-y-1.5 pt-1">
-              {message.attachments.map((att, idx) => (
-                <div
-                  key={idx}
-                  className="rounded-lg border-l-2 border-line-strong bg-rail/80 px-3 py-2 text-[12px] space-y-1"
-                >
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-ink-muted">
-                    <Link2 className="h-3 w-3" />
-                    {att.author_name && (
-                      <span className="font-medium text-ink-secondary">{att.author_name}</span>
-                    )}
-                    {att.channel_name && <span>in #{att.channel_name}</span>}
-                    {isSafeExternalUrl(att.from_url) && (
-                      <a
-                        href={att.from_url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="underline hover:text-ink"
-                      >
-                        source
-                      </a>
-                    )}
-                  </div>
-                  {att.title && (
-                    <div className="font-medium text-ink">{att.title}</div>
-                  )}
-                  {att.text && att.text !== att.title && (
-                    <div className="whitespace-pre-wrap text-ink-secondary">{att.text}</div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-
-          {/* Reactions */}
-          {message.reactions && message.reactions.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 pt-1">
-              {message.reactions.map((r) => (
-                <span
-                  key={r.name}
-                  className="inline-flex items-center gap-1 rounded-full border border-line bg-elevated px-2 py-0.5 text-[11px] text-ink-secondary"
-                >
-                  <span>{formatReactionEmoji(r.name)}</span>
-                  <span className="font-mono text-[10.5px]">{r.count}</span>
-                </span>
-              ))}
-            </div>
-          )}
-        </div>
+    <div className="group flex items-start gap-3">
+      <div
+        className={`mt-0.5 flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-[7px] text-[11px] font-semibold select-none ${
+          message.is_self
+            ? 'bg-accent text-white'
+            : 'bg-elevated text-ink-secondary'
+        }`}
+      >
+        {authorInitials(message.author_name || message.author_id)}
       </div>
-    </article>
+
+      <div className="min-w-0 flex-1">
+        <div className="mb-[3px] flex items-baseline gap-2">
+          <span className="text-[13px] font-semibold text-ink">{cleanAuthor}</span>
+          <button
+            type="button"
+            onClick={onOpenMessageInSlack}
+            title="Abrir mensagem no Slack"
+            className="text-[11px] text-ink-muted hover:text-ink cursor-pointer"
+          >
+            {formatMessageTimestamp(message.message_time)}
+            {message.is_self ? ' · enviado' : ''}
+          </button>
+          {message.is_bot && (
+            <span className="rounded bg-elevated px-1 py-0 text-[10px] text-ink-muted">
+              bot
+            </span>
+          )}
+        </div>
+
+        {displayText && (
+          <div className="whitespace-pre-wrap break-words text-[13.5px] leading-[1.56] text-ink">
+            {renderRichSlackText(displayText)}
+          </div>
+        )}
+
+        {/* Attached Files */}
+        {message.files && message.files.length > 0 && (
+          <div className="mt-2 space-y-1.5">
+            {message.files.map((f) => (
+              <div
+                key={f.id || f.name}
+                className="rounded-md border border-line-subtle bg-surface px-3 py-1.5 text-[12px]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <FileText className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+                    <span className="truncate font-medium text-ink">
+                      {f.title || f.name}
+                    </span>
+                  </div>
+                  {isSafeExternalUrl(f.permalink) && (
+                    <a
+                      href={f.permalink}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex shrink-0 items-center gap-1 text-[11px] text-ink-secondary hover:text-ink"
+                    >
+                      Abrir <ExternalLink className="h-3 w-3" />
+                    </a>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Shared Messages / Unfurls */}
+        {message.attachments && message.attachments.length > 0 && (
+          <div className="mt-2 space-y-1.5">
+            {message.attachments.map((att, idx) => (
+              <div
+                key={idx}
+                className="space-y-0.5 border-l-2 border-line-strong pl-3 text-[12px]"
+              >
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-ink-muted">
+                  <Link2 className="h-3 w-3" />
+                  {att.author_name && (
+                    <span className="font-medium text-ink-secondary">{att.author_name}</span>
+                  )}
+                  {att.channel_name && <span>em #{att.channel_name}</span>}
+                </div>
+                {att.title && <div className="font-medium text-ink">{att.title}</div>}
+                {att.text && att.text !== att.title && (
+                  <div className="whitespace-pre-wrap text-ink-secondary">{att.text}</div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Reactions */}
+        {message.reactions && message.reactions.length > 0 && (
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {message.reactions.map((r) => (
+              <span
+                key={r.name}
+                className="inline-flex items-center gap-1 rounded-full border border-line-subtle bg-surface px-2 py-0.5 text-[11.5px] text-ink-secondary"
+              >
+                <span>{formatReactionEmoji(r.name)}</span>
+                <span className="tabular-nums">{r.count}</span>
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
   );
 }
 
-function renderTextWithMentions(text: string): ReactNode[] {
-  const parts = text.split(/(@[A-Za-zÀ-ÖØ-öø-ÿ0-9._-]+(?:\s+[A-Za-zÀ-ÖØ-öø-ÿ0-9._-]+){0,2})/g);
-  return parts.map((part, idx) => {
-    if (idx % 2 === 1 && part.startsWith('@')) {
+function renderRichSlackText(text: string): ReactNode[] {
+  // Tokenize inline `code` and @mentions cleanly
+  const tokens = text.split(/(`[^`]+`|@[A-Za-zÀ-ÖØ-öø-ÿ0-9._-]+)/g);
+  return tokens.map((tok, idx) => {
+    if (tok.startsWith('`') && tok.endsWith('`') && tok.length >= 2) {
+      return (
+        <code
+          key={idx}
+          className="rounded border border-line-subtle bg-surface px-1.5 py-0.5 font-mono text-[12px] text-ink"
+        >
+          {tok.slice(1, -1)}
+        </code>
+      );
+    }
+    if (tok.startsWith('@') && tok.length > 1) {
       return (
         <span
           key={idx}
           className="rounded bg-accent-soft px-1 py-0.5 font-medium text-accent"
         >
-          {part}
+          {tok}
         </span>
       );
     }
-    return <span key={idx}>{part}</span>;
+    return <span key={idx}>{tok}</span>;
   });
 }

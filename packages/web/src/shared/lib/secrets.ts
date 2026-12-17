@@ -8,6 +8,7 @@ export const PROVIDER_SECRET_KEYS = [
   'GOOGLE_CLOUD_QUOTA_PROJECT',
   'GOOGLE_CLOUD_LOCATION',
   'GITHUB_TOKEN',
+  'TYPESAFE_API_KEY',
 ] as const;
 
 export type ProviderSecretKey = (typeof PROVIDER_SECRET_KEYS)[number];
@@ -24,6 +25,7 @@ export const PROVIDER_KEY_OWNER: Record<string, string> = {
   GOOGLE_CLOUD_QUOTA_PROJECT: 'Google Antigravity',
   GOOGLE_CLOUD_LOCATION: 'Google Antigravity',
   GITHUB_TOKEN: 'GitHub',
+  TYPESAFE_API_KEY: 'TypeSafe Jev',
 };
 
 // JSON blob secrets (CODEX_AUTH_JSON, GOOGLE_APPLICATION_CREDENTIALS_JSON) are excluded so JSON structure stays intact.
@@ -34,6 +36,7 @@ export const SINGLE_TOKEN_PROVIDER_KEYS = new Set<string>([
   'GEMINI_API_KEY',
   'GITHUB_TOKEN',
   'GIT_TOKEN',
+  'TYPESAFE_API_KEY',
 ]);
 
 function escapeRegExp(value: string): string {

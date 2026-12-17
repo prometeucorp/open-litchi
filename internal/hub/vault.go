@@ -28,6 +28,7 @@ var singleTokenProviderKeys = map[string]struct{}{
 	"ANTHROPIC_API_KEY":       {},
 	"OPENAI_API_KEY":          {},
 	"GEMINI_API_KEY":          {},
+	"TYPESAFE_API_KEY":        {},
 	"GITHUB_TOKEN":            {},
 	"GIT_TOKEN":               {},
 }

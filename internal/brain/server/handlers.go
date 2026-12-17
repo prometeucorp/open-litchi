@@ -765,13 +765,24 @@ func (m *Module) handleListThreads(w http.ResponseWriter, r *http.Request) {
 			offset = n
 		}
 	}
+	rawKind := strings.TrimSpace(q.Get("kind"))
+	overseeOnly := strings.EqualFold(rawKind, "oversee")
+	storeKind := rawKind
+	queryLimit := limit
+	if overseeOnly {
+		storeKind = ""
+		if queryLimit < 250 {
+			queryLimit = 250
+		}
+	}
+
 	pageRes, err := m.store.ListThreadsCursor(r.Context(), brainstore.ThreadFilter{
 		Profile:    q.Get("profile"),
-		Kind:       q.Get("kind"),
-		UnreadOnly: q.Get("unread_only") == "true",
+		Kind:       storeKind,
+		UnreadOnly: q.Get("unread_only") == "true" || strings.EqualFold(rawKind, "unread"),
 		Query:      q.Get("q"),
 		Cursor:     q.Get("cursor"),
-		Limit:      limit,
+		Limit:      queryLimit,
 		Offset:     offset,
 	})
 	if errors.Is(err, brainstore.ErrInvalidCursor) {
@@ -782,12 +793,31 @@ func (m *Module) handleListThreads(w http.ResponseWriter, r *http.Request) {
 		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+
+	views := m.enrichThreads(r.Context(), pageRes.Threads)
+	hasMore := pageRes.HasMore
+	nextCursor := pageRes.NextCursor
+	if overseeOnly {
+		filtered := make([]ThreadView, 0, len(views))
+		for _, tv := range views {
+			if tv.PendingOverseeCount > 0 {
+				filtered = append(filtered, tv)
+				if len(filtered) >= limit {
+					break
+				}
+			}
+		}
+		views = filtered
+	}
+
 	unread, _ := m.store.TotalUnreadCount(r.Context())
+	pendingOversee, _ := m.store.PendingOverseeCount(r.Context())
 	hub.WriteJSON(w, http.StatusOK, map[string]any{
-		"threads":      pageRes.Threads,
-		"has_more":     pageRes.HasMore,
-		"next_cursor":  pageRes.NextCursor,
-		"unread_total": unread,
+		"threads":               views,
+		"has_more":              hasMore,
+		"next_cursor":           nextCursor,
+		"unread_total":          unread,
+		"pending_oversee_total": pendingOversee,
 	})
 }
 
@@ -802,10 +832,7 @@ func (m *Module) handleGetThread(w http.ResponseWriter, r *http.Request) {
 		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	hub.WriteJSON(w, http.StatusOK, map[string]any{
-		"thread":   th,
-		"messages": msgs,
-	})
+	hub.WriteJSON(w, http.StatusOK, m.buildThreadDetailPayload(r.Context(), *th, msgs, nil))
 }
 
 func (m *Module) handleHydrateThread(w http.ResponseWriter, r *http.Request) {
@@ -819,14 +846,11 @@ func (m *Module) handleHydrateThread(w http.ResponseWriter, r *http.Request) {
 		hub.WriteJSONError(w, http.StatusBadGateway, brainslack.RedactSecrets(err.Error()))
 		return
 	}
-	resp := map[string]any{
-		"thread":   res.Thread,
-		"messages": res.Messages,
+	if res.Thread == nil {
+		hub.WriteJSONError(w, http.StatusNotFound, "thread not found")
+		return
 	}
-	if len(res.RemovedThreadIDs) > 0 {
-		resp["removed_thread_ids"] = res.RemovedThreadIDs
-	}
-	hub.WriteJSON(w, http.StatusOK, resp)
+	hub.WriteJSON(w, http.StatusOK, m.buildThreadDetailPayload(r.Context(), *res.Thread, res.Messages, res.RemovedThreadIDs))
 }
 
 func (m *Module) handleMarkThreadRead(w http.ResponseWriter, r *http.Request) {
@@ -840,15 +864,19 @@ func (m *Module) handleMarkThreadRead(w http.ResponseWriter, r *http.Request) {
 		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	tv := m.enrichSingleThread(r.Context(), *th)
 	unread, _ := m.store.TotalUnreadCount(r.Context())
+	pending, _ := m.store.PendingOverseeCount(r.Context())
 	m.broker.Publish(BrainStreamEnvelope{
-		Kind:        "threads_read",
-		Thread:      th,
-		UnreadTotal: unread,
+		Kind:                "threads_read",
+		Thread:              &tv,
+		UnreadTotal:         unread,
+		PendingOverseeTotal: &pending,
 	})
 	hub.WriteJSON(w, http.StatusOK, map[string]any{
-		"thread":       th,
-		"unread_total": unread,
+		"thread":                tv,
+		"unread_total":          unread,
+		"pending_oversee_total": pending,
 	})
 }
 
@@ -866,10 +894,12 @@ func (m *Module) handleMarkAllThreadsRead(w http.ResponseWriter, r *http.Request
 		return
 	}
 	unread, _ := m.store.TotalUnreadCount(r.Context())
+	pending, _ := m.store.PendingOverseeCount(r.Context())
 	m.broker.Publish(BrainStreamEnvelope{
-		Kind:        "threads_read",
-		Profile:     scopeProfile,
-		UnreadTotal: unread,
+		Kind:                "threads_read",
+		Profile:             scopeProfile,
+		UnreadTotal:         unread,
+		PendingOverseeTotal: &pending,
 	})
 	hub.WriteJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
@@ -888,10 +918,12 @@ func (m *Module) handleClearThreads(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	unread, _ := m.store.TotalUnreadCount(r.Context())
+	pending, _ := m.store.PendingOverseeCount(r.Context())
 	m.broker.Publish(BrainStreamEnvelope{
-		Kind:        "threads_cleared",
-		Profile:     profile,
-		UnreadTotal: unread,
+		Kind:                "threads_cleared",
+		Profile:             profile,
+		UnreadTotal:         unread,
+		PendingOverseeTotal: &pending,
 	})
 	hub.WriteJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
@@ -938,18 +970,32 @@ func (m *Module) handleBrainEventsWS(w http.ResponseWriter, r *http.Request) {
 	// Always emit an immediate post-subscribe handshake frame BEFORE any fallible CLI status
 	// check so browser clients unconditionally resynchronize missed inbox threads on reconnect.
 	initialUnread, _ := m.store.TotalUnreadCount(wsCtx)
+	initialPending, _ := m.store.PendingOverseeCount(wsCtx)
 	if err := writeEnvelope(BrainStreamEnvelope{
-		Kind:        "subscribed",
-		UnreadTotal: initialUnread,
+		Kind:                "subscribed",
+		UnreadTotal:         initialUnread,
+		PendingOverseeTotal: &initialPending,
 	}); err != nil {
 		return
 	}
 
+	if cfgSnap, cErr := m.collectBrainConfig(wsCtx); cErr == nil {
+		if err := writeEnvelope(BrainStreamEnvelope{
+			Kind:                "brain_config",
+			BrainConfig:         cfgSnap,
+			UnreadTotal:         initialUnread,
+			PendingOverseeTotal: &cfgSnap.PendingOverseeTotal,
+		}); err != nil {
+			return
+		}
+	}
+
 	if st, sErr := m.collectSlackStatus(wsCtx); sErr == nil {
 		if err := writeEnvelope(BrainStreamEnvelope{
-			Kind:        "slack_status",
-			Status:      st,
-			UnreadTotal: st.UnreadTotal,
+			Kind:                "slack_status",
+			Status:              st,
+			UnreadTotal:         st.UnreadTotal,
+			PendingOverseeTotal: &initialPending,
 		}); err != nil {
 			return
 		}

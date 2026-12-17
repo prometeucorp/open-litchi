@@ -100,6 +100,7 @@ export function AppWorkspace({
   // Layer 3 Brain Core IoC extension state (populated ONLY if LazyBrainModule mounts)
   const [brainSettingsTabs, setBrainSettingsTabs] = useState<SettingsExtensionTab[]>([]);
   const [brainUnreadCount, setBrainUnreadCount] = useState(0);
+  const [brainPendingOverseeCount, setBrainPendingOverseeCount] = useState(0);
   const [brainLiveConnected, setBrainLiveConnected] = useState(false);
 
   const extraSettingsTabs = useMemo<SettingsExtensionTab[]>(
@@ -157,6 +158,7 @@ export function AppWorkspace({
     if (!brainEnabled) {
       setBrainSettingsTabs([]);
       setBrainUnreadCount(0);
+      setBrainPendingOverseeCount(0);
       setBrainLiveConnected(false);
       if (capabilitiesLoaded && route.space === 'brain') {
         navigate({ space: 'hub', section: 'environments', envId: null }, { replace: true });
@@ -209,6 +211,10 @@ export function AppWorkspace({
         navigate({ space: 'autonomous', section: 'automations' });
       } else if (section === 'brain' && brainEnabled) {
         navigate({ space: 'brain', section: 'brain', threadId: null });
+      } else if (section === 'brain_circuits' && brainEnabled) {
+        navigate({ space: 'brain', section: 'brain_circuits', flowId: null });
+      } else if (section === 'brain_studio' && brainEnabled) {
+        navigate({ space: 'brain', section: 'brain_studio' });
       }
     },
     [navigate, autonomousEnabled, brainEnabled],
@@ -251,6 +257,7 @@ export function AppWorkspace({
     () => ({
       onSettingsTabsChange: setBrainSettingsTabs,
       onUnreadCountChange: setBrainUnreadCount,
+      onPendingOverseeCountChange: setBrainPendingOverseeCount,
       onLiveConnectedChange: setBrainLiveConnected,
       onBrainDisabledDetected: handleBrainDisabledDetected,
     }),
@@ -306,8 +313,36 @@ export function AppWorkspace({
     [navigate],
   );
 
+  const handleNavigateBrainCircuits = useCallback(
+    (opts?: {
+      flowId?: string | null;
+      threadId?: string | null;
+      calibrationCaseId?: string | null;
+    }) => {
+      navigate({
+        space: 'brain',
+        section: 'brain_circuits',
+        flowId: opts?.flowId ?? null,
+        threadId: opts?.threadId ?? null,
+        calibrationCaseId: opts?.calibrationCaseId ?? null,
+      });
+    },
+    [navigate],
+  );
+
+  const handleNavigateBrainStudio = useCallback(
+    (tab?: string) => {
+      navigate({ space: 'brain', section: 'brain_studio', tab });
+    },
+    [navigate],
+  );
+
   const handleNavigateSlackSettings = useCallback(() => {
     navigate({ space: 'hub', section: 'settings', tab: 'slack' });
+  }, [navigate]);
+
+  const handleNavigateCredentialsSettings = useCallback(() => {
+    navigate({ space: 'hub', section: 'settings', tab: 'credentials' });
   }, [navigate]);
 
   const handleNavigateBrainInbox = useCallback(() => {
@@ -374,6 +409,7 @@ export function AppWorkspace({
       autonomousNeedsAttention={autonomousNeedsAttention}
       brainEnabled={brainEnabled}
       brainUnreadCount={brainUnreadCount}
+      brainPendingOverseeCount={brainPendingOverseeCount}
       brainLiveConnected={brainLiveConnected}
       serverInfo={serverInfo}
       hasAuthToken={hasAuthToken}
@@ -542,13 +578,25 @@ export function AppWorkspace({
           }
         >
           <LazyBrainModule
-            activeSection={route.section === 'brain' ? 'brain' : 'background'}
+            activeSection={route.space === 'brain' ? route.section : 'background'}
             selectedThreadId={route.section === 'brain' ? route.threadId : null}
+            selectedFlowId={route.section === 'brain_circuits' ? route.flowId : null}
+            simulateThreadId={route.section === 'brain_circuits' ? route.threadId ?? null : null}
+            simulateCaseId={
+              route.section === 'brain_circuits' ? route.calibrationCaseId ?? null : null
+            }
+            studioTab={route.section === 'brain_studio' ? route.tab : undefined}
+            projects={hub.projects}
             authRequired={authRequired}
             nowMs={nowMs}
             callbacks={brainCallbacks}
             onNavigateThread={handleNavigateBrainThread}
+            onNavigateCircuits={handleNavigateBrainCircuits}
+            onNavigateStudio={handleNavigateBrainStudio}
+            onNavigateEnvironment={handleNavigateEnvironmentOnly}
+            onNavigateRun={autonomousEnabled ? handleNavigateRun : undefined}
             onNavigateSlackSettings={handleNavigateSlackSettings}
+            onNavigateCredentialsSettings={handleNavigateCredentialsSettings}
             onNavigateBrainInbox={handleNavigateBrainInbox}
             onApiError={onApiError}
           />

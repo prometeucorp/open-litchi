@@ -11,15 +11,15 @@ import (
 
 const autonomousCompiledIn = true
 
-func attachAutonomousServer(h *hub.Hub, cfg serverConfig) error {
+func attachAutonomousServer(h *hub.Hub, cfg serverConfig) (any, error) {
 	if !cfg.Autonomous {
-		return nil
+		return nil, nil
 	}
 	artifactDir := ""
 	if cfg.DataDir != "" {
 		artifactDir = filepath.Join(cfg.DataDir, "artifacts")
 	}
-	_, err := autoserver.Attach(h, autoserver.Config{
+	return autoserver.Attach(h, autoserver.Config{
 		ArtifactDir:         artifactDir,
 		GitHubWebhookSecret: cfg.GitHubWebhookSecret,
 		AnthropicUpstream:   cfg.AnthropicUpstream,
@@ -27,5 +27,4 @@ func attachAutonomousServer(h *hub.Hub, cfg serverConfig) error {
 		GeminiUpstream:      cfg.GeminiUpstream,
 		EnableLLMProxy:      cfg.EnableLLMProxy,
 	})
-	return err
 }
