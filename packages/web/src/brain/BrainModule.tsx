@@ -161,7 +161,9 @@ export function threadMatchesScopeAndKind(
   if (
     filters.kindFilter === 'oversee' &&
     (th.pending_oversee_count ?? 0) <= 0 &&
-    th.brain_status !== 'pending_oversee'
+    (th.failed_action_count ?? 0) <= 0 &&
+    th.brain_status !== 'pending_oversee' &&
+    th.brain_status !== 'failed'
   ) {
     return false;
   }
@@ -441,6 +443,39 @@ export function BrainModule({
         }
         return changed ? next : prev;
       });
+      setActionsByThreadId((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of removedSet) {
+          if (id in next) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setLatestRunByThreadId((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of removedSet) {
+          if (id in next) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setWorkspaceByThreadId((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of removedSet) {
+          if (id in next) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
 
       const curOpen = selectedThreadIdRef.current;
       if (curOpen && removedSet.has(curOpen)) {
@@ -553,20 +588,25 @@ export function BrainModule({
           ? current.map((a) => (a.id === incomingAct.id ? incomingAct : a))
           : [...current, incomingAct];
         const pendingCnt = nextList.filter((a) => a.status === 'pending_oversee').length;
+        const failedCnt = nextList.filter((a) => a.status === 'failed').length;
 
         const existingThread = threadsRef.current.find((t) => t.id === threadId);
         if (existingThread) {
           const nextStatus =
             pendingCnt > 0
               ? 'pending_oversee'
-              : existingThread.linked_environment_id
-                ? 'active_workspace'
-                : existingThread.brain_status === 'pending_oversee'
-                  ? ''
-                  : existingThread.brain_status;
+              : failedCnt > 0
+                ? 'failed'
+                : existingThread.linked_environment_id
+                  ? 'active_workspace'
+                  : existingThread.brain_status === 'pending_oversee' ||
+                      existingThread.brain_status === 'failed'
+                    ? ''
+                    : existingThread.brain_status;
           const updatedThread: IncomingThread = {
             ...existingThread,
             pending_oversee_count: pendingCnt,
+            failed_action_count: failedCnt,
             brain_status: nextStatus,
           };
           const nextThreads = threadsRef.current.map((t) =>
@@ -590,6 +630,42 @@ export function BrainModule({
     },
     [commitThreads],
   );
+
+  const pruneThreadCachesForScope = useCallback((cleanScope: string) => {
+    if (!cleanScope) {
+      setMessagesByThreadId({});
+      setActionsByThreadId({});
+      setLatestRunByThreadId({});
+      setWorkspaceByThreadId({});
+      return;
+    }
+
+    const clearedIds = new Set<string>();
+    for (const t of threadsRef.current) {
+      if (t.profile === cleanScope) clearedIds.add(t.id);
+    }
+    if (selectedSnapshotRef.current?.profile === cleanScope) {
+      clearedIds.add(selectedSnapshotRef.current.id);
+    }
+    if (clearedIds.size === 0) return;
+
+    const dropKeys = <T,>(rec: Record<string, T>): Record<string, T> => {
+      let changed = false;
+      const next = { ...rec };
+      for (const id of clearedIds) {
+        if (id in next) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : rec;
+    };
+
+    setMessagesByThreadId(dropKeys);
+    setActionsByThreadId(dropKeys);
+    setLatestRunByThreadId(dropKeys);
+    setWorkspaceByThreadId(dropKeys);
+  }, []);
 
   const applyScopedMarkAllRead = useCallback(
     (scopeProfile?: string) => {
@@ -972,8 +1048,12 @@ export function BrainModule({
                 onNavigateThreadRef.current(null);
               }
             }
-            if (!clearedScope) {
-              setMessagesByThreadId({});
+            pruneThreadCachesForScope(clearedScope);
+            if (typeof env.pending_oversee_total !== 'number') {
+              if (!clearedScope) {
+                setPendingOverseeTotal(0);
+              }
+              void fetchBrainConfigRef.current(true);
             }
             void fetchThreadsRef.current({ silent: true, preservePages: false });
           } else if (env.kind === 'flow_run' && env.flow_run) {
@@ -1046,6 +1126,7 @@ export function BrainModule({
     applyThreadDetailResponse,
     applyScopedMarkAllRead,
     evictDeletedThreads,
+    pruneThreadCachesForScope,
   ]);
 
   // Report unread count, pending oversee count & live WS state to AppShell rail
@@ -1133,16 +1214,26 @@ export function BrainModule({
   );
 
   const handleThreadsCleared = useCallback(
-    (scopeProfile: string | undefined, nextUnread: number) => {
+    (
+      scopeProfile: string | undefined,
+      nextUnread: number,
+      nextPendingTotal?: number,
+    ) => {
       const cleanScope = scopeProfile && scopeProfile !== 'all' ? scopeProfile : '';
       if (!cleanScope || selectedSnapshotRef.current?.profile === cleanScope) {
         setSelectedThreadSnapshot(null);
         onNavigateThreadRef.current(null);
       }
-      if (!cleanScope) {
-        setMessagesByThreadId({});
-      }
+      pruneThreadCachesForScope(cleanScope);
       setUnreadTotal(nextUnread);
+      if (typeof nextPendingTotal === 'number') {
+        setPendingOverseeTotal(nextPendingTotal);
+      } else {
+        if (!cleanScope) {
+          setPendingOverseeTotal(0);
+        }
+        void fetchBrainConfigRef.current(true);
+      }
       loadedPageCountRef.current = 1;
       hasMoreRef.current = false;
       nextCursorRef.current = null;
@@ -1150,7 +1241,7 @@ export function BrainModule({
       setNextCursor(null);
       void fetchThreadsRef.current({ silent: true, preservePages: false });
     },
-    [],
+    [pruneThreadCachesForScope],
   );
 
   const handleRefreshThreads = useCallback(

@@ -113,24 +113,40 @@ func formatThreadTranscript(thread brainstore.IncomingThread, messages []brainst
 	return sb.String()
 }
 
+func normalizeAgentOutputMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "reply_only", "reply":
+		return "reply_only"
+	default:
+		return "structured_actions"
+	}
+}
+
 func buildAgentSynthesisPrompt(
 	contextBlock string,
 	transcript string,
 	signals map[string]any,
 	thread brainstore.IncomingThread,
+	outputMode string,
 ) string {
+	mode := normalizeAgentOutputMode(outputMode)
 	sigJSON, _ := json.MarshalIndent(signals, "", "  ")
 	var sb strings.Builder
 	sb.WriteString("Analyze the Slack thread, operator context, and System 1 signals below.\n")
 	sb.WriteString("Produce surgical, high-signal action drafts in valid JSON ONLY (no markdown prose outside JSON).\n\n")
 	sb.WriteString("### Allowed Action Kinds & Payload Schemas\n")
-	sb.WriteString("- `slack_reply`: payload `{ \"text\": \"...\", \"reaction\": \"eyes\" }`\n")
-	sb.WriteString("- `slack_reaction`: payload `{ \"emoji\": \"eyes\", \"reaction\": \"eyes\" }`\n")
-	sb.WriteString("- `slack_outreach`: payload `{ \"channel\": \"#team-channel\", \"text\": \"...\" }`\n")
-	sb.WriteString("- `memory_fact`: payload `{ \"fact\": \"concise durable fact/decision\", \"text\": \"...\" }`\n")
-	sb.WriteString("- `followup_watch`: payload `{ \"summary\": \"what to follow up on\", \"due_at\": \"RFC3339 timestamp\", \"reaction\": \"eyes\" }`\n")
-	sb.WriteString("- `resolve_items`: payload `{ \"reason\": \"why prior open items are now resolved\" }`\n")
-	sb.WriteString("- `organize`: payload `{ \"summary\": \"structured task / note\", \"text\": \"...\" }`\n\n")
+	if mode == "reply_only" {
+		sb.WriteString("- `slack_reply`: payload `{ \"text\": \"...\", \"reaction\": \"eyes\" }`\n")
+		sb.WriteString("IMPORTANT: output_mode is `reply_only`. Emit ONLY `slack_reply` action(s) (or `\"actions\": []` if no reply should be sent). Do NOT emit `memory_fact`, `slack_outreach`, `followup_watch`, `resolve_items`, `organize`, or standalone `slack_reaction`.\n\n")
+	} else {
+		sb.WriteString("- `slack_reply`: payload `{ \"text\": \"...\", \"reaction\": \"eyes\" }`\n")
+		sb.WriteString("- `slack_reaction`: payload `{ \"emoji\": \"eyes\", \"reaction\": \"eyes\" }`\n")
+		sb.WriteString("- `slack_outreach`: payload `{ \"channel\": \"#team-channel\", \"text\": \"...\" }`\n")
+		sb.WriteString("- `memory_fact`: payload `{ \"fact\": \"concise durable fact/decision\", \"text\": \"...\" }`\n")
+		sb.WriteString("- `followup_watch`: payload `{ \"summary\": \"what to follow up on\", \"due_at\": \"RFC3339 timestamp\", \"reaction\": \"eyes\" }`\n")
+		sb.WriteString("- `resolve_items`: payload `{ \"reason\": \"why prior open items are now resolved\" }`\n")
+		sb.WriteString("- `organize`: payload `{ \"summary\": \"structured task / note\", \"text\": \"...\" }`\n\n")
+	}
 	sb.WriteString("### Required JSON Output Shape\n")
 	sb.WriteString("{\n  \"actions\": [\n    {\n      \"kind\": \"slack_reply\",\n      \"title\": \"Short UI label\",\n      \"rationale\": \"1-sentence why\",\n      \"confidence\": 0.88,\n      \"blast_radius\": 1.0,\n      \"payload\": { \"text\": \"...\", \"reaction\": \"eyes\" }\n    }\n  ]\n}\n\n")
 
@@ -154,7 +170,9 @@ func parseSynthesizedActions(
 	signals map[string]any,
 	thread brainstore.IncomingThread,
 	messages []brainstore.ThreadMessage,
+	outputMode string,
 ) ([]ProposedDraft, error) {
+	mode := normalizeAgentOutputMode(outputMode)
 	defaultConf := signalFloat(signals, "confidence", 0.82)
 	defaultBlast := signalFloat(signals, "blast_radius", 1.0)
 	replyTS := effectiveReplyThreadTS(thread)
@@ -211,6 +229,9 @@ func parseSynthesizedActions(
 	for _, a := range env.Actions {
 		kind := normalizeActionKind(a.Kind)
 		if kind == "" {
+			continue
+		}
+		if mode == "reply_only" && kind != "slack_reply" {
 			continue
 		}
 		payload := make(map[string]any, len(a.Payload)+4)
@@ -324,7 +345,9 @@ func fallbackSynthesizeActions(
 	signals map[string]any,
 	thread brainstore.IncomingThread,
 	messages []brainstore.ThreadMessage,
+	outputMode string,
 ) []ProposedDraft {
+	mode := normalizeAgentOutputMode(outputMode)
 	conf := signalFloat(signals, "confidence", 0.80)
 	blast := signalFloat(signals, "blast_radius", 1.0)
 	resolvesOpen := signalFloat(signals, "resolves_open_item", 0)
@@ -339,6 +362,27 @@ func fallbackSynthesizeActions(
 	isPT := looksPortuguese(lastText)
 	replyTS := effectiveReplyThreadTS(thread)
 	lastTS := effectiveReactionTS(thread, messages)
+
+	if mode == "reply_only" {
+		if engageMode == "none" {
+			return []ProposedDraft{}
+		}
+		replyText := buildFallbackReplyDraft(isPT, engageMode, actionKind, resolvesOpen, lastAuthor)
+		return []ProposedDraft{{
+			SourceNodeID: nodeID,
+			Kind:         "slack_reply",
+			Title:        "Responder na thread do Slack",
+			Rationale:    fmt.Sprintf("output_mode=reply_only, engage_mode=%s", firstNonEmpty(engageMode, "direct_reply")),
+			Confidence:   conf,
+			BlastRadius:  blast,
+			Payload: map[string]any{
+				"text":       replyText,
+				"reaction":   "eyes",
+				"channel_id": thread.ChannelID,
+				"thread_ts":  replyTS,
+			},
+		}}
+	}
 
 	var drafts []ProposedDraft
 

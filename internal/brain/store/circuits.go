@@ -63,11 +63,16 @@ const (
 const (
 	BrainThreadStatusNone            = ""
 	BrainThreadStatusPendingOversee  = "pending_oversee"
+	BrainThreadStatusFailed          = "failed"
 	BrainThreadStatusActiveWorkspace = "active_workspace"
 	BrainThreadStatusWatching        = "watching"
 	BrainThreadStatusResolved        = "resolved"
 	BrainThreadStatusIgnored         = "ignored"
 )
+
+// ErrActionStateConflict indicates an atomic ActionItem state transition failed
+// because the item is no longer in an eligible source status.
+var ErrActionStateConflict = errors.New("action item state conflict")
 
 // ---------------------------------------------------------------------------
 // 1. brain_settings
@@ -521,6 +526,7 @@ type ActionItemFilter struct {
 // ThreadBrainSummary aggregates Oversee counters, cognitive status, and 1:1 Workspace linkage for a thread.
 type ThreadBrainSummary struct {
 	PendingOverseeCount int    `json:"pending_oversee_count"`
+	FailedActionCount   int    `json:"failed_action_count,omitempty"`
 	BrainStatus         string `json:"brain_status"`
 	LinkedEnvironmentID string `json:"linked_environment_id,omitempty"`
 	LinkedProjectSlug   string `json:"linked_project_slug,omitempty"`
@@ -772,6 +778,171 @@ func (s *Store) UpdateActionItem(ctx context.Context, item ActionItem) (*ActionI
 	return s.GetActionItem(ctx, item.ID)
 }
 
+// ClaimActionForExecution atomically transitions an ActionItem from one of eligibleStatuses
+// (defaulting to pending_oversee and failed) into "executing".
+// Returns (currentItem, ErrActionStateConflict) when the item exists in an ineligible status,
+// or (nil, store.ErrNotFound) when the item does not exist.
+func (s *Store) ClaimActionForExecution(ctx context.Context, id string, eligibleStatuses ...string) (*ActionItem, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, l1store.ErrNotFound
+	}
+
+	allowed := make([]string, 0, len(eligibleStatuses))
+	for _, st := range eligibleStatuses {
+		if trimmed := strings.TrimSpace(st); trimmed != "" {
+			allowed = append(allowed, trimmed)
+		}
+	}
+	if len(allowed) == 0 {
+		allowed = []string{ActionStatusPendingOversee, ActionStatusFailed}
+	}
+
+	var claimed *ActionItem
+	var conflictCur *ActionItem
+	err := s.base.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		cur, sErr := scanActionItem(tx.QueryRowContext(
+			ctx,
+			`SELECT `+actionItemSelectCols+` FROM brain_action_items WHERE id = ?`,
+			id,
+		))
+		if errors.Is(sErr, sql.ErrNoRows) {
+			return l1store.ErrNotFound
+		}
+		if sErr != nil {
+			return sErr
+		}
+
+		isAllowed := false
+		for _, a := range allowed {
+			if cur.Status == a {
+				isAllowed = true
+				break
+			}
+		}
+		if !isAllowed {
+			conflictCur = cur
+			return ErrActionStateConflict
+		}
+
+		now := time.Now().UTC()
+		res, execErr := tx.ExecContext(
+			ctx,
+			`UPDATE brain_action_items SET status = ?, updated_at = ? WHERE id = ? AND status = ?`,
+			ActionStatusExecuting,
+			now,
+			id,
+			cur.Status,
+		)
+		if execErr != nil {
+			return execErr
+		}
+		affected, _ := res.RowsAffected()
+		if affected != 1 {
+			conflictCur = cur
+			return ErrActionStateConflict
+		}
+
+		updated, uErr := scanActionItem(tx.QueryRowContext(
+			ctx,
+			`SELECT `+actionItemSelectCols+` FROM brain_action_items WHERE id = ?`,
+			id,
+		))
+		if uErr != nil {
+			return uErr
+		}
+		claimed = updated
+		return nil
+	})
+	if errors.Is(err, ErrActionStateConflict) {
+		return conflictCur, ErrActionStateConflict
+	}
+	if err != nil {
+		return nil, err
+	}
+	return claimed, nil
+}
+
+// RejectActionItemAtomic atomically transitions an ActionItem from pending_oversee or failed
+// into "rejected", merging rejected_reason into result_json.
+// Returns (currentItem, ErrActionStateConflict) if the item is in any other status.
+func (s *Store) RejectActionItemAtomic(ctx context.Context, id, reason string) (*ActionItem, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, l1store.ErrNotFound
+	}
+	reason = strings.TrimSpace(reason)
+
+	var rejected *ActionItem
+	var conflictCur *ActionItem
+	err := s.base.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		cur, sErr := scanActionItem(tx.QueryRowContext(
+			ctx,
+			`SELECT `+actionItemSelectCols+` FROM brain_action_items WHERE id = ?`,
+			id,
+		))
+		if errors.Is(sErr, sql.ErrNoRows) {
+			return l1store.ErrNotFound
+		}
+		if sErr != nil {
+			return sErr
+		}
+
+		if cur.Status != ActionStatusPendingOversee && cur.Status != ActionStatusFailed {
+			conflictCur = cur
+			return ErrActionStateConflict
+		}
+
+		now := time.Now().UTC()
+		resMap := make(map[string]any, len(cur.Result)+2)
+		for k, v := range cur.Result {
+			resMap[k] = v
+		}
+		resMap["rejected_reason"] = reason
+		resMap["rejected_at"] = now.Format(time.RFC3339)
+		resStr, mErr := marshalOptionalMap(resMap, false)
+		if mErr != nil {
+			return fmt.Errorf("marshal rejected action result: %w", mErr)
+		}
+
+		res, execErr := tx.ExecContext(
+			ctx,
+			`UPDATE brain_action_items SET status = ?, result_json = ?, updated_at = ? WHERE id = ? AND status = ?`,
+			ActionStatusRejected,
+			resStr,
+			now,
+			id,
+			cur.Status,
+		)
+		if execErr != nil {
+			return execErr
+		}
+		affected, _ := res.RowsAffected()
+		if affected != 1 {
+			conflictCur = cur
+			return ErrActionStateConflict
+		}
+
+		updated, uErr := scanActionItem(tx.QueryRowContext(
+			ctx,
+			`SELECT `+actionItemSelectCols+` FROM brain_action_items WHERE id = ?`,
+			id,
+		))
+		if uErr != nil {
+			return uErr
+		}
+		rejected = updated
+		return nil
+	})
+	if errors.Is(err, ErrActionStateConflict) {
+		return conflictCur, ErrActionStateConflict
+	}
+	if err != nil {
+		return nil, err
+	}
+	return rejected, nil
+}
+
 // ListActionItems returns ActionItems matching f, prioritizing pending_oversee items
 // and ordering newest-first.
 func (s *Store) ListActionItems(ctx context.Context, f ActionItemFilter) ([]ActionItem, error) {
@@ -820,7 +991,7 @@ func (s *Store) ListActionItems(ctx context.Context, f ActionItemFilter) ([]Acti
 	if len(where) > 0 {
 		query += ` WHERE ` + strings.Join(where, " AND ")
 	}
-	query += ` ORDER BY CASE WHEN status = 'pending_oversee' THEN 0 ELSE 1 END ASC, created_at DESC, rowid DESC LIMIT ?`
+	query += ` ORDER BY CASE WHEN status IN ('pending_oversee', 'failed') THEN 0 ELSE 1 END ASC, created_at DESC, rowid DESC LIMIT ?`
 	args = append(args, limit)
 
 	rows, err := s.base.DB().QueryContext(ctx, query, args...)
@@ -840,12 +1011,15 @@ func (s *Store) ListActionItems(ctx context.Context, f ActionItemFilter) ([]Acti
 	return out, rows.Err()
 }
 
-// PendingOverseeCount returns the total number of action items awaiting operator Oversee.
+// PendingOverseeCount returns the total number of action items awaiting operator Oversee
+// on active (non-orphaned) threads.
 func (s *Store) PendingOverseeCount(ctx context.Context) (int, error) {
 	var count int
 	err := s.base.DB().QueryRowContext(
 		ctx,
-		`SELECT COUNT(*) FROM brain_action_items WHERE status = ?`,
+		`SELECT COUNT(*) FROM brain_action_items
+		 WHERE status = ?
+		   AND (thread_id = '' OR EXISTS (SELECT 1 FROM brain_slack_threads t WHERE t.id = brain_action_items.thread_id))`,
 		ActionStatusPendingOversee,
 	).Scan(&count)
 	return count, err
@@ -954,6 +1128,7 @@ func (s *Store) ThreadBrainSummaries(ctx context.Context, threadIDs []string) (m
 
 	type threadFlags struct {
 		pendingOversee       int
+		failedCount          int
 		hasActiveWorkspace   bool
 		hasWatching          bool
 		hasResolvedOrHandled bool
@@ -1032,6 +1207,8 @@ func (s *Store) ThreadBrainSummaries(ctx context.Context, threadIDs []string) (m
 			switch status {
 			case ActionStatusPendingOversee:
 				fl.pendingOversee++
+			case ActionStatusFailed:
+				fl.failedCount++
 			case ActionStatusWatching:
 				fl.hasWatching = true
 			case ActionStatusApproved, ActionStatusExecuting:
@@ -1092,6 +1269,8 @@ func (s *Store) ThreadBrainSummaries(ctx context.Context, threadIDs []string) (m
 		switch {
 		case fl.pendingOversee > 0:
 			status = BrainThreadStatusPendingOversee
+		case fl.failedCount > 0:
+			status = BrainThreadStatusFailed
 		case fl.hasActiveWorkspace:
 			status = BrainThreadStatusActiveWorkspace
 		case fl.hasWatching:
@@ -1103,6 +1282,7 @@ func (s *Store) ThreadBrainSummaries(ctx context.Context, threadIDs []string) (m
 		}
 		out[tid] = ThreadBrainSummary{
 			PendingOverseeCount: fl.pendingOversee,
+			FailedActionCount:   fl.failedCount,
 			BrainStatus:         status,
 			LinkedEnvironmentID: fl.linkedEnvID,
 			LinkedProjectSlug:   fl.linkedProjectSlug,

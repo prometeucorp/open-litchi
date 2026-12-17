@@ -75,6 +75,7 @@ func (m *Module) enrichThreads(ctx context.Context, threads []brainstore.Incomin
 		out[i] = ThreadView{
 			IncomingThread:      th,
 			PendingOverseeCount: sum.PendingOverseeCount,
+			FailedActionCount:   sum.FailedActionCount,
 			BrainStatus:         sum.BrainStatus,
 			LinkedEnvironmentID: sum.LinkedEnvironmentID,
 			LinkedProjectSlug:   sum.LinkedProjectSlug,
@@ -645,6 +646,10 @@ func (m *Module) runLiveFlowAndBroadcast(
 	msgs []brainstore.ThreadMessage,
 	triggerSource string,
 ) (*circuit.RunResult, error) {
+	if tid := strings.TrimSpace(th.ID); tid != "" {
+		unlock := m.lockThreadFlow(tid)
+		defer unlock()
+	}
 	settings, _ := m.store.GetSettings(ctx)
 	res, err := m.engine.ExecuteFlow(ctx, circuit.RunInput{
 		Flow:          flowSpec,
@@ -704,9 +709,24 @@ func (m *Module) maybeTriggerLiveBrain(th brainstore.IncomingThread, msgs []brai
 	if !strings.EqualFold(strings.TrimSpace(stage), "hydrated") && th.IsActualThread {
 		return
 	}
-	if strings.TrimSpace(th.ID) == "" {
+	threadID := strings.TrimSpace(th.ID)
+	if threadID == "" {
 		return
 	}
+
+	msgsCopy := append([]brainstore.ThreadMessage(nil), msgs...)
+
+	// If a per-thread Live Brain worker is already active for threadID, mark it dirty
+	// with the newest snapshot so it re-evaluates after its current flow completes.
+	m.liveMu.Lock()
+	if job, busy := m.liveThreads[threadID]; busy {
+		job.dirty = true
+		job.latestTh = th
+		job.latestMsgs = msgsCopy
+		m.liveMu.Unlock()
+		return
+	}
+	m.liveMu.Unlock()
 
 	ctx := m.hub.Context()
 	settings, err := m.store.GetSettings(ctx)
@@ -714,56 +734,69 @@ func (m *Module) maybeTriggerLiveBrain(th brainstore.IncomingThread, msgs []brai
 		return
 	}
 
-	dedupTS := strings.TrimSpace(th.LastMessageTS)
-	alreadyRan, err := m.store.HasLiveFlowRun(ctx, th.ID, dedupTS)
-	if err != nil || alreadyRan {
-		return
-	}
-
-	dedupKey := th.ID + ":" + dedupTS
 	m.liveMu.Lock()
-	if _, busy := m.liveInFlight[dedupKey]; busy {
+	if job, busy := m.liveThreads[threadID]; busy {
+		job.dirty = true
+		job.latestTh = th
+		job.latestMsgs = msgsCopy
 		m.liveMu.Unlock()
 		return
 	}
-	m.liveInFlight[dedupKey] = struct{}{}
+	job := &liveThreadJob{
+		dirty:      true,
+		latestTh:   th,
+		latestMsgs: msgsCopy,
+	}
+	m.liveThreads[threadID] = job
 	m.liveMu.Unlock()
 
-	msgsCopy := append([]brainstore.ThreadMessage(nil), msgs...)
 	m.hub.SpawnBackground(func() {
 		defer func() {
 			m.liveMu.Lock()
-			delete(m.liveInFlight, dedupKey)
+			if m.liveThreads[threadID] == job {
+				delete(m.liveThreads, threadID)
+			}
 			m.liveMu.Unlock()
 		}()
 
-		runCtx, cancel := context.WithTimeout(m.hub.Context(), 3*time.Minute)
-		defer cancel()
-
-		// Re-check deduplication and reload latest hydrated messages inside worker.
-		if ran, hErr := m.store.HasLiveFlowRun(runCtx, th.ID, dedupTS); hErr != nil || ran {
-			return
-		}
-		curTh := th
-		curMsgs := msgsCopy
-		if dbTh, dbMsgs, gErr := m.store.GetThreadDetail(runCtx, th.ID); gErr == nil && dbTh != nil {
-			curTh = *dbTh
-			if len(dbMsgs) > 0 {
-				curMsgs = dbMsgs
+		for {
+			m.liveMu.Lock()
+			if !job.dirty || m.hub.Context().Err() != nil {
+				delete(m.liveThreads, threadID)
+				m.liveMu.Unlock()
+				return
 			}
-		}
+			job.dirty = false
+			curTh := job.latestTh
+			curMsgs := job.latestMsgs
+			m.liveMu.Unlock()
 
-		flowSpec, found, fErr := m.selectFlowForThread(curTh, curMsgs, "", false)
-		if fErr != nil {
-			log.Printf("[brain-live] list flows failed for thread %s: %v", th.ID, fErr)
-			return
-		}
-		if !found {
-			return
-		}
+			runCtx, cancel := context.WithTimeout(m.hub.Context(), 3*time.Minute)
+			curSettings, sErr := m.store.GetSettings(runCtx)
+			if sErr != nil || !curSettings.LiveEnabled {
+				cancel()
+				continue
+			}
 
-		if _, rErr := m.runLiveFlowAndBroadcast(runCtx, flowSpec, curTh, curMsgs, "ws"); rErr != nil && m.hub.Context().Err() == nil {
-			log.Printf("[brain-live] flow %s execution failed for thread %s: %v", flowSpec.ID, th.ID, rErr)
+			if dbTh, dbMsgs, gErr := m.store.GetThreadDetail(runCtx, threadID); gErr == nil && dbTh != nil {
+				curTh = *dbTh
+				if len(dbMsgs) > 0 {
+					curMsgs = dbMsgs
+				}
+			}
+
+			dedupTS := strings.TrimSpace(curTh.LastMessageTS)
+			if ran, hErr := m.store.HasLiveFlowRun(runCtx, curTh.ID, dedupTS); hErr == nil && !ran {
+				flowSpec, found, fErr := m.selectFlowForThread(curTh, curMsgs, "", false)
+				if fErr != nil {
+					log.Printf("[brain-live] list flows failed for thread %s: %v", threadID, fErr)
+				} else if found {
+					if _, rErr := m.runLiveFlowAndBroadcast(runCtx, flowSpec, curTh, curMsgs, "ws"); rErr != nil && m.hub.Context().Err() == nil {
+						log.Printf("[brain-live] flow %s execution failed for thread %s: %v", flowSpec.ID, threadID, rErr)
+					}
+				}
+			}
+			cancel()
 		}
 	})
 }
@@ -958,9 +991,34 @@ func (m *Module) handleApproveAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	item, err := m.store.GetActionItem(r.Context(), id)
+	claimed, err := m.store.ClaimActionForExecution(
+		r.Context(),
+		id,
+		brainstore.ActionStatusPendingOversee,
+		brainstore.ActionStatusFailed,
+	)
 	if errors.Is(err, l1store.ErrNotFound) {
 		hub.WriteJSONError(w, http.StatusNotFound, "action item not found")
+		return
+	}
+	if errors.Is(err, brainstore.ErrActionStateConflict) {
+		if claimed != nil && claimed.Status == brainstore.ActionStatusExecuted {
+			var existingWS *brainstore.ThreadWorkspace
+			if claimed.ThreadID != "" {
+				if ws, gErr := m.store.GetThreadWorkspace(r.Context(), claimed.ThreadID); gErr == nil {
+					existingWS = ws
+				}
+			}
+			pending, _ := m.store.PendingOverseeCount(r.Context())
+			hub.WriteJSON(w, http.StatusOK, map[string]any{
+				"action":                claimed,
+				"workspace":             existingWS,
+				"calibration_case":      nil,
+				"pending_oversee_total": pending,
+			})
+			return
+		}
+		hub.WriteJSONError(w, http.StatusConflict, err.Error())
 		return
 	}
 	if err != nil {
@@ -968,13 +1026,26 @@ func (m *Module) handleApproveAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	unreadPre, _ := m.store.TotalUnreadCount(r.Context())
+	pendingPre, _ := m.store.PendingOverseeCount(r.Context())
+	m.broker.Publish(BrainStreamEnvelope{
+		Kind:                "action_item_upsert",
+		ActionItem:          claimed,
+		UnreadTotal:         unreadPre,
+		PendingOverseeTotal: &pendingPre,
+	})
+
 	editedPayload := body.Payload
 	if len(editedPayload) == 0 && len(body.EditedPayload) > 0 {
 		editedPayload = body.EditedPayload
 	}
-	payloadChanged := payloadMeaningfullyEdited(item.Payload, editedPayload)
+	basePayload := claimed.Payload
+	if len(claimed.FinalPayload) > 0 {
+		basePayload = claimed.FinalPayload
+	}
+	payloadChanged := payloadMeaningfullyEdited(basePayload, editedPayload)
 
-	executedItem, updatedWS, execErr := m.engine.ExecuteActionItem(r.Context(), *item, editedPayload)
+	executedItem, updatedWS, execErr := m.engine.ExecuteActionItem(r.Context(), *claimed, editedPayload)
 	unread, _ := m.store.TotalUnreadCount(r.Context())
 	pending, _ := m.store.PendingOverseeCount(r.Context())
 
@@ -986,8 +1057,8 @@ func (m *Module) handleApproveAction(w http.ResponseWriter, r *http.Request) {
 			PendingOverseeTotal: &pending,
 		})
 	}
-	if item.ThreadID != "" {
-		if th, msgs, tErr := m.store.GetThreadDetail(r.Context(), item.ThreadID); tErr == nil && th != nil {
+	if claimed.ThreadID != "" {
+		if th, msgs, tErr := m.store.GetThreadDetail(r.Context(), claimed.ThreadID); tErr == nil && th != nil {
 			tv := m.enrichSingleThread(r.Context(), *th)
 			m.broker.Publish(BrainStreamEnvelope{
 				Kind:                "thread_upsert",
@@ -1004,8 +1075,8 @@ func (m *Module) handleApproveAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if updatedWS == nil && item.ThreadID != "" {
-		if ws, gErr := m.store.GetThreadWorkspace(r.Context(), item.ThreadID); gErr == nil {
+	if updatedWS == nil && claimed.ThreadID != "" {
+		if ws, gErr := m.store.GetThreadWorkspace(r.Context(), claimed.ThreadID); gErr == nil {
 			updatedWS = ws
 		}
 	}
@@ -1015,14 +1086,14 @@ func (m *Module) handleApproveAction(w http.ResponseWriter, r *http.Request) {
 	if payloadChanged || note != "" || body.AppendRule {
 		expected := note
 		if expected == "" {
-			expected = fmt.Sprintf("Edited %s payload during Oversee approval", item.Kind)
+			expected = fmt.Sprintf("Edited %s payload during Oversee approval", claimed.Kind)
 		}
 		ruleAdded := ""
 		if body.AppendRule && expected != "" {
 			ruleAdded = expected
 			_ = m.workspace.AppendMarkdownBullet("calibration_rules.md", ruleAdded)
 		}
-		calCase = m.recordCalibrationCase(r.Context(), *item, "edited", expected, ruleAdded)
+		calCase = m.recordCalibrationCase(r.Context(), *claimed, "edited", expected, ruleAdded)
 	}
 
 	hub.WriteJSON(w, http.StatusOK, map[string]any{
@@ -1045,24 +1116,18 @@ func (m *Module) handleRejectAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	item, err := m.store.GetActionItem(r.Context(), id)
+	reason := firstNonEmpty(strings.TrimSpace(body.Reason), strings.TrimSpace(body.ExpectedBehavior), "Rejected during Oversee")
+	expected := firstNonEmpty(strings.TrimSpace(body.ExpectedBehavior), reason)
+
+	updatedItem, err := m.store.RejectActionItemAtomic(r.Context(), id, reason)
 	if errors.Is(err, l1store.ErrNotFound) {
 		hub.WriteJSONError(w, http.StatusNotFound, "action item not found")
 		return
 	}
-	if err != nil {
-		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+	if errors.Is(err, brainstore.ErrActionStateConflict) {
+		hub.WriteJSONError(w, http.StatusConflict, err.Error())
 		return
 	}
-
-	reason := firstNonEmpty(strings.TrimSpace(body.Reason), strings.TrimSpace(body.ExpectedBehavior), "Rejected during Oversee")
-	expected := firstNonEmpty(strings.TrimSpace(body.ExpectedBehavior), reason)
-
-	item.Status = brainstore.ActionStatusRejected
-	item.Result = map[string]any{
-		"rejected_reason": reason,
-	}
-	updatedItem, err := m.store.UpdateActionItem(r.Context(), *item)
 	if err != nil {
 		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return

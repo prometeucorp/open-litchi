@@ -599,6 +599,10 @@ func (m *Module) createAndStartRun(
 		forceLLMProxy: req.UseLLMProxy,
 	})
 
+	m.followupMu.Lock()
+	m.provisioningFollowups[stored.ID] = []string{}
+	m.followupMu.Unlock()
+
 	m.hub.SpawnBackground(func() {
 		m.startRunAsync(*stored, timeoutSec, extraEnvCopy, req.UseLLMProxy)
 	})
@@ -614,6 +618,7 @@ func (m *Module) startRunAsync(run autostore.AgentRun, timeoutSec int, extraEnv 
 	//    hibernated, or waiting on EnvBroker if still creating/resuming).
 	env, err := m.waitForEnvironmentRunning(ctx, run.EnvironmentID)
 	if m.hub.Context().Err() != nil {
+		m.clearProvisioningFollowups(run.ID)
 		return
 	}
 	if err != nil {
@@ -651,6 +656,7 @@ func (m *Module) startRunAsync(run autostore.AgentRun, timeoutSec int, extraEnv 
 		LLMProxy:   llmCfg,
 	}, nil)
 	if m.hub.Context().Err() != nil {
+		m.clearProvisioningFollowups(run.ID)
 		return
 	}
 	if err != nil {
@@ -678,6 +684,40 @@ func (m *Module) startRunAsync(run autostore.AgentRun, timeoutSec int, extraEnv 
 			}
 			if updated, gErr2 := m.store.GetRun(bgCtx, run.ID); gErr2 == nil {
 				m.broker.PublishRun(updated)
+			}
+		}
+	}
+
+	// Drain any early follow-up messages queued while the environment/run was provisioning.
+	for {
+		if m.hub.Context().Err() != nil {
+			m.clearProvisioningFollowups(run.ID)
+			return
+		}
+		m.followupMu.Lock()
+		batch := m.provisioningFollowups[run.ID]
+		if len(batch) == 0 {
+			delete(m.provisioningFollowups, run.ID)
+			m.followupMu.Unlock()
+			break
+		}
+		m.provisioningFollowups[run.ID] = []string{}
+		m.followupMu.Unlock()
+
+		for _, msg := range batch {
+			if m.hub.Context().Err() != nil {
+				m.clearProvisioningFollowups(run.ID)
+				return
+			}
+			sendCtx, sendCancel := context.WithTimeout(m.hub.Context(), runNodeCallTimeout)
+			sendErr := m.hub.NodeHub().CallNode(sendCtx, env.NodeID, autoproto.RPCNodeRunSendMessage, autoproto.RunMessageParams{
+				RunID:   run.ID,
+				EnvID:   env.ID,
+				Message: msg,
+			}, nil)
+			sendCancel()
+			if sendErr != nil {
+				log.Printf("[autonomous] failed to replay queued provisioning follow-up on run %s: %v", run.ID, sendErr)
 			}
 		}
 	}
@@ -765,6 +805,7 @@ func (m *Module) failRunStart(runID, envID, rawErr string, redactTokens []string
 	bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
+	m.clearProvisioningFollowups(runID)
 	m.llmProxy.RevokeRun(runID)
 	m.releaseRunLease(bgCtx, runID, envID, true)
 
@@ -795,7 +836,40 @@ func (m *Module) failRunStart(runID, envID, rawErr string, redactTokens []string
 	}
 }
 
+func (m *Module) clearProvisioningFollowups(runID string) {
+	m.followupMu.Lock()
+	delete(m.provisioningFollowups, runID)
+	m.followupMu.Unlock()
+}
+
+func (m *Module) enqueueProvisioningFollowupIfNotStarted(ctx context.Context, runID, envID, msg string) (*autostore.RunEvent, bool, error) {
+	trimmed := strings.TrimSpace(msg)
+	if trimmed == "" {
+		return nil, false, nil
+	}
+	m.followupMu.Lock()
+	queue, ok := m.provisioningFollowups[runID]
+	if !ok {
+		m.followupMu.Unlock()
+		return nil, false, nil
+	}
+	m.provisioningFollowups[runID] = append(queue, trimmed)
+	m.followupMu.Unlock()
+
+	evPayload, _ := json.Marshal(map[string]any{"message": trimmed})
+	ev, err := m.store.AppendRunEvent(ctx, runID, autoproto.EventUserMessage, evPayload)
+	if err != nil {
+		return nil, true, err
+	}
+	m.broker.PublishEvent(runID, ev)
+	m.hub.TouchEnvironmentActivity(envID)
+	return ev, true, nil
+}
+
 func (m *Module) releaseRunLease(ctx context.Context, runID, envID string, clearPrior bool) {
+	if clearPrior {
+		m.clearProvisioningFollowups(runID)
+	}
 	m.priorMu.Lock()
 	prior, hasPrior := m.priorLeases[runID]
 	if clearPrior {
@@ -927,6 +1001,7 @@ func (m *Module) handleDeleteRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	m.clearProvisioningFollowups(run.ID)
 	m.llmProxy.RevokeRun(run.ID)
 	m.releaseRunLease(r.Context(), run.ID, run.EnvironmentID, true)
 
@@ -986,6 +1061,16 @@ func (m *Module) deliverMessageToRun(ctx context.Context, runID, msg, reqID stri
 	run, err := m.store.GetRun(ctx, runID)
 	if err != nil {
 		return nil, err
+	}
+
+	if !run.State.IsTerminal() && reqID == "" && run.PendingHumanRequestID == "" {
+		ev, queued, qErr := m.enqueueProvisioningFollowupIfNotStarted(ctx, run.ID, run.EnvironmentID, msg)
+		if qErr != nil {
+			return nil, qErr
+		}
+		if queued {
+			return ev, nil
+		}
 	}
 
 	env, err := m.hub.GetEnvironment(ctx, run.EnvironmentID)
@@ -1354,6 +1439,7 @@ func (m *Module) handleRunStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	m.clearProvisioningFollowups(run.ID)
 	m.llmProxy.RevokeRun(run.ID)
 	_ = m.store.UpdateRunTakeover(r.Context(), run.ID, false)
 	_ = m.store.UpdateRunState(r.Context(), run.ID, autoproto.RunStateCancelled, "")

@@ -2,11 +2,9 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 
-	autoproto "github.com/prometeucorp/open-litchi/internal/autonomous/protocol"
 	autostore "github.com/prometeucorp/open-litchi/internal/autonomous/store"
 	"github.com/prometeucorp/open-litchi/internal/hub"
 	l1proto "github.com/prometeucorp/open-litchi/internal/protocol"
@@ -164,25 +162,7 @@ func (m *Module) LaunchWorkspace(ctx context.Context, req WorkspaceLaunchRequest
 					}
 				}
 
-				if candidate != nil {
-					if candidate.State == autoproto.RunStateProvisioning &&
-						env.State != l1proto.EnvStateRunning &&
-						env.State != l1proto.EnvStateHibernated {
-						evPayload, _ := json.Marshal(map[string]any{"message": prompt})
-						if ev, aErr := m.store.AppendRunEvent(ctx, candidate.ID, autoproto.EventUserMessage, evPayload); aErr == nil {
-							m.broker.PublishEvent(candidate.ID, ev)
-						}
-						m.hub.TouchEnvironmentActivity(env.ID)
-						return &WorkspaceLaunchOutcome{
-							ProjectID:     projID,
-							ProjectSlug:   projSlug,
-							EnvironmentID: env.ID,
-							RunID:         candidate.ID,
-							Reused:        true,
-							Mode:          "followup_message",
-						}, nil
-					}
-
+				if candidate != nil && !candidate.State.IsTerminal() {
 					if _, msgErr := m.SendRunMessage(ctx, candidate.ID, prompt, true); msgErr == nil {
 						return &WorkspaceLaunchOutcome{
 							ProjectID:     projID,

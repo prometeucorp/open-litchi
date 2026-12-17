@@ -39,6 +39,12 @@ type LoginJobStatus struct {
 	Error        string     `json:"error,omitempty"`
 }
 
+type liveThreadJob struct {
+	dirty      bool
+	latestTh   brainstore.IncomingThread
+	latestMsgs []brainstore.ThreadMessage
+}
+
 // Module implements Layer 3 Brain Core (multi-workspace Slack integration, disk-synced
 // cognitive circuits, Jev/Agent triage, Oversee queue, and 1:1 workspace dispatch) on top of *hub.Hub.
 type Module struct {
@@ -57,8 +63,23 @@ type Module struct {
 	loginMu  sync.Mutex
 	loginJob LoginJobStatus
 
-	liveMu       sync.Mutex
-	liveInFlight map[string]struct{}
+	liveMu          sync.Mutex
+	liveThreads     map[string]*liveThreadJob
+	threadFlowMu    sync.Mutex
+	threadFlowLocks map[string]*sync.Mutex
+}
+
+func (m *Module) lockThreadFlow(threadID string) func() {
+	m.threadFlowMu.Lock()
+	mu, ok := m.threadFlowLocks[threadID]
+	if !ok {
+		mu = &sync.Mutex{}
+		m.threadFlowLocks[threadID] = mu
+	}
+	m.threadFlowMu.Unlock()
+
+	mu.Lock()
+	return mu.Unlock
 }
 
 // Attach wires the Layer 3 Brain Core Server onto h.
@@ -139,8 +160,9 @@ func Attach(h *hub.Hub, cfg Config) (*Module, error) {
 		engine:         eng,
 		agentRunner:    runner,
 		broker:         NewBrainBroker(),
-		statusSignalCh: make(chan struct{}, 1),
-		liveInFlight:   make(map[string]struct{}),
+		statusSignalCh:  make(chan struct{}, 1),
+		liveThreads:     make(map[string]*liveThreadJob),
+		threadFlowLocks: make(map[string]*sync.Mutex),
 	}
 
 	mgr, err := brainslack.NewManager(h.Context(), brainslack.ManagerOptions{

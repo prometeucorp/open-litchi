@@ -339,6 +339,31 @@ edges:
 		t.Fatalf("expected calibration_case verdict=edited on edited approval, got %+v", approveResp.CalibrationCase)
 	}
 
+	// Re-approving an already-executed action MUST return 200 OK idempotently without re-running WorkspaceBridge!
+	bridge.mu.Lock()
+	launchesBeforeIdempotent := len(bridge.launches)
+	bridge.mu.Unlock()
+	var idempotentApprove struct {
+		Action          brainstore.ActionItem       `json:"action"`
+		Workspace       *brainstore.ThreadWorkspace `json:"workspace"`
+		CalibrationCase *brainstore.CalibrationCase `json:"calibration_case"`
+	}
+	serveJSON(http.MethodPost, "/api/v1/brain/actions/"+wsActionID+"/approve", map[string]any{}, http.StatusOK, &idempotentApprove)
+	bridge.mu.Lock()
+	launchesAfterIdempotent := len(bridge.launches)
+	bridge.mu.Unlock()
+	if launchesAfterIdempotent != launchesBeforeIdempotent {
+		t.Fatalf("expected idempotent re-approve of executed action to run 0 effectors, launches went %d -> %d", launchesBeforeIdempotent, launchesAfterIdempotent)
+	}
+	if idempotentApprove.Action.Status != "executed" || idempotentApprove.Workspace == nil || idempotentApprove.CalibrationCase != nil {
+		t.Fatalf("unexpected idempotent approve payload: %+v", idempotentApprove)
+	}
+
+	// Rejecting an already-executed action MUST return 409 Conflict!
+	serveJSON(http.MethodPost, "/api/v1/brain/actions/"+wsActionID+"/reject", map[string]any{
+		"reason": "Too late",
+	}, http.StatusConflict, nil)
+
 	// Reject companion action with append_rule=true.
 	var rejectResp struct {
 		Action              brainstore.ActionItem       `json:"action"`
@@ -352,6 +377,10 @@ edges:
 	if rejectResp.Action.Status != "rejected" || rejectResp.CalibrationCase == nil || rejectResp.PendingOverseeTotal != 0 {
 		t.Fatalf("unexpected reject response: %+v", rejectResp)
 	}
+
+	// Approving or re-rejecting an already-rejected action MUST return 409 Conflict!
+	serveJSON(http.MethodPost, "/api/v1/brain/actions/"+otherActionID+"/approve", map[string]any{}, http.StatusConflict, nil)
+	serveJSON(http.MethodPost, "/api/v1/brain/actions/"+otherActionID+"/reject", map[string]any{"reason": "dup"}, http.StatusConflict, nil)
 
 	// Verify calibration_rules.md received BOTH rules!
 	calDoc, err := mod.Workspace().GetContextDoc("calibration_rules.md")
@@ -524,4 +553,295 @@ edges:
 		t.Fatalf("expected Live Brain hook on stage=hydrated to publish flow_run(mode=live)")
 	}
 	_ = dmUp
+}
+
+func TestOverseePrePaginationFailedActionsAndRetry(t *testing.T) {
+	tmpDir := t.TempDir()
+	st, err := l1store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open memory store: %v", err)
+	}
+	defer st.Close()
+
+	h := hub.New(hub.Config{
+		Store:             st,
+		DataDir:           tmpDir,
+		BrainEnabled:      true,
+		IdleSweepInterval: -1,
+	})
+	defer h.Close()
+
+	bridge := &fakeServerWorkspaceBridge{}
+	mod, err := brainserver.Attach(h, brainserver.Config{
+		BrainDir:        tmpDir + "/brain",
+		WorkspaceBridge: bridge,
+		AgentRunner:     &agents.Runner{DisableHostPath: true},
+	})
+	if err != nil {
+		t.Fatalf("attach brain server: %v", err)
+	}
+	ctx := context.Background()
+
+	// Seed an older thread WITH a failed action item and 3 newer noise threads WITHOUT actions.
+	// Pre-pagination SQL filtering (`?kind=oversee&limit=1`) MUST find the failed-action thread
+	// on page 1 with has_more=false and failed_action_count=1!
+	base := time.Now().UTC().Add(-10 * time.Minute)
+	failedThRes, err := mod.Store().UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:        "T_CAPIM",
+		WorkspaceID:    "T_CAPIM",
+		WorkspaceName:  "Capim",
+		ChannelID:      "C_ENG",
+		ChannelName:    "eng",
+		ChannelKind:    "public_channel",
+		ThreadTS:       "1734100000.000100",
+		IsActualThread: true,
+		MarkHydrated:   true,
+		Messages: []brainstore.ThreadMessage{{
+			MessageTS:    "1734100000.000100",
+			ThreadTS:     "1734100000.000100",
+			AuthorID:     "U_ALICE",
+			AuthorName:   "Alice",
+			RenderedText: "Older thread needing retry",
+			MessageTime:  base,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("seed failed-action thread: %v", err)
+	}
+
+	for i := 0; i < 3; i++ {
+		ts := "1734200000.000" + string(rune('1'+i)) + "00"
+		if _, nErr := mod.Store().UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+			Profile:        "T_CAPIM",
+			WorkspaceID:    "T_CAPIM",
+			WorkspaceName:  "Capim",
+			ChannelID:      "C_NOISE",
+			ChannelName:    "random",
+			ChannelKind:    "public_channel",
+			ThreadTS:       ts,
+			IsActualThread: true,
+			MarkHydrated:   true,
+			Messages: []brainstore.ThreadMessage{{
+				MessageTS:    ts,
+				ThreadTS:     ts,
+				AuthorID:     "U_BOB",
+				AuthorName:   "Bob",
+				RenderedText: "Newer noise thread",
+				MessageTime:  base.Add(time.Duration(i+1) * time.Minute),
+			}},
+		}); nErr != nil {
+			t.Fatalf("seed noise thread %d: %v", i, nErr)
+		}
+	}
+
+	failedItem, err := mod.Store().InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID: failedThRes.Thread.ID,
+		Kind:     brainstore.ActionKindMemoryFact,
+		Policy:   brainstore.ActionPolicyOversee,
+		Status:   brainstore.ActionStatusFailed,
+		Title:    "Save incident lesson",
+		Payload: map[string]any{
+			"fact": "Original fact",
+		},
+		FinalPayload: map[string]any{
+			"fact": "Operator edited fact preserved on retry",
+		},
+		Result: map[string]any{
+			"error": "transient disk error",
+		},
+	})
+	if err != nil {
+		t.Fatalf("insert failed action item: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/brain/threads?kind=oversee&limit=1", nil)
+	rec := httptest.NewRecorder()
+	h.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/brain/threads?kind=oversee&limit=1 status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var listResp struct {
+		Threads []struct {
+			ID                  string `json:"id"`
+			PendingOverseeCount int    `json:"pending_oversee_count"`
+			FailedActionCount   int    `json:"failed_action_count"`
+			BrainStatus         string `json:"brain_status"`
+		} `json:"threads"`
+		HasMore bool `json:"has_more"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("decode oversee list: %v", err)
+	}
+	if len(listResp.Threads) != 1 || listResp.Threads[0].ID != failedThRes.Thread.ID {
+		t.Fatalf("expected pre-pagination ?kind=oversee&limit=1 to return older failed thread, got %+v", listResp)
+	}
+	if listResp.HasMore {
+		t.Fatalf("expected has_more=false when exactly 1 oversee thread exists, got true")
+	}
+	if listResp.Threads[0].FailedActionCount != 1 || listResp.Threads[0].BrainStatus != "failed" {
+		t.Fatalf("expected failed_action_count=1 and brain_status=failed, got %+v", listResp.Threads[0])
+	}
+
+	// Retry the failed action via POST /api/v1/brain/actions/{id}/approve with empty body:
+	// MUST transition failed -> executing -> executed and preserve FinalPayload!
+	retryReq := httptest.NewRequest(http.MethodPost, "/api/v1/brain/actions/"+failedItem.ID+"/approve", bytes.NewReader([]byte(`{}`)))
+	retryReq.Header.Set("Content-Type", "application/json")
+	retryRec := httptest.NewRecorder()
+	h.Handler().ServeHTTP(retryRec, retryReq)
+	if retryRec.Code != http.StatusOK {
+		t.Fatalf("retry approve failed action status=%d body=%s", retryRec.Code, retryRec.Body.String())
+	}
+	memDoc, err := mod.Workspace().GetContextDoc("learned_memory.md")
+	if err != nil {
+		t.Fatalf("read learned_memory.md: %v", err)
+	}
+	if !strings.Contains(memDoc.Content, "Operator edited fact preserved on retry") {
+		t.Fatalf("expected retry to preserve prior FinalPayload edit in learned_memory.md, got:\n%s", memDoc.Content)
+	}
+
+	// Verify DELETE /api/v1/brain/threads returns pending_oversee_total=0 after clearing threads & actions!
+	_, _ = mod.Store().InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID: failedThRes.Thread.ID,
+		Kind:     brainstore.ActionKindMemoryFact,
+		Policy:   brainstore.ActionPolicyOversee,
+		Status:   brainstore.ActionStatusPendingOversee,
+		Title:    "Pending before clear",
+		Payload:  map[string]any{"fact": "Temp"},
+	})
+	clearReq := httptest.NewRequest(http.MethodDelete, "/api/v1/brain/threads", nil)
+	clearRec := httptest.NewRecorder()
+	h.Handler().ServeHTTP(clearRec, clearReq)
+	if clearRec.Code != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/brain/threads status=%d body=%s", clearRec.Code, clearRec.Body.String())
+	}
+	var clearBody map[string]any
+	if err := json.Unmarshal(clearRec.Body.Bytes(), &clearBody); err != nil {
+		t.Fatalf("decode clear threads response: %v", err)
+	}
+	if _, hasKey := clearBody["pending_oversee_total"]; !hasKey || clearBody["pending_oversee_total"] != float64(0) {
+		t.Fatalf("expected pending_oversee_total=0 in DELETE /api/v1/brain/threads response, got %+v", clearBody)
+	}
+}
+
+func TestConcurrentProcessThreadSerializesFlowAndWorkspace(t *testing.T) {
+	tmpDir := t.TempDir()
+	st, err := l1store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open memory store: %v", err)
+	}
+	defer st.Close()
+
+	h := hub.New(hub.Config{
+		Store:             st,
+		DataDir:           tmpDir,
+		BrainEnabled:      true,
+		IdleSweepInterval: -1,
+	})
+	defer h.Close()
+
+	bridge := &fakeServerWorkspaceBridge{}
+	mod, err := brainserver.Attach(h, brainserver.Config{
+		BrainDir:        tmpDir + "/brain",
+		WorkspaceBridge: bridge,
+		AgentRunner:     &agents.Runner{DisableHostPath: true},
+	})
+	if err != nil {
+		t.Fatalf("attach brain server: %v", err)
+	}
+	ctx := context.Background()
+
+	// Create an auto-dispatch workspace flow so concurrent live executions immediately launch/reuse workspace.
+	autoFlowYAML := `id: auto-ws-serial
+name: Auto Workspace Serial
+enabled: true
+priority: 1
+nodes:
+  - id: n_trg
+    type: trigger
+    label: Trigger
+  - id: n_ws
+    type: litchi_workspace
+    label: Workspace
+    config:
+      project_slug: litchi-core
+      reuse_thread_workspace: true
+      execution_policy: auto
+  - id: n_out
+    type: outbox
+    label: Outbox
+    config:
+      default_policy: auto
+edges:
+  - { id: e1, from: n_trg, to: n_ws }
+  - { id: e2, from: n_ws, to: n_out }
+`
+	if _, err := mod.Workspace().PutFlowYAML("auto-ws-serial", autoFlowYAML); err != nil {
+		t.Fatalf("put auto flow: %v", err)
+	}
+
+	upRes, err := mod.Store().UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:        "T_CAPIM",
+		WorkspaceID:    "T_CAPIM",
+		WorkspaceName:  "Capim",
+		ChannelID:      "C_ENG",
+		ChannelName:    "eng",
+		ChannelKind:    "public_channel",
+		ThreadTS:       "1734900000.000100",
+		IsActualThread: true,
+		MentionsSelf:   true,
+		MarkHydrated:   true,
+		Messages: []brainstore.ThreadMessage{{
+			MessageTS:    "1734900000.000100",
+			ThreadTS:     "1734900000.000100",
+			AuthorID:     "U_ALICE",
+			AuthorName:   "Alice",
+			RenderedText: "Concurrent live flow execution test",
+			MessageTime:  time.Now().UTC(),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("seed thread: %v", err)
+	}
+
+	const workers = 3
+	var wg sync.WaitGroup
+	codes := make([]int, workers)
+	for i := 0; i < workers; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/brain/threads/"+upRes.Thread.ID+"/process", bytes.NewReader([]byte(`{"flow_id":"auto-ws-serial"}`)))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.Handler().ServeHTTP(rec, req)
+			codes[i] = rec.Code
+		}()
+	}
+	wg.Wait()
+
+	for i, c := range codes {
+		if c != http.StatusOK {
+			t.Fatalf("worker %d status=%d, want 200", i, c)
+		}
+	}
+
+	bridge.mu.Lock()
+	launches := append([]circuit.WorkspaceLaunchInput(nil), bridge.launches...)
+	bridge.mu.Unlock()
+	if len(launches) != workers {
+		t.Fatalf("expected %d serialized launches, got %d", workers, len(launches))
+	}
+	newCreates := 0
+	reuses := 0
+	for _, l := range launches {
+		if l.ExistingEnvironmentID == "" {
+			newCreates++
+		} else if l.ExistingEnvironmentID == "env_1to1_abc" && l.ReuseWorkspace {
+			reuses++
+		}
+	}
+	if newCreates != 1 || reuses != workers-1 {
+		t.Fatalf("expected strictly 1 initial creation and %d 1:1 reuses under lockThreadFlow, got new=%d reuses=%d", workers-1, newCreates, reuses)
+	}
 }

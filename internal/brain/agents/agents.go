@@ -12,7 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -42,6 +42,52 @@ var (
 	ErrHarnessNotInstalled = errors.New("agent CLI binary is not installed")
 	ErrMissingCredentials  = errors.New("agent credentials are not configured")
 	ErrUnsupportedHarness  = errors.New("unsupported agent harness")
+
+	safeOSRuntimeEnvKeys = map[string]struct{}{
+		"PATH":          {},
+		"USER":          {},
+		"LOGNAME":       {},
+		"TMPDIR":        {},
+		"TEMP":          {},
+		"TMP":           {},
+		"LANG":          {},
+		"LC_ALL":        {},
+		"LC_CTYPE":      {},
+		"SSL_CERT_FILE": {},
+		"SSL_CERT_DIR":  {},
+		"SYSTEMROOT":    {},
+		"COMSPEC":       {},
+		"PATHEXT":       {},
+		"WINDIR":        {},
+		"HTTP_PROXY":    {},
+		"HTTPS_PROXY":   {},
+		"NO_PROXY":      {},
+		"http_proxy":    {},
+		"https_proxy":   {},
+		"no_proxy":      {},
+	}
+
+	claudeAllowedEnvKeys = []string{
+		"ANTHROPIC_API_KEY",
+		"CLAUDE_CODE_OAUTH_TOKEN",
+		"ANTHROPIC_AUTH_TOKEN",
+		"ANTHROPIC_BASE_URL",
+	}
+
+	codexAllowedEnvKeys = []string{
+		"OPENAI_API_KEY",
+		"OPENAI_BASE_URL",
+		"CODEX_HOME",
+	}
+
+	agyAllowedEnvKeys = []string{
+		"GEMINI_API_KEY",
+		"GOOGLE_API_KEY",
+		"GOOGLE_GEMINI_BASE_URL",
+		"GOOGLE_APPLICATION_CREDENTIALS",
+		"AGY_ADC_AUTH",
+		"AGY_CLI_DISABLE_AUTO_UPDATE",
+	}
 )
 
 // HarnessStatus reports host CLI installation and credential readiness for a BYO subscription harness.
@@ -402,10 +448,21 @@ func (r *Runner) executeClaudeCLI(ctx context.Context, req ExecuteRequest, overr
 		return "", err
 	}
 
+	isolatedDir, err := createIsolatedAgentCWD()
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(isolatedDir)
+
 	args := []string{
 		"-p",
 		"--output-format", "json",
-		"--dangerously-skip-permissions",
+		"--tools", "",
+		"--disable-slash-commands",
+		"--strict-mcp-config",
+		"--no-session-persistence",
+		"--permission-mode", "dontAsk",
+		"--permission-prompts", "none",
 	}
 	if req.MaxTurns > 0 {
 		args = append(args, "--max-turns", strconv.Itoa(req.MaxTurns))
@@ -417,8 +474,8 @@ func (r *Runner) executeClaudeCLI(ctx context.Context, req ExecuteRequest, overr
 		args = append(args, "--append-system-prompt", sys)
 	}
 
-	env := buildChildEnv(home, overrides)
-	stdout, stderr, runErr := runSubprocess(ctx, bin, args, req.Workdir, env, req.UserPrompt)
+	env := r.buildIsolatedChildEnv(home, claudeAllowedEnvKeys, overrides)
+	stdout, stderr, runErr := runSubprocess(ctx, bin, args, isolatedDir, env, req.UserPrompt)
 	if unwrapped, isErr, ok := unwrapClaudeEnvelope(stdout); ok {
 		if isErr {
 			return stdout, fmt.Errorf("claude CLI reported error: %s", truncateText(unwrapped, 320))
@@ -497,6 +554,12 @@ func (r *Runner) executeCodexCLI(ctx context.Context, req ExecuteRequest, overri
 		return "", err
 	}
 
+	isolatedDir, err := createIsolatedAgentCWD()
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(isolatedDir)
+
 	childOverrides := make(map[string]string, len(overrides)+2)
 	for k, v := range overrides {
 		childOverrides[k] = v
@@ -504,7 +567,7 @@ func (r *Runner) executeCodexCLI(ctx context.Context, req ExecuteRequest, overri
 
 	// Materialize ephemeral CODEX_HOME/auth.json when CODEX_AUTH_JSON is provided
 	// and ~/.codex/auth.json (or $CODEX_HOME/auth.json) is absent on the host.
-	codexAuthJSON := strings.TrimSpace(childOverrides["CODEX_AUTH_JSON"])
+	codexAuthJSON := r.resolveSecret("CODEX_AUTH_JSON", childOverrides)
 	delete(childOverrides, "CODEX_AUTH_JSON")
 
 	hostCodexHome := strings.TrimSpace(childOverrides["CODEX_HOME"])
@@ -543,7 +606,12 @@ func (r *Runner) executeCodexCLI(ctx context.Context, req ExecuteRequest, overri
 	args := []string{
 		"exec",
 		"--skip-git-repo-check",
-		"--dangerously-bypass-approvals-and-sandbox",
+		"--sandbox", "read-only",
+		"--ephemeral",
+		"--ignore-user-config",
+		"--ignore-rules",
+		"-C", isolatedDir,
+		"-c", "mcp_servers={}",
 		"-o", outPath,
 	}
 	if model := strings.TrimSpace(req.Model); model != "" {
@@ -554,8 +622,8 @@ func (r *Runner) executeCodexCLI(ctx context.Context, req ExecuteRequest, overri
 	}
 	args = append(args, "-")
 
-	env := buildChildEnv(home, childOverrides)
-	stdout, stderr, runErr := runSubprocess(ctx, bin, args, req.Workdir, env, req.UserPrompt)
+	env := r.buildIsolatedChildEnv(home, codexAllowedEnvKeys, childOverrides)
+	stdout, stderr, runErr := runSubprocess(ctx, bin, args, isolatedDir, env, req.UserPrompt)
 
 	if fileBytes, rErr := os.ReadFile(outPath); rErr == nil {
 		if msg := strings.TrimSpace(string(fileBytes)); msg != "" {
@@ -628,6 +696,12 @@ func (r *Runner) executeAgyOrFallback(ctx context.Context, req ExecuteRequest, o
 		return "", err
 	}
 
+	isolatedDir, err := createIsolatedAgentCWD()
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(isolatedDir)
+
 	childOverrides := make(map[string]string, len(overrides)+4)
 	for k, v := range overrides {
 		childOverrides[k] = v
@@ -635,7 +709,7 @@ func (r *Runner) executeAgyOrFallback(ctx context.Context, req ExecuteRequest, o
 	childOverrides["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
 
 	useADC := false
-	if adcJSON := strings.TrimSpace(childOverrides["GOOGLE_APPLICATION_CREDENTIALS_JSON"]); adcJSON != "" {
+	if adcJSON := r.resolveSecret("GOOGLE_APPLICATION_CREDENTIALS_JSON", childOverrides); adcJSON != "" {
 		delete(childOverrides, "GOOGLE_APPLICATION_CREDENTIALS_JSON")
 		adcFile, wErr := writeTempSecretFile("litchi-agy-adc-*.json", adcJSON)
 		if wErr != nil {
@@ -645,8 +719,8 @@ func (r *Runner) executeAgyOrFallback(ctx context.Context, req ExecuteRequest, o
 		childOverrides["GOOGLE_APPLICATION_CREDENTIALS"] = adcFile
 		childOverrides["AGY_ADC_AUTH"] = "true"
 		useADC = true
-	} else if strings.TrimSpace(childOverrides["GOOGLE_APPLICATION_CREDENTIALS"]) != "" ||
-		strings.EqualFold(strings.TrimSpace(childOverrides["AGY_ADC_AUTH"]), "true") {
+	} else if r.resolveSecret("GOOGLE_APPLICATION_CREDENTIALS", childOverrides) != "" ||
+		strings.EqualFold(r.resolveSecret("AGY_ADC_AUTH", childOverrides), "true") {
 		useADC = true
 	}
 
@@ -663,7 +737,8 @@ func (r *Runner) executeAgyOrFallback(ctx context.Context, req ExecuteRequest, o
 	args := []string{
 		"-p",
 		"--output-format", "json",
-		"--dangerously-skip-permissions",
+		"--sandbox",
+		"--mode", "plan",
 		"--disable-slash-commands",
 		"--settings", string(settingsBytes),
 	}
@@ -676,12 +751,8 @@ func (r *Runner) executeAgyOrFallback(ctx context.Context, req ExecuteRequest, o
 		prompt = "<system_instructions>\n" + sys + "\n</system_instructions>\n\n" + req.UserPrompt
 	}
 
-	env := buildChildEnv(home, childOverrides)
-	if runtime.GOOS == "linux" {
-		env = filterEnvKey(env, "DBUS_SESSION_BUS_ADDRESS")
-	}
-
-	stdout, stderr, runErr := runSubprocess(ctx, bin, args, req.Workdir, env, prompt)
+	env := r.buildIsolatedChildEnv(home, agyAllowedEnvKeys, childOverrides)
+	stdout, stderr, runErr := runSubprocess(ctx, bin, args, isolatedDir, env, prompt)
 	if unwrapped, isErr, ok := unwrapAgyOutput(stdout); ok {
 		if isErr {
 			return stdout, fmt.Errorf("agy CLI reported error: %s", truncateText(unwrapped, 320))
@@ -1172,36 +1243,46 @@ func runSubprocess(
 	}
 }
 
-func buildChildEnv(home string, overrides map[string]string) []string {
-	envMap := make(map[string]string, 32)
+func createIsolatedAgentCWD() (string, error) {
+	dir, err := os.MkdirTemp("", "litchi-brain-agent-cwd-*")
+	if err != nil {
+		return "", fmt.Errorf("create isolated agent cwd: %w", err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", fmt.Errorf("chmod isolated agent cwd: %w", err)
+	}
+	return dir, nil
+}
+
+func (r *Runner) buildIsolatedChildEnv(home string, harnessAllowedKeys []string, overrides map[string]string) []string {
+	envMap := make(map[string]string, len(safeOSRuntimeEnvKeys)+len(harnessAllowedKeys)+4)
 	for _, kv := range os.Environ() {
-		if k, v, ok := strings.Cut(kv, "="); ok {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || strings.TrimSpace(v) == "" {
+			continue
+		}
+		if _, allowed := safeOSRuntimeEnvKeys[k]; allowed {
 			envMap[k] = v
 		}
 	}
-	if home != "" {
-		envMap["HOME"] = home
+	if trimmedHome := strings.TrimSpace(home); trimmedHome != "" {
+		envMap["HOME"] = trimmedHome
 	}
-	for k, v := range overrides {
-		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
-			envMap[k] = v
+	envMap["TERM"] = "dumb"
+	envMap["NO_COLOR"] = "1"
+
+	for _, k := range harnessAllowedKeys {
+		if val := r.resolveSecret(k, overrides); val != "" {
+			envMap[k] = val
 		}
 	}
+
 	out := make([]string, 0, len(envMap))
 	for k, v := range envMap {
 		out = append(out, k+"="+v)
 	}
-	return out
-}
-
-func filterEnvKey(env []string, key string) []string {
-	prefix := key + "="
-	out := make([]string, 0, len(env))
-	for _, kv := range env {
-		if !strings.HasPrefix(kv, prefix) {
-			out = append(out, kv)
-		}
-	}
+	sort.Strings(out)
 	return out
 }
 

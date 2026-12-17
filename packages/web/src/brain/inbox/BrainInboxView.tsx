@@ -164,7 +164,11 @@ export interface BrainInboxViewProps {
   onThreadMissing: (threadId: string) => void;
   onThreadMarkedRead: (thread: IncomingThread, unreadTotal: number) => void;
   onAllMarkedRead: (scopeProfile: string | undefined, unreadTotal: number) => void;
-  onThreadsCleared: (scopeProfile: string | undefined, unreadTotal: number) => void;
+  onThreadsCleared: (
+    scopeProfile: string | undefined,
+    unreadTotal: number,
+    pendingOverseeTotal?: number,
+  ) => void;
   onRefreshThreads: () => Promise<void>;
 }
 
@@ -287,6 +291,17 @@ export function BrainInboxView({
     [actionsByThreadId],
   );
 
+  const getThreadFailedCount = useCallback(
+    (th: IncomingThread): number => {
+      const cachedActs = actionsByThreadId[th.id];
+      if (cachedActs) {
+        return cachedActs.filter((a) => a.status === 'failed').length;
+      }
+      return th.failed_action_count ?? 0;
+    },
+    [actionsByThreadId],
+  );
+
   const filteredThreads = useMemo(() => {
     const trimmedQuery = searchQuery.trim();
     const q = trimmedQuery.toLowerCase();
@@ -297,10 +312,13 @@ export function BrainInboxView({
         return false;
       }
       const pendingCnt = getThreadPendingCount(th);
+      const failedCnt = getThreadFailedCount(th);
       if (
         kindFilter === 'oversee' &&
         pendingCnt <= 0 &&
-        th.brain_status !== 'pending_oversee'
+        failedCnt <= 0 &&
+        th.brain_status !== 'pending_oversee' &&
+        th.brain_status !== 'failed'
       ) {
         return false;
       }
@@ -353,6 +371,7 @@ export function BrainInboxView({
     serverConfirmedIds,
     messagesByThreadId,
     getThreadPendingCount,
+    getThreadFailedCount,
   ]);
 
   const selectedThread = useMemo(() => {
@@ -528,7 +547,11 @@ export function BrainInboxView({
       const scopeProfile = workspaceFilter !== 'all' ? workspaceFilter : undefined;
       const res = await brainApi.clearThreads(scopeProfile);
       setClearingConfirm(false);
-      onThreadsCleared(scopeProfile, res.unread_total ?? 0);
+      onThreadsCleared(
+        scopeProfile,
+        res.unread_total ?? 0,
+        res.pending_oversee_total,
+      );
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Failed to clear feed.');
     } finally {
@@ -551,7 +574,7 @@ export function BrainInboxView({
     edited: boolean;
   } => {
     const edits = draftEdits[act.id];
-    const base = { ...(act.payload || {}) };
+    const base: Record<string, unknown> = { ...(act.final_payload ?? act.payload ?? {}) };
     if (!edits || Object.keys(edits).length === 0) {
       return { payload: base, edited: false };
     }
@@ -561,22 +584,56 @@ export function BrainInboxView({
       if (edits.text !== undefined) {
         base.text = edits.text;
         if ('draft_text' in base) base.draft_text = edits.text;
+        if ('reply_text' in base) base.reply_text = edits.text;
         if ('message' in base) base.message = edits.text;
         edited = true;
       }
       if (edits.reaction !== undefined) {
         base.reaction = edits.reaction;
-        if ('emoji' in base) base.emoji = edits.reaction;
+        base.emoji = edits.reaction;
+        edited = true;
+      }
+    } else if (act.kind === 'slack_reaction') {
+      const nextReaction = edits.emoji ?? edits.reaction ?? edits.text;
+      if (nextReaction !== undefined) {
+        base.emoji = nextReaction;
+        base.reaction = nextReaction;
+        edited = true;
+      }
+    } else if (act.kind === 'resolve_items') {
+      const nextReason = edits.reason ?? edits.text;
+      if (nextReason !== undefined) {
+        base.reason = nextReason;
+        base.summary = nextReason;
+        base.text = nextReason;
+        edited = true;
+      }
+    } else if (act.kind === 'followup_watch') {
+      if (edits.text !== undefined) {
+        base.summary = edits.text;
+        base.note = edits.text;
+        base.text = edits.text;
+        edited = true;
+      }
+      if (edits.due_at !== undefined) {
+        base.due_at = edits.due_at;
+        edited = true;
+      }
+      if (edits.reaction !== undefined) {
+        base.reaction = edits.reaction;
+        base.emoji = edits.reaction;
         edited = true;
       }
     } else if (act.kind === 'litchi_workspace') {
       if (edits.project_slug !== undefined) {
         base.project_slug = edits.project_slug;
+        if ('project' in base) base.project = edits.project_slug;
         edited = true;
       }
       if (edits.cli_adapter !== undefined) {
         base.cli_adapter = edits.cli_adapter;
         if ('cli_harness' in base) base.cli_harness = edits.cli_adapter;
+        if ('harness' in base) base.harness = edits.cli_adapter;
         edited = true;
       }
       if (edits.prompt !== undefined) {
@@ -585,15 +642,18 @@ export function BrainInboxView({
         edited = true;
       }
     } else if (act.kind === 'memory_fact') {
-      if (edits.fact !== undefined) {
-        base.fact = edits.fact;
-        base.text = edits.fact;
-        if ('content' in base) base.content = edits.fact;
+      const nextFact = edits.fact ?? edits.text;
+      if (nextFact !== undefined) {
+        base.fact = nextFact;
+        base.text = nextFact;
+        if ('content' in base) base.content = nextFact;
+        if ('fact_text' in base) base.fact_text = nextFact;
         edited = true;
       }
     } else if (act.kind === 'slack_outreach') {
       if (edits.channel !== undefined) {
         base.channel = edits.channel;
+        if ('target_channel' in base) base.target_channel = edits.channel;
         if ('channel_id' in base) base.channel_id = edits.channel;
         edited = true;
       }
@@ -603,9 +663,10 @@ export function BrainInboxView({
         edited = true;
       }
     } else if (edits.text !== undefined) {
-      base.text = edits.text;
-      base.note = edits.text;
       base.summary = edits.text;
+      base.note = edits.text;
+      base.text = edits.text;
+      if ('reason' in base) base.reason = edits.text;
       edited = true;
     }
 
@@ -614,34 +675,36 @@ export function BrainInboxView({
 
   const handleApproveAction = async (act: ActionItem, pairedReactionAct?: ActionItem) => {
     if (!selectedThread) return;
+    const targetThreadId = selectedThread.id;
     setBusyActionId(act.id);
     setErrorBanner(null);
     try {
-      const { payload, edited } = buildEditedPayload(act);
+      const { payload } = buildEditedPayload(act);
       const res = await brainApi.approveAction(act.id, {
-        payload: edited ? payload : act.payload,
+        payload,
       });
       onActionUpdated(
-        selectedThread.id,
+        targetThreadId,
         res.action,
         res.workspace,
         res.calibration_case,
         res.pending_oversee_total,
       );
       if (pairedReactionAct && pairedReactionAct.status === 'pending_oversee') {
+        const pairedSeed = pairedReactionAct.final_payload ?? pairedReactionAct.payload;
         const chosenReaction =
           draftEdits[act.id]?.reaction ??
-          getPayloadString(pairedReactionAct.payload, ['emoji', 'reaction']);
+          getPayloadString(pairedSeed, ['emoji', 'reaction']);
         if (chosenReaction) {
           const rRes = await brainApi.approveAction(pairedReactionAct.id, {
             payload: {
-              ...pairedReactionAct.payload,
+              ...pairedSeed,
               emoji: chosenReaction,
               reaction: chosenReaction,
             },
           });
           onActionUpdated(
-            selectedThread.id,
+            targetThreadId,
             rRes.action,
             rRes.workspace,
             rRes.calibration_case,
@@ -650,9 +713,10 @@ export function BrainInboxView({
         }
       }
       setExpandedActionIds((prev) => ({ ...prev, [act.id]: false }));
-      await reloadThreadDetail(selectedThread.id, false);
+      await reloadThreadDetail(targetThreadId, false);
     } catch (err) {
       setErrorBanner(err instanceof Error ? err.message : 'Falha ao executar ação.');
+      await reloadThreadDetail(targetThreadId, false).catch(() => {});
     } finally {
       setBusyActionId(null);
     }
@@ -872,9 +936,17 @@ export function BrainInboxView({
 
   const visibleDockItemsCount =
     companionActions.filter((a) =>
-      ['pending_oversee', 'approved', 'executed', 'executing', 'rejected'].includes(a.status),
+      [
+        'pending_oversee',
+        'failed',
+        'approved',
+        'executed',
+        'executing',
+        'rejected',
+      ].includes(a.status),
     ).length +
-    replyActions.filter((a) => ['pending_oversee', 'rejected'].includes(a.status)).length;
+    replyActions.filter((a) => ['pending_oversee', 'failed', 'rejected'].includes(a.status))
+      .length;
 
   const projectSlugSet = new Set<string>(['auto']);
   for (const p of projects) {
@@ -882,7 +954,7 @@ export function BrainInboxView({
   }
   for (const a of companionActions) {
     if (a.kind === 'litchi_workspace') {
-      const s = getPayloadString(a.payload, ['project_slug']);
+      const s = getPayloadString(a.final_payload ?? a.payload, ['project_slug', 'project']);
       if (s) projectSlugSet.add(s);
     }
   }
@@ -1091,6 +1163,8 @@ export function BrainInboxView({
                 {filteredThreads.map((th) => {
                   const isSelected = th.id === selectedThreadId;
                   const pendingCnt = getThreadPendingCount(th);
+                  const failedCnt = getThreadFailedCount(th);
+                  const hasFailed = failedCnt > 0 || th.brain_status === 'failed';
                   const hasPending = pendingCnt > 0 || th.brain_status === 'pending_oversee';
                   const hasActiveWs =
                     Boolean(th.linked_environment_id) ||
@@ -1098,12 +1172,16 @@ export function BrainInboxView({
                   const unread = th.unread_count > 0;
                   const isMuted =
                     !hasPending &&
+                    !hasFailed &&
                     !unread &&
                     (th.brain_status === 'ignored' || th.brain_status === 'resolved');
 
                   let dotTone: StatusTone = 'neutral';
                   let dotPulse = false;
-                  if (hasPending) {
+                  if (hasFailed) {
+                    dotTone = 'danger';
+                    dotPulse = true;
+                  } else if (hasPending) {
                     dotTone = 'attention';
                     dotPulse = true;
                   } else if (hasActiveWs) {
@@ -1122,6 +1200,7 @@ export function BrainInboxView({
                   const previewLine = cleanAuthor
                     ? `${cleanAuthor}: ${cleanPreview || '...'}`
                     : cleanPreview || '(sem texto)';
+                  const effectiveFailedCnt = failedCnt > 0 ? failedCnt : hasFailed ? 1 : 0;
 
                   return (
                     <button
@@ -1134,13 +1213,15 @@ export function BrainInboxView({
                           : 'bg-transparent hover:bg-elevated/45'
                       } ${isMuted && !isSelected ? 'opacity-70 hover:opacity-100' : ''}`}
                     >
-                      {/* Line 1: Status dot + channel + @mention + pending indicator + relative age */}
+                      {/* Line 1: Status dot + channel + @mention + failed/pending indicator + relative age */}
                       <div className="mb-[3px] flex items-center justify-between gap-2">
                         <div className="flex min-w-0 items-center gap-[7px]">
                           <StatusDot tone={dotTone} pulse={dotPulse} size="sm" />
                           <span
                             className={`truncate text-[12.8px] text-ink ${
-                              hasPending || unread ? 'font-semibold' : 'font-medium'
+                              hasFailed || hasPending || unread
+                                ? 'font-semibold'
+                                : 'font-medium'
                             }`}
                           >
                             {titleText}
@@ -1153,6 +1234,12 @@ export function BrainInboxView({
                         </div>
 
                         <div className="flex shrink-0 items-center gap-1.5 text-[11px] text-ink-muted tabular-nums">
+                          {effectiveFailedCnt > 0 && (
+                            <span className="text-[10.8px] font-medium text-status-danger">
+                              {effectiveFailedCnt}{' '}
+                              {effectiveFailedCnt === 1 ? 'falha' : 'falhas'}
+                            </span>
+                          )}
                           {pendingCnt > 0 && (
                             <span className="text-[10.8px] font-medium text-status-attention">
                               {pendingCnt} {pendingCnt === 1 ? 'ação' : 'ações'}
@@ -1377,8 +1464,17 @@ export function BrainInboxView({
                         const isCalibrating = calibratingActionId === act.id;
                         const isExpanded = Boolean(expandedActionIds[act.id]);
                         const edits = draftEdits[act.id] || {};
+                        const isFailed = act.status === 'failed';
+                        const seedPayload = act.final_payload ?? act.payload;
+                        const failedErrorText = isFailed
+                          ? getPayloadString(
+                              act.result,
+                              ['error'],
+                              'Falha ao executar ação',
+                            )
+                          : '';
 
-                        if (act.status === 'pending_oversee') {
+                        if (act.status === 'pending_oversee' || isFailed) {
                           if (isCalibrating) {
                             return renderInlineCalibrateBar(act);
                           }
@@ -1387,21 +1483,21 @@ export function BrainInboxView({
                             const projSlug =
                               edits.project_slug ??
                               getPayloadString(
-                                act.payload,
+                                seedPayload,
                                 ['project_slug', 'project'],
                                 'auto',
                               );
                             const cliAdapter =
                               edits.cli_adapter ??
                               getPayloadString(
-                                act.payload,
+                                seedPayload,
                                 ['cli_adapter', 'cli_harness', 'harness'],
                                 'claude',
                               );
                             const promptVal =
                               edits.prompt ??
                               getPayloadString(
-                                act.payload,
+                                seedPayload,
                                 ['prompt', 'prompt_text'],
                                 act.rationale || act.title,
                               );
@@ -1413,7 +1509,11 @@ export function BrainInboxView({
                               >
                                 <div className="flex min-h-[40px] items-center justify-between gap-2.5 px-3.5 py-2 text-[12.5px]">
                                   <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                                    <Box className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+                                    <Box
+                                      className={`h-3.5 w-3.5 shrink-0 ${
+                                        isFailed ? 'text-status-danger' : 'text-ink-muted'
+                                      }`}
+                                    />
                                     <span className="truncate text-ink-secondary">
                                       Subir workspace ·{' '}
                                       <strong className="font-medium text-ink">{projSlug}</strong>{' '}
@@ -1450,10 +1550,16 @@ export function BrainInboxView({
                                       loading={busyActionId === act.id}
                                       onClick={() => void handleApproveAction(act)}
                                     >
-                                      Subir
+                                      {isFailed ? 'Tentar novamente' : 'Subir'}
                                     </Button>
                                   </div>
                                 </div>
+
+                                {isFailed && (
+                                  <div className="px-3.5 pb-2 text-[11.5px] text-status-danger">
+                                    {failedErrorText}
+                                  </div>
+                                )}
 
                                 {isExpanded && (
                                   <div className="flex flex-col gap-2 border-t border-line-subtle bg-canvas px-3.5 py-2.5">
@@ -1510,7 +1616,7 @@ export function BrainInboxView({
                             const factVal =
                               edits.fact ??
                               getPayloadString(
-                                act.payload,
+                                seedPayload,
                                 ['fact', 'text', 'content', 'fact_text'],
                                 act.title,
                               );
@@ -1531,7 +1637,11 @@ export function BrainInboxView({
                                     className="flex min-w-0 flex-1 items-center gap-2.5 cursor-pointer"
                                     title="Clique para editar"
                                   >
-                                    <BookOpen className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+                                    <BookOpen
+                                      className={`h-3.5 w-3.5 shrink-0 ${
+                                        isFailed ? 'text-status-danger' : 'text-ink-muted'
+                                      }`}
+                                    />
                                     <span className="truncate text-ink-secondary">
                                       Lembrar:{' '}
                                       <strong className="font-medium text-ink">
@@ -1569,10 +1679,16 @@ export function BrainInboxView({
                                       loading={busyActionId === act.id}
                                       onClick={() => void handleApproveAction(act)}
                                     >
-                                      Salvar
+                                      {isFailed ? 'Tentar novamente' : 'Salvar'}
                                     </Button>
                                   </div>
                                 </div>
+
+                                {isFailed && (
+                                  <div className="px-3.5 pb-2 text-[11.5px] text-status-danger">
+                                    {failedErrorText}
+                                  </div>
+                                )}
 
                                 {isExpanded && (
                                   <div className="border-t border-line-subtle bg-canvas px-3.5 py-2.5">
@@ -1594,14 +1710,14 @@ export function BrainInboxView({
                             const targetChan =
                               edits.channel ??
                               getPayloadString(
-                                act.payload,
+                                seedPayload,
                                 ['channel', 'target_channel', 'channel_id'],
                                 '#canal',
                               );
                             const msgText =
                               edits.text ??
                               getPayloadString(
-                                act.payload,
+                                seedPayload,
                                 ['text', 'message'],
                                 act.title,
                               );
@@ -1613,7 +1729,11 @@ export function BrainInboxView({
                               >
                                 <div className="flex min-h-[40px] items-center justify-between gap-2.5 px-3.5 py-2 text-[12.5px]">
                                   <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                                    <Send className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+                                    <Send
+                                      className={`h-3.5 w-3.5 shrink-0 ${
+                                        isFailed ? 'text-status-danger' : 'text-ink-muted'
+                                      }`}
+                                    />
                                     <span className="truncate text-ink-secondary">
                                       Alinhar em{' '}
                                       <strong className="font-medium text-ink">{targetChan}</strong>
@@ -1650,10 +1770,16 @@ export function BrainInboxView({
                                       loading={busyActionId === act.id}
                                       onClick={() => void handleApproveAction(act)}
                                     >
-                                      Enviar
+                                      {isFailed ? 'Tentar novamente' : 'Enviar'}
                                     </Button>
                                   </div>
                                 </div>
+
+                                {isFailed && (
+                                  <div className="px-3.5 pb-2 text-[11.5px] text-status-danger">
+                                    {failedErrorText}
+                                  </div>
+                                )}
 
                                 {isExpanded && (
                                   <div className="flex flex-col gap-2 border-t border-line-subtle bg-canvas px-3.5 py-2.5">
@@ -1681,13 +1807,29 @@ export function BrainInboxView({
                           }
 
                           // Generic companion row (followup_watch, organize, resolve_items, standalone slack_reaction)
+                          const fieldKeys =
+                            act.kind === 'slack_reaction'
+                              ? ['emoji', 'reaction', 'text']
+                              : act.kind === 'resolve_items'
+                                ? ['reason', 'summary', 'text']
+                                : ['summary', 'note', 'text', 'reason'];
                           const summaryVal =
                             edits.text ??
                             getPayloadString(
-                              act.payload,
-                              ['summary', 'note', 'text', 'reason', 'emoji', 'reaction'],
+                              seedPayload,
+                              fieldKeys,
                               act.title || act.rationale || act.kind,
                             );
+                          const dueAtVal =
+                            edits.due_at ??
+                            getPayloadString(
+                              seedPayload,
+                              ['due_at'],
+                              act.due_at || '',
+                            );
+                          const watchReactionVal =
+                            edits.reaction ??
+                            getPayloadString(seedPayload, ['reaction', 'emoji'], '');
                           const rowPrefix =
                             act.kind === 'followup_watch'
                               ? 'Watch'
@@ -1698,8 +1840,9 @@ export function BrainInboxView({
                                   : act.kind === 'slack_reaction'
                                     ? 'Reagir'
                                     : act.kind;
-                          const ctaLabel =
-                            act.kind === 'followup_watch'
+                          const ctaLabel = isFailed
+                            ? 'Tentar novamente'
+                            : act.kind === 'followup_watch'
                               ? 'Monitorar'
                               : act.kind === 'slack_reaction'
                                 ? 'Reagir'
@@ -1713,11 +1856,23 @@ export function BrainInboxView({
                               <div className="flex min-h-[40px] items-center justify-between gap-2.5 px-3.5 py-2 text-[12.5px]">
                                 <div className="flex min-w-0 flex-1 items-center gap-2.5">
                                   {act.kind === 'followup_watch' ? (
-                                    <Clock className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+                                    <Clock
+                                      className={`h-3.5 w-3.5 shrink-0 ${
+                                        isFailed ? 'text-status-danger' : 'text-ink-muted'
+                                      }`}
+                                    />
                                   ) : act.kind === 'resolve_items' ? (
-                                    <Check className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+                                    <Check
+                                      className={`h-3.5 w-3.5 shrink-0 ${
+                                        isFailed ? 'text-status-danger' : 'text-ink-muted'
+                                      }`}
+                                    />
                                   ) : (
-                                    <FileText className="h-3.5 w-3.5 shrink-0 text-ink-muted" />
+                                    <FileText
+                                      className={`h-3.5 w-3.5 shrink-0 ${
+                                        isFailed ? 'text-status-danger' : 'text-ink-muted'
+                                      }`}
+                                    />
                                   )}
                                   <span className="truncate text-ink-secondary">
                                     {rowPrefix}:{' '}
@@ -1759,10 +1914,46 @@ export function BrainInboxView({
                                 </div>
                               </div>
 
+                              {isFailed && (
+                                <div className="px-3.5 pb-2 text-[11.5px] text-status-danger">
+                                  {failedErrorText}
+                                </div>
+                              )}
+
                               {isExpanded && (
-                                <div className="border-t border-line-subtle bg-canvas px-3.5 py-2.5">
+                                <div className="flex flex-col gap-2 border-t border-line-subtle bg-canvas px-3.5 py-2.5">
+                                  {act.kind === 'followup_watch' && (
+                                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                      <input
+                                        type="text"
+                                        value={dueAtVal}
+                                        onChange={(e) =>
+                                          setActionFieldDraft(
+                                            act.id,
+                                            'due_at',
+                                            e.target.value,
+                                          )
+                                        }
+                                        placeholder="Prazo (ISO RFC3339)"
+                                        className="h-7 rounded-md border border-line bg-surface px-2.5 font-mono text-[11.5px] text-ink outline-none focus:border-accent"
+                                      />
+                                      <input
+                                        type="text"
+                                        value={watchReactionVal}
+                                        onChange={(e) =>
+                                          setActionFieldDraft(
+                                            act.id,
+                                            'reaction',
+                                            e.target.value,
+                                          )
+                                        }
+                                        placeholder="Reação opcional (ex: 👀)"
+                                        className="h-7 rounded-md border border-line bg-surface px-2.5 text-[11.5px] text-ink outline-none focus:border-accent"
+                                      />
+                                    </div>
+                                  )}
                                   <textarea
-                                    rows={2}
+                                    rows={act.kind === 'slack_reaction' ? 1 : 2}
                                     value={summaryVal}
                                     onChange={(e) =>
                                       setActionFieldDraft(act.id, 'text', e.target.value)
@@ -1842,16 +2033,25 @@ export function BrainInboxView({
 
                       {/* 2. Natural Borderless Reply Composer */}
                       {replyActions.map((act) => {
-                        if (act.status === 'pending_oversee') {
+                        const isFailed = act.status === 'failed';
+                        if (act.status === 'pending_oversee' || isFailed) {
                           if (calibratingActionId === act.id) {
                             return renderInlineCalibrateBar(act);
                           }
 
+                          const seedPayload = act.final_payload ?? act.payload;
+                          const failedErrorText = isFailed
+                            ? getPayloadString(
+                                act.result,
+                                ['error'],
+                                'Falha ao executar ação',
+                              )
+                            : '';
                           const edits = draftEdits[act.id] || {};
                           const replyText =
                             edits.text ??
                             getPayloadString(
-                              act.payload,
+                              seedPayload,
                               ['text', 'draft_text', 'reply_text', 'message'],
                               '',
                             );
@@ -1859,13 +2059,14 @@ export function BrainInboxView({
                             edits.reaction !== undefined
                               ? edits.reaction
                               : getPayloadString(
-                                  act.payload,
+                                  seedPayload,
                                   ['reaction', 'emoji'],
-                                  pairedPendingReaction
-                                    ? getPayloadString(pairedPendingReaction.payload, [
-                                        'emoji',
-                                        'reaction',
-                                      ])
+                                  pairedPendingReaction && !isFailed
+                                    ? getPayloadString(
+                                        pairedPendingReaction.final_payload ??
+                                          pairedPendingReaction.payload,
+                                        ['emoji', 'reaction'],
+                                      )
                                     : '👀',
                                 );
 
@@ -1881,6 +2082,11 @@ export function BrainInboxView({
                               key={act.id}
                               className="flex flex-col border-b border-line-subtle bg-surface last:border-b-0"
                             >
+                              {isFailed && (
+                                <div className="border-b border-status-danger/25 bg-status-danger-soft/60 px-3.5 py-1.5 text-[11.5px] text-status-danger">
+                                  {failedErrorText}
+                                </div>
+                              )}
                               <textarea
                                 rows={3}
                                 value={replyText}
@@ -1921,10 +2127,13 @@ export function BrainInboxView({
                                     loading={busyActionId === act.id}
                                     disabled={!replyText.trim() && !currentReaction}
                                     onClick={() =>
-                                      void handleApproveAction(act, pairedPendingReaction)
+                                      void handleApproveAction(
+                                        act,
+                                        isFailed ? undefined : pairedPendingReaction,
+                                      )
                                     }
                                   >
-                                    Enviar no Slack
+                                    {isFailed ? 'Tentar novamente' : 'Enviar no Slack'}
                                   </Button>
                                 </div>
                               </div>

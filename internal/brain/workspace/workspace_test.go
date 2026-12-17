@@ -465,3 +465,75 @@ func TestPathTraversalRejected(t *testing.T) {
 		}
 	}
 }
+
+func TestPrivatePermissionsAndPreservation(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "brain-root")
+	// Pre-create loose 0755 directories to verify EnsureBootstrapped tightens them to 0700.
+	if err := os.MkdirAll(filepath.Join(base, "context"), 0o755); err != nil {
+		t.Fatalf("MkdirAll pre-existing: %v", err)
+	}
+	if err := os.Chmod(base, 0o755); err != nil {
+		t.Fatalf("Chmod base 0755: %v", err)
+	}
+	if err := os.Chmod(filepath.Join(base, "context"), 0o755); err != nil {
+		t.Fatalf("Chmod context 0755: %v", err)
+	}
+
+	mgr := workspace.NewManager(base)
+	if err := mgr.EnsureBootstrapped(); err != nil {
+		t.Fatalf("EnsureBootstrapped: %v", err)
+	}
+
+	for _, dirPath := range []string{mgr.Dir(), mgr.ContextDir(), mgr.AgentsDir(), mgr.FlowsDir()} {
+		st, err := os.Stat(dirPath)
+		if err != nil {
+			t.Fatalf("stat dir %s: %v", dirPath, err)
+		}
+		if got := st.Mode().Perm(); got != 0o700 {
+			t.Errorf("dir %s mode = %04o, want 0700", dirPath, got)
+		}
+	}
+
+	memPath := filepath.Join(mgr.ContextDir(), "learned_memory.md")
+	agentPath := filepath.Join(mgr.AgentsDir(), "planner.yaml")
+	flowPath := filepath.Join(mgr.FlowsDir(), "10-incidents.yaml")
+	for _, fp := range []string{memPath, agentPath, flowPath} {
+		st, err := os.Stat(fp)
+		if err != nil {
+			t.Fatalf("stat file %s: %v", fp, err)
+		}
+		if got := st.Mode().Perm(); got != 0o600 {
+			t.Errorf("file %s mode = %04o, want 0600", fp, got)
+		}
+	}
+
+	// AppendMarkdownBullet keeps 0600 (and tightens an overly permissive 0644 file back to 0600).
+	if err := os.Chmod(memPath, 0o644); err != nil {
+		t.Fatalf("chmod 0644: %v", err)
+	}
+	if err := mgr.AppendMarkdownBullet("learned_memory.md", "Private memory fact"); err != nil {
+		t.Fatalf("AppendMarkdownBullet: %v", err)
+	}
+	stMem, err := os.Stat(memPath)
+	if err != nil {
+		t.Fatalf("stat learned_memory.md after append: %v", err)
+	}
+	if got := stMem.Mode().Perm(); got != 0o600 {
+		t.Fatalf("learned_memory.md mode after tightening rewrite = %04o, want 0600", got)
+	}
+
+	// Stricter owner-only mode (0400) is preserved across atomic rewrites and never widened.
+	if err := os.Chmod(memPath, 0o400); err != nil {
+		t.Fatalf("chmod 0400: %v", err)
+	}
+	if err := mgr.AppendMarkdownBullet("learned_memory.md", "Second fact preserving 0400"); err != nil {
+		t.Fatalf("AppendMarkdownBullet on 0400 file: %v", err)
+	}
+	stStrict, err := os.Stat(memPath)
+	if err != nil {
+		t.Fatalf("stat learned_memory.md after strict rewrite: %v", err)
+	}
+	if got := stStrict.Mode().Perm(); got != 0o400 {
+		t.Fatalf("learned_memory.md mode after strict rewrite = %04o, want 0400", got)
+	}
+}

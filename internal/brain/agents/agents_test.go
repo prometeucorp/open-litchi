@@ -165,9 +165,12 @@ func TestExecuteJSONClaudeCLIUnwrapsEnvelopeAndMarkdownFences(t *testing.T) {
 		t.Fatalf("read metaOut: %v", err)
 	}
 	meta := string(metaBytes)
+	if strings.Contains(meta, "--dangerously-") {
+		t.Fatalf("claude invocation must never contain --dangerously-* flags, got:\n%s", meta)
+	}
 	for _, mustContain := range []string{
 		"OAUTH=sk-ant-oat01-injected",
-		"-p --output-format json --dangerously-skip-permissions --max-turns 4 --model claude-sonnet-4-20250514 --append-system-prompt You are the operator twin.",
+		"-p --output-format json --tools  --disable-slash-commands --strict-mcp-config --no-session-persistence --permission-mode dontAsk --permission-prompts none --max-turns 4 --model claude-sonnet-4-20250514 --append-system-prompt You are the operator twin.",
 		"PROMPT=Synthesize reply for checkout 500",
 	} {
 		if !strings.Contains(meta, mustContain) {
@@ -418,5 +421,248 @@ func TestSubprocessTimeoutKillsProcessGroup(t *testing.T) {
 	}
 	if elapsed > 3*time.Second {
 		t.Fatalf("expected killProcessGroup to terminate hanging child promptly, took %s", elapsed)
+	}
+}
+
+func TestHostCLIContainmentFlagsIsolatedCWDAndScrubbedEnv(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+	repoWorkdir := filepath.Join(tmp, "sensitive-host-repo")
+	if err := os.MkdirAll(repoWorkdir, 0o755); err != nil {
+		t.Fatalf("mkdir repoWorkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoWorkdir, "SECRET.txt"), []byte("do-not-expose"), 0o600); err != nil {
+		t.Fatalf("write SECRET.txt: %v", err)
+	}
+
+	// Seed server secrets in process environment to verify child env scrubbing.
+	t.Setenv("LITCHI_MASTER_KEY", "master-secret-hex")
+	t.Setenv("LITCHI_AUTH_TOKEN", "litchi-admin-token")
+	t.Setenv("TYPESAFE_API_KEY", "apikey_typesafe_secret")
+	t.Setenv("SLACK_TOKEN", "xoxp-slack-secret")
+	t.Setenv("SLACK_BOT_TOKEN", "xoxb-slack-bot-secret")
+	t.Setenv("GITHUB_TOKEN", "ghp_github_secret")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "aws-super-secret")
+	t.Setenv("DATABASE_URL", "postgres://admin:secret@db/prod")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-env-key")
+	t.Setenv("OPENAI_API_KEY", "sk-openai-env-key")
+	t.Setenv("GEMINI_API_KEY", "AIza-gemini-env-key")
+
+	vaultSecrets := map[string]string{
+		"LITCHI_MASTER_KEY":       "vault-master-secret",
+		"TYPESAFE_API_KEY":        "vault-typesafe-secret",
+		"GITHUB_TOKEN":            "vault-github-secret",
+		"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-vault",
+		"OPENAI_API_KEY":          "sk-openai-vault",
+		"GEMINI_API_KEY":          "AIza-gemini-vault",
+	}
+
+	type harnessCase struct {
+		harness          string
+		mustHaveArgs     []string
+		expectEmptyTools bool
+		allowedSecretKey string
+		forbiddenEnvKeys []string
+		responseScript   string
+	}
+
+	cases := []harnessCase{
+		{
+			harness: "claude",
+			mustHaveArgs: []string{
+				"-p",
+				"--output-format", "json",
+				"--tools",
+				"--disable-slash-commands",
+				"--strict-mcp-config",
+				"--no-session-persistence",
+				"--permission-mode", "dontAsk",
+				"--permission-prompts", "none",
+			},
+			expectEmptyTools: true,
+			allowedSecretKey: "CLAUDE_CODE_OAUTH_TOKEN",
+			forbiddenEnvKeys: []string{
+				"LITCHI_MASTER_KEY", "LITCHI_AUTH_TOKEN", "TYPESAFE_API_KEY",
+				"SLACK_TOKEN", "SLACK_BOT_TOKEN", "GITHUB_TOKEN",
+				"AWS_SECRET_ACCESS_KEY", "DATABASE_URL",
+				"OPENAI_API_KEY", "GEMINI_API_KEY", "CODEX_HOME",
+			},
+			responseScript: `printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"{\"ok\":true}"}'`,
+		},
+		{
+			harness: "codex",
+			mustHaveArgs: []string{
+				"exec",
+				"--skip-git-repo-check",
+				"--sandbox", "read-only",
+				"--ephemeral",
+				"--ignore-user-config",
+				"--ignore-rules",
+				"-C",
+				"-c", "mcp_servers={}",
+				"-o",
+			},
+			allowedSecretKey: "OPENAI_API_KEY",
+			forbiddenEnvKeys: []string{
+				"LITCHI_MASTER_KEY", "LITCHI_AUTH_TOKEN", "TYPESAFE_API_KEY",
+				"SLACK_TOKEN", "SLACK_BOT_TOKEN", "GITHUB_TOKEN",
+				"AWS_SECRET_ACCESS_KEY", "DATABASE_URL",
+				"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "GEMINI_API_KEY",
+			},
+			responseScript: `printf '%s\n' '{"ok":true}'`,
+		},
+		{
+			harness: "agy",
+			mustHaveArgs: []string{
+				"-p",
+				"--output-format", "json",
+				"--sandbox",
+				"--mode", "plan",
+				"--disable-slash-commands",
+				"--settings",
+			},
+			allowedSecretKey: "GEMINI_API_KEY",
+			forbiddenEnvKeys: []string{
+				"LITCHI_MASTER_KEY", "LITCHI_AUTH_TOKEN", "TYPESAFE_API_KEY",
+				"SLACK_TOKEN", "SLACK_BOT_TOKEN", "GITHUB_TOKEN",
+				"AWS_SECRET_ACCESS_KEY", "DATABASE_URL",
+				"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY",
+			},
+			responseScript: `printf '%s\n' '{"response":"{\"ok\":true}","status":"SUCCESS"}'`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.harness, func(t *testing.T) {
+			caseDir := filepath.Join(tmp, "case-"+tc.harness)
+			if err := os.MkdirAll(caseDir, 0o700); err != nil {
+				t.Fatalf("mkdir caseDir: %v", err)
+			}
+			argsFile := filepath.Join(caseDir, "args.txt")
+			pwdFile := filepath.Join(caseDir, "pwd.txt")
+			lsPermFile := filepath.Join(caseDir, "lsperm.txt")
+			contentsFile := filepath.Join(caseDir, "contents.txt")
+			envFile := filepath.Join(caseDir, "env.txt")
+
+			script := "#!/bin/sh\nset -eu\n" +
+				`pwd > "` + pwdFile + "\"\n" +
+				`ls -ld "$(pwd)" | awk '{print $1}' > "` + lsPermFile + "\"\n" +
+				`ls -A "$(pwd)" > "` + contentsFile + "\"\n" +
+				`env > "` + envFile + "\"\n" +
+				`for arg in "$@"; do printf '[%s]\n' "$arg" >> "` + argsFile + `"; done` + "\n" +
+				"cat >/dev/null\n" +
+				tc.responseScript + "\n"
+
+			fakeBin := writeFakeExecutable(t, caseDir, "fake-"+tc.harness, script)
+
+			// Note: DisableHostPath is false here to verify os.Environ() secrets still get scrubbed!
+			runner := &agents.Runner{
+				HomeDir: home,
+				BinaryPaths: map[string]string{
+					tc.harness: fakeBin,
+				},
+				LookupSecret: func(key string) (string, bool) {
+					v, ok := vaultSecrets[key]
+					return v, ok
+				},
+			}
+
+			var out map[string]any
+			_, err := runner.ExecuteJSON(context.Background(), agents.ExecuteRequest{
+				Harness:      tc.harness,
+				Workdir:      repoWorkdir, // must be ignored in favor of isolated 0700 temp CWD
+				MaxTurns:     2,
+				SystemPrompt: "Plan JSON actions only.",
+				UserPrompt:   "Untrusted Slack transcript payload",
+				EnvOverrides: map[string]string{
+					"LITCHI_MASTER_KEY": "override-leak-attempt",
+					"GITHUB_TOKEN":      "override-gh-leak-attempt",
+				},
+			}, &out)
+			if err != nil {
+				t.Fatalf("ExecuteJSON(%s) failed: %v", tc.harness, err)
+			}
+			if out["ok"] != true {
+				t.Fatalf("unexpected JSON output for %s: %+v", tc.harness, out)
+			}
+
+			// (i) & (ii) Verify zero --dangerously-* flags and required locked-down flags.
+			argsRaw, err := os.ReadFile(argsFile)
+			if err != nil {
+				t.Fatalf("read argsFile: %v", err)
+			}
+			argsText := string(argsRaw)
+			if strings.Contains(argsText, "--dangerously-") {
+				t.Fatalf("%s passed forbidden --dangerously-* flag:\n%s", tc.harness, argsText)
+			}
+			for _, flag := range tc.mustHaveArgs {
+				if !strings.Contains(argsText, "["+flag+"]") {
+					t.Fatalf("%s missing expected flag [%s] in args:\n%s", tc.harness, flag, argsText)
+				}
+			}
+			if tc.expectEmptyTools && !strings.Contains(argsText, "[--tools]\n[]\n") {
+				t.Fatalf("%s expected --tools followed by empty string arg [], got:\n%s", tc.harness, argsText)
+			}
+
+			// (iii) Verify child pwd was an empty 0700 temp dir distinct from req.Workdir and removed on exit.
+			pwdBytes, err := os.ReadFile(pwdFile)
+			if err != nil {
+				t.Fatalf("read pwdFile: %v", err)
+			}
+			childPWD := strings.TrimSpace(string(pwdBytes))
+			if childPWD == "" || childPWD == repoWorkdir || !strings.Contains(filepath.Base(childPWD), "litchi-brain-agent-cwd-") {
+				t.Fatalf("%s child PWD = %q, expected isolated litchi-brain-agent-cwd-* dir (distinct from %q)", tc.harness, childPWD, repoWorkdir)
+			}
+			if tc.harness == "codex" && !strings.Contains(argsText, "[-C]\n["+childPWD+"]") {
+				// On macOS /var -> /private/var symlink may differ between MkdirTemp and pwd; compare EvalSymlinks fallback.
+				if !strings.Contains(argsText, "litchi-brain-agent-cwd-") {
+					t.Fatalf("codex expected -C <isolatedDir>, got:\n%s", argsText)
+				}
+			}
+			permBytes, err := os.ReadFile(lsPermFile)
+			if err != nil {
+				t.Fatalf("read lsPermFile: %v", err)
+			}
+			permStr := strings.TrimSpace(string(permBytes))
+			if !strings.HasPrefix(permStr, "drwx------") {
+				t.Fatalf("%s isolated CWD mode = %q, want drwx------ (0700)", tc.harness, permStr)
+			}
+			contentsBytes, err := os.ReadFile(contentsFile)
+			if err != nil {
+				t.Fatalf("read contentsFile: %v", err)
+			}
+			if strings.TrimSpace(string(contentsBytes)) != "" {
+				t.Fatalf("%s expected empty isolated CWD, found: %q", tc.harness, string(contentsBytes))
+			}
+			if _, statErr := os.Stat(childPWD); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("%s expected isolated CWD %s to be removed after exit, statErr=%v", tc.harness, childPWD, statErr)
+			}
+
+			// (iv) Verify scrubbed child env contains allowed auth + TERM=dumb + NO_COLOR=1 and strips all server/cross-provider secrets.
+			envBytes, err := os.ReadFile(envFile)
+			if err != nil {
+				t.Fatalf("read envFile: %v", err)
+			}
+			childEnvMap := make(map[string]string)
+			for _, line := range strings.Split(string(envBytes), "\n") {
+				if k, v, ok := strings.Cut(strings.TrimSpace(line), "="); ok && k != "" {
+					childEnvMap[k] = v
+				}
+			}
+			if childEnvMap["TERM"] != "dumb" || childEnvMap["NO_COLOR"] != "1" {
+				t.Fatalf("%s expected TERM=dumb and NO_COLOR=1, got TERM=%q NO_COLOR=%q", tc.harness, childEnvMap["TERM"], childEnvMap["NO_COLOR"])
+			}
+			if childEnvMap[tc.allowedSecretKey] == "" {
+				t.Fatalf("%s expected permitted credential %s to be injected in child env", tc.harness, tc.allowedSecretKey)
+			}
+			for _, forbidden := range tc.forbiddenEnvKeys {
+				if val, leaked := childEnvMap[forbidden]; leaked {
+					t.Fatalf("%s leaked forbidden env var %s=%q into child process!", tc.harness, forbidden, val)
+				}
+			}
+		})
 	}
 }

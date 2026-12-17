@@ -393,6 +393,18 @@ func (s *Store) UpsertThreadWithMessages(ctx context.Context, in UpsertThreadInp
 					if _, dMsgErr := tx.ExecContext(ctx, `DELETE FROM brain_slack_messages WHERE thread_id = ?`, sec.id); dMsgErr != nil {
 						return dMsgErr
 					}
+					if _, uActErr := tx.ExecContext(ctx, `UPDATE brain_action_items SET thread_id = ? WHERE thread_id = ?`, primary.id, sec.id); uActErr != nil {
+						return uActErr
+					}
+					if _, uRunErr := tx.ExecContext(ctx, `UPDATE brain_flow_runs SET thread_id = ? WHERE thread_id = ?`, primary.id, sec.id); uRunErr != nil {
+						return uRunErr
+					}
+					if _, uWsErr := tx.ExecContext(ctx, `UPDATE OR IGNORE brain_thread_workspaces SET thread_id = ? WHERE thread_id = ?`, primary.id, sec.id); uWsErr != nil {
+						return uWsErr
+					}
+					if _, dWsErr := tx.ExecContext(ctx, `DELETE FROM brain_thread_workspaces WHERE thread_id = ?`, sec.id); dWsErr != nil {
+						return dWsErr
+					}
 					if _, dThrErr := tx.ExecContext(ctx, `DELETE FROM brain_slack_threads WHERE id = ?`, sec.id); dThrErr != nil {
 						return dThrErr
 					}
@@ -927,6 +939,8 @@ func (s *Store) ListThreadsCursor(ctx context.Context, f ThreadFilter) (ThreadPa
 		clauses = append(clauses, "channel_kind IN ('public_channel', 'private_channel')")
 	case "mention", "mentions":
 		clauses = append(clauses, "(mentions_self = 1 OR capture_reason = 'mention')")
+	case "oversee":
+		clauses = append(clauses, "EXISTS (SELECT 1 FROM brain_action_items ai WHERE ai.thread_id = brain_slack_threads.id AND ai.status IN ('pending_oversee', 'failed'))")
 	}
 	if f.UnreadOnly {
 		clauses = append(clauses, "unread_count > 0")
@@ -1069,12 +1083,29 @@ func (s *Store) MarkAllThreadsRead(ctx context.Context, profile string) error {
 
 func (s *Store) ClearThreads(ctx context.Context, profile string) error {
 	profile = strings.TrimSpace(profile)
-	return s.base.WithWriteLock(func() error {
+	return s.base.WithWriteTx(ctx, func(tx *sql.Tx) error {
 		if profile != "" && profile != "all" {
-			_, err := s.base.DB().ExecContext(ctx, `DELETE FROM brain_slack_threads WHERE profile = ?`, profile)
+			if _, err := tx.ExecContext(ctx, `DELETE FROM brain_action_items WHERE thread_id IN (SELECT id FROM brain_slack_threads WHERE profile = ?)`, profile); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM brain_thread_workspaces WHERE thread_id IN (SELECT id FROM brain_slack_threads WHERE profile = ?)`, profile); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM brain_slack_threads WHERE profile = ?`, profile); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM brain_action_items WHERE thread_id != '' AND NOT EXISTS (SELECT 1 FROM brain_slack_threads t WHERE t.id = brain_action_items.thread_id)`); err != nil {
+				return err
+			}
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM brain_action_items WHERE thread_id != ''`); err != nil {
 			return err
 		}
-		_, err := s.base.DB().ExecContext(ctx, `DELETE FROM brain_slack_threads`)
+		if _, err := tx.ExecContext(ctx, `DELETE FROM brain_thread_workspaces WHERE thread_id != ''`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM brain_slack_threads`)
 		return err
 	})
 }

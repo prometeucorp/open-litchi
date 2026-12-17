@@ -598,12 +598,14 @@ export const brainApi = {
   clearThreads: (profile?: string) => {
     const suffix =
       profile && profile !== 'all' ? `?profile=${encodeURIComponent(profile)}` : '';
-    return request<{ ok: boolean; profile?: string; unread_total: number }>(
-      `/api/v1/brain/threads${suffix}`,
-      {
-        method: 'DELETE',
-      },
-    );
+    return request<{
+      ok: boolean;
+      profile?: string;
+      unread_total: number;
+      pending_oversee_total?: number;
+    }>(`/api/v1/brain/threads${suffix}`, {
+      method: 'DELETE',
+    });
   },
 };
 

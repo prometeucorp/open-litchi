@@ -766,23 +766,14 @@ func (m *Module) handleListThreads(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	rawKind := strings.TrimSpace(q.Get("kind"))
-	overseeOnly := strings.EqualFold(rawKind, "oversee")
-	storeKind := rawKind
-	queryLimit := limit
-	if overseeOnly {
-		storeKind = ""
-		if queryLimit < 250 {
-			queryLimit = 250
-		}
-	}
 
 	pageRes, err := m.store.ListThreadsCursor(r.Context(), brainstore.ThreadFilter{
 		Profile:    q.Get("profile"),
-		Kind:       storeKind,
+		Kind:       rawKind,
 		UnreadOnly: q.Get("unread_only") == "true" || strings.EqualFold(rawKind, "unread"),
 		Query:      q.Get("q"),
 		Cursor:     q.Get("cursor"),
-		Limit:      queryLimit,
+		Limit:      limit,
 		Offset:     offset,
 	})
 	if errors.Is(err, brainstore.ErrInvalidCursor) {
@@ -797,18 +788,6 @@ func (m *Module) handleListThreads(w http.ResponseWriter, r *http.Request) {
 	views := m.enrichThreads(r.Context(), pageRes.Threads)
 	hasMore := pageRes.HasMore
 	nextCursor := pageRes.NextCursor
-	if overseeOnly {
-		filtered := make([]ThreadView, 0, len(views))
-		for _, tv := range views {
-			if tv.PendingOverseeCount > 0 {
-				filtered = append(filtered, tv)
-				if len(filtered) >= limit {
-					break
-				}
-			}
-		}
-		views = filtered
-	}
 
 	unread, _ := m.store.TotalUnreadCount(r.Context())
 	pendingOversee, _ := m.store.PendingOverseeCount(r.Context())
@@ -926,9 +905,10 @@ func (m *Module) handleClearThreads(w http.ResponseWriter, r *http.Request) {
 		PendingOverseeTotal: &pending,
 	})
 	hub.WriteJSON(w, http.StatusOK, map[string]any{
-		"ok":           true,
-		"profile":      profile,
-		"unread_total": unread,
+		"ok":                    true,
+		"profile":               profile,
+		"unread_total":          unread,
+		"pending_oversee_total": pending,
 	})
 }
 

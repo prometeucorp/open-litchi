@@ -30,13 +30,15 @@ type EngineConfig struct {
 
 // Engine executes circuit DAGs in dry-run or live mode and dispatches approved effectors.
 type Engine struct {
-	workspace    *workspace.Manager
-	store        *brainstore.Store
-	jevClient    *jev.Client
-	agentRunner  *agents.Runner
-	slackClient  *brainslack.Client
-	bridge       WorkspaceBridge
-	lookupSecret func(ctx context.Context, key string) (string, bool)
+	workspace     *workspace.Manager
+	store         *brainstore.Store
+	jevClient     *jev.Client
+	agentRunner   *agents.Runner
+	slackClient   *brainslack.Client
+	bridge        WorkspaceBridge
+	lookupSecret  func(ctx context.Context, key string) (string, bool)
+	threadWSMu    sync.Mutex
+	threadWSLocks map[string]*sync.Mutex
 }
 
 // NewEngine constructs a Brain Circuit Engine.
@@ -56,13 +58,14 @@ func NewEngine(cfg EngineConfig) *Engine {
 		runner = agents.NewRunner(syncLookup)
 	}
 	return &Engine{
-		workspace:    cfg.Workspace,
-		store:        cfg.Store,
-		jevClient:    jevCli,
-		agentRunner:  runner,
-		slackClient:  cfg.SlackClient,
-		bridge:       cfg.WorkspaceBridge,
-		lookupSecret: cfg.LookupSecret,
+		workspace:     cfg.Workspace,
+		store:         cfg.Store,
+		jevClient:     jevCli,
+		agentRunner:   runner,
+		slackClient:   cfg.SlackClient,
+		bridge:        cfg.WorkspaceBridge,
+		lookupSecret:  cfg.LookupSecret,
+		threadWSLocks: make(map[string]*sync.Mutex),
 	}
 }
 
@@ -139,11 +142,14 @@ func (e *Engine) ExecuteFlow(ctx context.Context, in RunInput) (*RunResult, erro
 	draftsByNode := make(map[string][]ProposedDraft)
 	draftNodeOrder := make([]string, 0)
 	outboxes := make(map[string]outboxRule)
+	hasAnyTriggerNode := false
 	hasAnyOutboxNode := false
 	for _, n := range in.Flow.Nodes {
+		if n.Type == workspace.NodeTypeTrigger {
+			hasAnyTriggerNode = true
+		}
 		if n.Type == workspace.NodeTypeOutbox {
 			hasAnyOutboxNode = true
-			break
 		}
 	}
 
@@ -159,6 +165,27 @@ func (e *Engine) ExecuteFlow(ctx context.Context, in RunInput) (*RunResult, erro
 
 		execOne := func(idx int, node workspace.NodeSpec) {
 			incomingEdges := plan.Incoming[node.ID]
+			if len(incomingEdges) == 0 && hasAnyTriggerNode && node.Type != workspace.NodeTypeTrigger {
+				outcomes[idx] = waveNodeOutcome{
+					nodeID: node.ID,
+					status: brainstore.NodeStatusInhibited,
+					trace: brainstore.NodeTrace{
+						NodeID:     node.ID,
+						NodeType:   node.Type,
+						Label:      firstNonEmpty(node.Label, node.ID),
+						Status:     brainstore.NodeStatusInhibited,
+						DurationMs: 0,
+						Summary:    "Disconnected from trigger",
+						Input: map[string]any{
+							"blocked_by_nodes": []string{"trigger"},
+						},
+						Output: map[string]any{
+							"status": brainstore.NodeStatusInhibited,
+						},
+					},
+				}
+				return
+			}
 			if len(incomingEdges) > 0 {
 				upstreamActivated := false
 				blockedBy := make([]string, 0, len(incomingEdges))
@@ -254,10 +281,10 @@ func (e *Engine) ExecuteFlow(ctx context.Context, in RunInput) (*RunResult, erro
 			continue
 		}
 		var matchedOutbox *outboxRule
-		if hasAnyOutboxNode && len(plan.Outgoing[srcID]) > 0 {
+		if hasAnyOutboxNode {
 			matchedOutbox = findActivatedOutbox(srcID, plan, nodeStatus, outboxes)
 			if matchedOutbox == nil {
-				// Blocked before reaching an activated outbox.
+				// Disconnected from outbox or blocked before reaching an activated outbox.
 				continue
 			}
 		}
@@ -702,9 +729,14 @@ func (e *Engine) executeSingleNode(
 			}
 		}
 
+		cfgProvider := strings.ToLower(cfgString(node.Config, "provider", jev.ProviderJev))
 		res := e.runClassifier(ctx, node, in, mode, state, isDM, qInputs)
 		dur := time.Since(nodeStart).Milliseconds()
+		clsFallbackOnly := res.Provider == jev.ProviderHeuristic && cfgProvider == jev.ProviderAgentFallback
 		summary := fmt.Sprintf("%s (%s) · conf %.2f", res.Provider, res.Model, res.Confidence)
+		if clsFallbackOnly && mode == brainstore.FlowRunModeDryRun && !in.RunAgents {
+			summary += " (saved agent skipped in fast dry-run; enable run_agents to test)"
+		}
 		return waveNodeOutcome{
 			nodeID:  node.ID,
 			status:  brainstore.NodeStatusActivated,
@@ -721,6 +753,7 @@ func (e *Engine) executeSingleNode(
 				Output: map[string]any{
 					"provider":      res.Provider,
 					"model":         res.Model,
+					"fallback_only": clsFallbackOnly,
 					"confidence":    res.Confidence,
 					"probabilities": res.Probabilities,
 					"input_tokens":  res.InputTokens,
@@ -763,6 +796,7 @@ func (e *Engine) executeSingleNode(
 
 	case workspace.NodeTypeAgent:
 		agentID := cfgString(node.Config, "agent_id", "slack-twin")
+		outputMode := normalizeAgentOutputMode(cfgString(node.Config, "output_mode", "structured_actions"))
 		extraFiles := cfgStringSlice(node.Config, "extra_context_files")
 		if extraFiles == nil {
 			extraFiles = []string{}
@@ -770,13 +804,14 @@ func (e *Engine) executeSingleNode(
 		transcript := formatThreadTranscript(in.Thread, in.Messages, maxMessagesSnap)
 
 		var drafts []ProposedDraft
+		hasParsedAgentOutput := false
 		providerUsed := "heuristic_fallback"
 		allowAgents := mode != brainstore.FlowRunModeDryRun || in.RunAgents
 
 		if allowAgents && e.agentRunner != nil && e.workspace != nil && agentID != "" {
 			if agentSpec, err := e.workspace.GetAgent(agentID); err == nil && agentSpec != nil {
 				sysPrompt := buildSystemPromptWithAgentDocs(e.workspace, *agentSpec, extraFiles)
-				userPrompt := buildAgentSynthesisPrompt(contextSnap, transcript, signalsSnap, in.Thread)
+				userPrompt := buildAgentSynthesisPrompt(contextSnap, transcript, signalsSnap, in.Thread, outputMode)
 				rawJSON, execErr := e.agentRunner.ExecuteJSON(ctx, agents.ExecuteRequest{
 					Harness:      agentSpec.Harness,
 					Model:        agentSpec.Model,
@@ -787,21 +822,27 @@ func (e *Engine) executeSingleNode(
 					UserPrompt:   userPrompt,
 				}, nil)
 				if execErr == nil {
-					if parsed, pErr := parseSynthesizedActions(node.ID, rawJSON, signalsSnap, in.Thread, in.Messages); pErr == nil && len(parsed) > 0 {
+					if parsed, pErr := parseSynthesizedActions(node.ID, rawJSON, signalsSnap, in.Thread, in.Messages, outputMode); pErr == nil && (len(parsed) > 0 || outputMode == "reply_only") {
 						drafts = parsed
+						hasParsedAgentOutput = true
 						providerUsed = agentSpec.ID + ":" + agents.NormalizeHarness(agentSpec.Harness)
 					}
 				}
 			}
 		}
 
-		if len(drafts) == 0 {
-			drafts = fallbackSynthesizeActions(node.ID, signalsSnap, in.Thread, in.Messages)
+		if !hasParsedAgentOutput && len(drafts) == 0 {
+			drafts = fallbackSynthesizeActions(node.ID, signalsSnap, in.Thread, in.Messages, outputMode)
 		}
 
 		kinds := make([]string, 0, len(drafts))
 		for _, d := range drafts {
 			kinds = append(kinds, d.Kind)
+		}
+		isFallbackOnly := providerUsed == "heuristic_fallback"
+		summary := fmt.Sprintf("Synthesized %d action(s) [%s] via %s", len(drafts), strings.Join(kinds, ", "), providerUsed)
+		if mode == brainstore.FlowRunModeDryRun && !in.RunAgents {
+			summary += " (saved agent skipped in fast dry-run; enable run_agents to test)"
 		}
 		dur := time.Since(nodeStart).Milliseconds()
 		return waveNodeOutcome{
@@ -814,19 +855,22 @@ func (e *Engine) executeSingleNode(
 				Label:      label,
 				Status:     brainstore.NodeStatusActivated,
 				DurationMs: dur,
-				Summary:    fmt.Sprintf("Synthesized %d action(s) [%s] via %s", len(drafts), strings.Join(kinds, ", "), providerUsed),
+				Summary:    summary,
 				Input: map[string]any{
 					"agent_id":            agentID,
+					"output_mode":         outputMode,
 					"extra_context_files": extraFiles,
 					"signals":             cloneAnyMap(signalsSnap),
 					"transcript":          transcript,
 				},
 				Output: map[string]any{
-					"agent_id":    agentID,
-					"provider":    providerUsed,
-					"draft_count": len(drafts),
-					"kinds":       kinds,
-					"drafts":      serializeDraftsForTrace(drafts),
+					"agent_id":      agentID,
+					"output_mode":   outputMode,
+					"provider":      providerUsed,
+					"fallback_only": isFallbackOnly,
+					"draft_count":   len(drafts),
+					"kinds":         kinds,
+					"drafts":        serializeDraftsForTrace(drafts),
 				},
 			},
 		}
@@ -881,6 +925,11 @@ func (e *Engine) executeSingleNode(
 				},
 			}
 		}
+		isFallbackOnly := providerUsed == "heuristic_planner" || providerUsed == "heuristic_fallback" || providerUsed == "fallback_after_error"
+		wsSummary := fmt.Sprintf("Workspace %v (%v) via %s", draft.Payload["project_slug"], draft.Payload["run_mode"], providerUsed)
+		if mode == brainstore.FlowRunModeDryRun && !in.RunAgents {
+			wsSummary += " (saved agent skipped in fast dry-run; enable run_agents to test)"
+		}
 		return waveNodeOutcome{
 			nodeID: node.ID,
 			status: brainstore.NodeStatusActivated,
@@ -891,10 +940,11 @@ func (e *Engine) executeSingleNode(
 				Label:      label,
 				Status:     brainstore.NodeStatusActivated,
 				DurationMs: dur,
-				Summary:    fmt.Sprintf("Workspace %v (%v) via %s", draft.Payload["project_slug"], draft.Payload["run_mode"], providerUsed),
+				Summary:    wsSummary,
 				Input:      wsInput,
 				Output: map[string]any{
 					"provider":               providerUsed,
+					"fallback_only":          isFallbackOnly,
 					"project_slug":           draft.Payload["project_slug"],
 					"run_mode":               draft.Payload["run_mode"],
 					"cli_adapter":            draft.Payload["cli_adapter"],
@@ -1031,6 +1081,9 @@ func (e *Engine) ExecuteActionItem(
 	editedPayload map[string]any,
 ) (*brainstore.ActionItem, *brainstore.ThreadWorkspace, error) {
 	finalPayload := cloneAnyMap(item.Payload)
+	for k, v := range item.FinalPayload {
+		finalPayload[k] = v
+	}
 	for k, v := range editedPayload {
 		finalPayload[k] = v
 	}
@@ -1214,59 +1267,64 @@ func (e *Engine) ExecuteActionItem(
 			execErr = errors.New("workspace bridge is not configured")
 			break
 		}
-		reuse := cfgBool(finalPayload, "reuse_thread_workspace", true)
-		existingEnvID := cfgString(finalPayload, "existing_environment_id", "")
-		existingRunID := cfgString(finalPayload, "existing_run_id", "")
-		if e.store != nil && strings.TrimSpace(item.ThreadID) != "" {
-			if ws, gErr := e.store.GetThreadWorkspace(ctx, item.ThreadID); gErr == nil && ws != nil {
-				if existingEnvID == "" {
-					existingEnvID = ws.EnvironmentID
-				}
-				if existingRunID == "" {
-					existingRunID = ws.LastRunID
+		func() {
+			unlockWS := e.lockThreadWorkspace(item.ThreadID)
+			defer unlockWS()
+
+			reuse := cfgBool(finalPayload, "reuse_thread_workspace", true)
+			existingEnvID := cfgString(finalPayload, "existing_environment_id", "")
+			existingRunID := cfgString(finalPayload, "existing_run_id", "")
+			if e.store != nil && strings.TrimSpace(item.ThreadID) != "" {
+				if ws, gErr := e.store.GetThreadWorkspace(ctx, item.ThreadID); gErr == nil && ws != nil {
+					if existingEnvID == "" {
+						existingEnvID = ws.EnvironmentID
+					}
+					if existingRunID == "" {
+						existingRunID = ws.LastRunID
+					}
 				}
 			}
-		}
 
-		launchRes, err := e.bridge.LaunchWorkspace(ctx, WorkspaceLaunchInput{
-			ThreadID:              item.ThreadID,
-			ProjectSlug:           cfgString(finalPayload, "project_slug", "auto"),
-			Title:                 firstNonEmpty(cfgString(finalPayload, "title", ""), item.Title),
-			Prompt:                firstNonEmpty(cfgString(finalPayload, "prompt", ""), cfgString(finalPayload, "prompt_text", "")),
-			CLIAdapter:            firstNonEmpty(cfgString(finalPayload, "cli_adapter", ""), cfgString(finalPayload, "cli_harness", ""), "claude"),
-			RunMode:               cfgString(finalPayload, "run_mode", "agent_run"),
-			ExistingEnvironmentID: existingEnvID,
-			ExistingRunID:         existingRunID,
-			ReuseWorkspace:        reuse,
-		})
-		if err != nil {
-			execErr = err
-			break
-		}
-
-		if e.store != nil && strings.TrimSpace(item.ThreadID) != "" && launchRes.EnvironmentID != "" {
-			ws, uErr := e.store.UpsertThreadWorkspace(ctx, brainstore.ThreadWorkspace{
-				ThreadID:      item.ThreadID,
-				ProjectID:     launchRes.ProjectID,
-				ProjectSlug:   launchRes.ProjectSlug,
-				EnvironmentID: launchRes.EnvironmentID,
-				LastRunID:     launchRes.RunID,
+			launchRes, err := e.bridge.LaunchWorkspace(ctx, WorkspaceLaunchInput{
+				ThreadID:              item.ThreadID,
+				ProjectSlug:           cfgString(finalPayload, "project_slug", "auto"),
+				Title:                 firstNonEmpty(cfgString(finalPayload, "title", ""), item.Title),
+				Prompt:                firstNonEmpty(cfgString(finalPayload, "prompt", ""), cfgString(finalPayload, "prompt_text", "")),
+				CLIAdapter:            firstNonEmpty(cfgString(finalPayload, "cli_adapter", ""), cfgString(finalPayload, "cli_harness", ""), "claude"),
+				RunMode:               cfgString(finalPayload, "run_mode", "agent_run"),
+				ExistingEnvironmentID: existingEnvID,
+				ExistingRunID:         existingRunID,
+				ReuseWorkspace:        reuse,
 			})
-			if uErr != nil {
-				execErr = uErr
-				break
+			if err != nil {
+				execErr = err
+				return
 			}
-			updatedWS = ws
-		}
 
-		result = map[string]any{
-			"project_id":     launchRes.ProjectID,
-			"project_slug":   launchRes.ProjectSlug,
-			"environment_id": launchRes.EnvironmentID,
-			"run_id":         launchRes.RunID,
-			"reused":         launchRes.Reused,
-			"mode":           launchRes.Mode,
-		}
+			if e.store != nil && strings.TrimSpace(item.ThreadID) != "" && launchRes.EnvironmentID != "" {
+				ws, uErr := e.store.UpsertThreadWorkspace(ctx, brainstore.ThreadWorkspace{
+					ThreadID:      item.ThreadID,
+					ProjectID:     launchRes.ProjectID,
+					ProjectSlug:   launchRes.ProjectSlug,
+					EnvironmentID: launchRes.EnvironmentID,
+					LastRunID:     launchRes.RunID,
+				})
+				if uErr != nil {
+					execErr = uErr
+					return
+				}
+				updatedWS = ws
+			}
+
+			result = map[string]any{
+				"project_id":     launchRes.ProjectID,
+				"project_slug":   launchRes.ProjectSlug,
+				"environment_id": launchRes.EnvironmentID,
+				"run_id":         launchRes.RunID,
+				"reused":         launchRes.Reused,
+				"mode":           launchRes.Mode,
+			}
+		}()
 
 	case brainstore.ActionKindFollowupWatch:
 		due := time.Now().UTC().Add(24 * time.Hour)
@@ -1513,4 +1571,23 @@ func serializeDraftsForTrace(drafts []ProposedDraft) []map[string]any {
 		out = append(out, serializeDraftForTrace(d))
 	}
 	return out
+}
+
+func (e *Engine) lockThreadWorkspace(threadID string) func() {
+	key := strings.TrimSpace(threadID)
+	if key == "" || e == nil {
+		return func() {}
+	}
+	e.threadWSMu.Lock()
+	if e.threadWSLocks == nil {
+		e.threadWSLocks = make(map[string]*sync.Mutex)
+	}
+	lk, ok := e.threadWSLocks[key]
+	if !ok {
+		lk = &sync.Mutex{}
+		e.threadWSLocks[key] = lk
+	}
+	e.threadWSMu.Unlock()
+	lk.Lock()
+	return lk.Unlock
 }

@@ -59,9 +59,19 @@ func (m *Manager) EnsureBootstrapped() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if err := os.MkdirAll(m.dir, 0o700); err != nil {
+		return fmt.Errorf("create brain workspace root %s: %w", m.dir, err)
+	}
+	if err := os.Chmod(m.dir, 0o700); err != nil {
+		return fmt.Errorf("chmod brain workspace root %s: %w", m.dir, err)
+	}
+
 	for _, sub := range []string{m.ContextDir(), m.AgentsDir(), m.FlowsDir()} {
-		if err := os.MkdirAll(sub, 0o755); err != nil {
+		if err := os.MkdirAll(sub, 0o700); err != nil {
 			return fmt.Errorf("create brain workspace dir %s: %w", sub, err)
+		}
+		if err := os.Chmod(sub, 0o700); err != nil {
+			return fmt.Errorf("chmod brain workspace dir %s: %w", sub, err)
 		}
 	}
 
@@ -850,9 +860,17 @@ func safeJoin(baseDir, cleanChild string) (string, error) {
 
 func writeFileAtomic(destPath string, data []byte) error {
 	parent := filepath.Dir(destPath)
-	if err := os.MkdirAll(parent, 0o755); err != nil {
+	if err := os.MkdirAll(parent, 0o700); err != nil {
 		return fmt.Errorf("mkdir %s: %w", parent, err)
 	}
+
+	targetMode := os.FileMode(0o600)
+	if st, err := os.Stat(destPath); err == nil && st.Mode().IsRegular() {
+		if masked := st.Mode().Perm() & 0o600; masked != 0 {
+			targetMode = masked
+		}
+	}
+
 	tmp, err := os.CreateTemp(parent, ".tmp-brain-*")
 	if err != nil {
 		return fmt.Errorf("create temp file in %s: %w", parent, err)
@@ -869,7 +887,7 @@ func writeFileAtomic(destPath string, data []byte) error {
 		_ = tmp.Close()
 		return fmt.Errorf("write temp file %s: %w", tmpName, err)
 	}
-	if err := tmp.Chmod(0o644); err != nil {
+	if err := tmp.Chmod(targetMode); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("chmod temp file %s: %w", tmpName, err)
 	}

@@ -23,6 +23,7 @@ export type FeedKindFilter =
 export type BrainThreadStatus =
   | ''
   | 'pending_oversee'
+  | 'failed'
   | 'active_workspace'
   | 'watching'
   | 'resolved'
@@ -190,6 +191,7 @@ export interface IncomingThread {
   cursor?: string;
   hydrated_at?: string;
   pending_oversee_count?: number;
+  failed_action_count?: number;
   brain_status?: BrainThreadStatus;
   linked_environment_id?: string;
   linked_project_slug?: string;

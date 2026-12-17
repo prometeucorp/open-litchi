@@ -11,6 +11,7 @@ import (
 type ThreadView struct {
 	brainstore.IncomingThread
 	PendingOverseeCount int    `json:"pending_oversee_count"`
+	FailedActionCount   int    `json:"failed_action_count,omitempty"`
 	BrainStatus         string `json:"brain_status"`
 	LinkedEnvironmentID string `json:"linked_environment_id,omitempty"`
 	LinkedProjectSlug   string `json:"linked_project_slug,omitempty"`

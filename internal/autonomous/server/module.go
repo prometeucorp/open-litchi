@@ -54,6 +54,9 @@ type Module struct {
 	priorMu     sync.Mutex
 	priorLeases map[string]priorLeaseOwner
 	runOpts     map[string]runRuntimeOpts
+
+	followupMu            sync.Mutex
+	provisioningFollowups map[string][]string
 }
 
 // Attach wires the Layer 2 Autonomous Server onto h.
@@ -74,12 +77,13 @@ func Attach(h *hub.Hub, cfg Config) (*Module, error) {
 	}
 
 	m := &Module{
-		hub:         h,
-		cfg:         cfg,
-		store:       as,
-		broker:      NewRunBroker(),
-		priorLeases: make(map[string]priorLeaseOwner),
-		runOpts:     make(map[string]runRuntimeOpts),
+		hub:                   h,
+		cfg:                   cfg,
+		store:                 as,
+		broker:                NewRunBroker(),
+		priorLeases:           make(map[string]priorLeaseOwner),
+		runOpts:               make(map[string]runRuntimeOpts),
+		provisioningFollowups: make(map[string][]string),
 	}
 	m.notifier = NewNotifier(m)
 	m.llmProxy = NewLLMProxy(m, cfg.AnthropicUpstream, cfg.OpenAIUpstream, cfg.GeminiUpstream)
@@ -205,6 +209,7 @@ func (m *Module) cleanupRunsOnEnvTeardown(ctx context.Context, env *l1store.Envi
 		cancel()
 	}
 
+	m.clearProvisioningFollowups(run.ID)
 	m.llmProxy.RevokeRun(run.ID)
 	_ = m.store.UpdateRunTakeover(ctx, run.ID, false)
 	_ = m.store.UpdateRunState(ctx, run.ID, autoproto.RunStateCancelled, "")

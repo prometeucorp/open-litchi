@@ -417,6 +417,26 @@ type TestSourceMode = 'message' | 'slack';
 type CanvasViewMode = 'editor' | 'executions';
 type InspectorDataTab = 'visual' | 'json';
 
+function isFallbackAgentTrace(tr: NodeTrace | undefined): boolean {
+  if (!tr || tr.status !== 'activated') return false;
+  if (tr.node_type === 'classifier') {
+    return tr.output?.fallback_only === true;
+  }
+  if (tr.node_type !== 'agent' && tr.node_type !== 'litchi_workspace') return false;
+  const prov = tr.output?.provider;
+  return (
+    tr.output?.fallback_only === true ||
+    prov === 'heuristic_fallback' ||
+    prov === 'heuristic_planner' ||
+    prov === 'fallback_after_error'
+  );
+}
+
+function formatActivatedTraceBadge(tr: NodeTrace | undefined): string {
+  const ms = tr?.duration_ms ?? 0;
+  return isFallbackAgentTrace(tr) ? `Fallback · ${ms}ms` : `${ms}ms`;
+}
+
 function computeRunVisuals(
   flow: FlowSpec,
   run: FlowRun,
@@ -440,7 +460,7 @@ function computeRunVisuals(
     const isErr = tr?.status === 'error';
     nodes[n.id] = {
       status: isErr ? 'error' : isFired ? 'activated' : 'inhibited',
-      badge: isErr ? 'Erro' : isFired ? `${tr?.duration_ms ?? 0}ms` : 'Inibido',
+      badge: isErr ? 'Erro' : isFired ? formatActivatedTraceBadge(tr) : 'Inibido',
     };
   }
 
@@ -620,6 +640,7 @@ export function BrainCircuitsView({
   const [customMentionsSelf, setCustomMentionsSelf] = useState(false);
   const [customMessageText, setCustomMessageText] = useState(DEFAULT_SAMPLE_MESSAGE);
   const [selectedSlackTarget, setSelectedSlackTarget] = useState<string>('');
+  const [runSavedAgents, setRunSavedAgents] = useState(false);
 
   const [simulating, setSimulating] = useState(false);
   const [lastSimRun, setLastSimRun] = useState<FlowRun | null>(null);
@@ -1497,12 +1518,14 @@ export function BrainCircuitsView({
       flowOverride?: FlowSpec;
       modeOverride?: TestSourceMode;
       slackTargetOverride?: string;
+      runAgentsOverride?: boolean;
     }) => {
       const flow = opts?.flowOverride ?? openFlowRef.current;
       if (!flow) return;
 
       const effectiveMode = opts?.modeOverride ?? testMode;
       const effectiveSlackTarget = opts?.slackTargetOverride ?? selectedSlackTarget;
+      const effectiveRunAgents = opts?.runAgentsOverride ?? runSavedAgents;
 
       let threadId: string | undefined;
       let calibrationCaseId: string | undefined;
@@ -1536,6 +1559,7 @@ export function BrainCircuitsView({
           thread_id: threadId,
           calibration_case_id: calibrationCaseId,
           test_input: testInput,
+          run_agents: effectiveRunAgents,
         });
 
         setLastSimRun(res.run);
@@ -1568,7 +1592,7 @@ export function BrainCircuitsView({
                   badge: isErr
                     ? 'Erro'
                     : isFired
-                      ? `${tr?.duration_ms ?? 0}ms`
+                      ? formatActivatedTraceBadge(tr)
                       : 'Inibido',
                 };
               }
@@ -1625,6 +1649,7 @@ export function BrainCircuitsView({
     [
       testMode,
       selectedSlackTarget,
+      runSavedAgents,
       customMessageText,
       customChannelName,
       customChannelKind,
@@ -1898,9 +1923,16 @@ export function BrainCircuitsView({
   const simTraces = lastSimRun?.node_traces || [];
   const totalSimNodes = simTraces.length || openFlow.nodes.length;
   const firedSimCount = simTraces.filter((t) => t.status === 'activated').length;
+  const hasFallbackInRun = simTraces.some((t) => isFallbackAgentTrace(t));
   const editingNodeTrace = editingNode
     ? simTraces.find((t) => t.node_id === editingNode.id)
     : undefined;
+  const showSaidaFallbackBadge = Boolean(
+    editingNode &&
+      (isFallbackAgentTrace(editingNodeTrace) ||
+        editingNodeTrace?.output?.fallback_only === true ||
+        (editingNode.type === 'outbox' && hasFallbackInRun)),
+  );
 
   return (
     <div className="flex h-full flex-1 flex-col overflow-hidden bg-canvas text-ink">
@@ -2714,7 +2746,32 @@ export function BrainCircuitsView({
                     className="w-full resize-none overscroll-contain rounded-lg border border-line bg-canvas p-2.5 text-[12.5px] leading-relaxed text-ink outline-none focus:border-accent"
                   />
 
-                  <div className="flex justify-end">
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={runSavedAgents}
+                      onClick={() => setRunSavedAgents((v) => !v)}
+                      className="inline-flex items-center gap-2 text-[11.5px] text-ink-secondary transition-colors hover:text-ink cursor-pointer select-none"
+                    >
+                      <span
+                        className={`relative h-4 w-7 shrink-0 rounded-full border transition-colors ${
+                          runSavedAgents
+                            ? 'border-accent bg-accent'
+                            : 'border-line-strong bg-elevated'
+                        }`}
+                      >
+                        <span
+                          className={`absolute top-[2px] left-[2px] h-2.5 w-2.5 rounded-full transition-transform ${
+                            runSavedAgents
+                              ? 'translate-x-3 bg-white'
+                              : 'translate-x-0 bg-ink-secondary'
+                          }`}
+                        />
+                      </span>
+                      <span>Executar agentes salvos</span>
+                    </button>
+
                     <Button
                       variant="primary"
                       size="xs"
@@ -2796,7 +2853,32 @@ export function BrainCircuitsView({
                         })}
                       </div>
 
-                      <div className="flex justify-end">
+                      <div className="flex items-center justify-between gap-2 pt-0.5">
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={runSavedAgents}
+                          onClick={() => setRunSavedAgents((v) => !v)}
+                          className="inline-flex items-center gap-2 text-[11.5px] text-ink-secondary transition-colors hover:text-ink cursor-pointer select-none"
+                        >
+                          <span
+                            className={`relative h-4 w-7 shrink-0 rounded-full border transition-colors ${
+                              runSavedAgents
+                                ? 'border-accent bg-accent'
+                                : 'border-line-strong bg-elevated'
+                            }`}
+                          >
+                            <span
+                              className={`absolute top-[2px] left-[2px] h-2.5 w-2.5 rounded-full transition-transform ${
+                                runSavedAgents
+                                  ? 'translate-x-3 bg-white'
+                                  : 'translate-x-0 bg-ink-secondary'
+                              }`}
+                            />
+                          </span>
+                          <span>Executar agentes salvos</span>
+                        </button>
+
                         <Button
                           variant="primary"
                           size="xs"
@@ -2867,21 +2949,44 @@ export function BrainCircuitsView({
             className="absolute right-4 bottom-4 z-20 flex max-h-[52vh] w-[320px] flex-col gap-2.5 overflow-y-auto overscroll-contain rounded-xl border border-line bg-surface p-3 shadow-elevated"
           >
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <span className="h-2 w-2 rounded-full bg-status-success" />
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                <span className="h-2 w-2 shrink-0 rounded-full bg-status-success" />
                 <span className="text-[12.5px] font-semibold text-ink">Resultado</span>
                 <span className="font-mono text-[11px] text-ink-muted tabular-nums">
                   {lastSimRun.duration_ms}ms · {firedSimCount}/{totalSimNodes}
                 </span>
+                {hasFallbackInRun && (
+                  <span
+                    title="Rascunhos gerados pelo fallback heurístico rápido (sem invocar agentes salvos)"
+                    className="rounded bg-status-attention-soft px-1.5 py-0.5 font-mono text-[10px] font-semibold text-status-attention"
+                  >
+                    Fallback
+                  </span>
+                )}
               </div>
-              <button
-                type="button"
-                aria-label="Fechar resultado"
-                onClick={() => setShowResultCard(false)}
-                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-ink-muted hover:bg-elevated hover:text-ink cursor-pointer"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
+              <div className="flex shrink-0 items-center gap-1">
+                {hasFallbackInRun && lastSimRun.mode !== 'live' && (
+                  <button
+                    type="button"
+                    disabled={simulating}
+                    onClick={() => {
+                      setRunSavedAgents(true);
+                      void runDryRunSimulation({ runAgentsOverride: true });
+                    }}
+                    className="rounded-md border border-line bg-canvas px-2 py-0.5 text-[11px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-elevated hover:text-ink disabled:opacity-50 cursor-pointer"
+                  >
+                    Rodar agentes
+                  </button>
+                )}
+                <button
+                  type="button"
+                  aria-label="Fechar resultado"
+                  onClick={() => setShowResultCard(false)}
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-md text-ink-muted hover:bg-elevated hover:text-ink cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
             </div>
 
             {lastSimRun.error && (
@@ -3104,9 +3209,19 @@ export function BrainCircuitsView({
                 {/* Column 3: SAÍDA */}
                 <div className="flex min-h-0 flex-col bg-canvas/40">
                   <div className="flex h-10 shrink-0 items-center justify-between border-b border-line-subtle bg-rail/45 px-4">
-                    <span className="font-mono text-[11px] font-semibold tracking-wider text-ink-secondary uppercase">
-                      Saída
-                    </span>
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono text-[11px] font-semibold tracking-wider text-ink-secondary uppercase">
+                        Saída
+                      </span>
+                      {showSaidaFallbackBadge && (
+                        <span
+                          title="Gerado pelo fallback heurístico rápido (sem invocar agente salvo)"
+                          className="rounded bg-status-attention-soft px-1.5 py-0.5 font-mono text-[10px] font-semibold text-status-attention"
+                        >
+                          Fallback
+                        </span>
+                      )}
+                    </div>
                     <div className="inline-flex rounded-md border border-line bg-surface p-0.5">
                       <button
                         type="button"

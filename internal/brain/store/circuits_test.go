@@ -169,9 +169,46 @@ func TestActionItemsLifecycleResolveAndThreadSummaries(t *testing.T) {
 
 	due := time.Now().UTC().Add(4 * time.Hour).Truncate(time.Second)
 
+	// Create a tracked Slack thread so PendingOverseeCount counts its open Oversee actions
+	// (while ignoring dangling actions on non-existent threads).
+	upRes, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:        "T_CAPIM",
+		WorkspaceID:    "T_CAPIM",
+		WorkspaceName:  "Capim",
+		ChannelID:      "C_INC",
+		ChannelName:    "incidents",
+		ChannelKind:    brainstore.ChannelKindPublic,
+		ThreadTS:       "1734123100.000100",
+		IsActualThread: true,
+		Messages: []brainstore.ThreadMessage{
+			{
+				MessageTS:    "1734123100.000100",
+				ThreadTS:     "1734123100.000100",
+				AuthorID:     "U_1",
+				AuthorName:   "Rafael",
+				RawText:      "Stripe 500 regression",
+				RenderedText: "Stripe 500 regression",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpsertThreadWithMessages th_pending: %v", err)
+	}
+	thPendingID := upRes.Thread.ID
+
+	// Insert an orphaned pending action whose thread does not exist: must NOT inflate PendingOverseeCount.
+	if _, err := bs.InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID: "th_orphaned_missing",
+		Kind:     brainstore.ActionKindSlackReply,
+		Status:   brainstore.ActionStatusPendingOversee,
+		Title:    "Orphaned action",
+	}); err != nil {
+		t.Fatalf("InsertActionItem orphan: %v", err)
+	}
+
 	// Thread A: 2 pending_oversee items -> BrainStatus = "pending_oversee"
 	a1, err := bs.InsertActionItem(ctx, brainstore.ActionItem{
-		ThreadID:     "th_pending",
+		ThreadID:     thPendingID,
 		FlowRunID:    "fr_1",
 		SourceNodeID: "n_synth",
 		Kind:         brainstore.ActionKindSlackReply,
@@ -187,7 +224,7 @@ func TestActionItemsLifecycleResolveAndThreadSummaries(t *testing.T) {
 		t.Fatalf("InsertActionItem a1: %v", err)
 	}
 	_, err = bs.InsertActionItem(ctx, brainstore.ActionItem{
-		ThreadID:     "th_pending",
+		ThreadID:     thPendingID,
 		FlowRunID:    "fr_1",
 		SourceNodeID: "n_workspace",
 		Kind:         brainstore.ActionKindLitchiWorkspace,
@@ -274,7 +311,7 @@ func TestActionItemsLifecycleResolveAndThreadSummaries(t *testing.T) {
 
 	summaries, err := bs.ThreadBrainSummaries(ctx, []string{
 		"th_untouched",
-		"th_pending",
+		thPendingID,
 		"th_workspace",
 		"th_watch",
 		"th_ignored",
@@ -285,8 +322,8 @@ func TestActionItemsLifecycleResolveAndThreadSummaries(t *testing.T) {
 	if summaries["th_untouched"].BrainStatus != "" {
 		t.Errorf("th_untouched status = %q, want empty", summaries["th_untouched"].BrainStatus)
 	}
-	if summaries["th_pending"].BrainStatus != "pending_oversee" || summaries["th_pending"].PendingOverseeCount != 2 {
-		t.Errorf("th_pending summary = %+v", summaries["th_pending"])
+	if summaries[thPendingID].BrainStatus != "pending_oversee" || summaries[thPendingID].PendingOverseeCount != 2 {
+		t.Errorf("th_pending summary = %+v", summaries[thPendingID])
 	}
 	if summaries["th_workspace"].BrainStatus != "active_workspace" ||
 		summaries["th_workspace"].LinkedEnvironmentID != "env_abc" ||
@@ -333,10 +370,13 @@ func TestActionItemsLifecycleResolveAndThreadSummaries(t *testing.T) {
 		t.Fatalf("expected th_watch BrainStatus='resolved' after closing watch, got %+v (err=%v)", summariesAfter["th_watch"], err)
 	}
 
-	// Filter ListActionItems by status.
-	pendingList, err := bs.ListActionItems(ctx, brainstore.ActionItemFilter{Status: brainstore.ActionStatusPendingOversee})
+	// Filter ListActionItems by status on thPendingID.
+	pendingList, err := bs.ListActionItems(ctx, brainstore.ActionItemFilter{
+		ThreadID: thPendingID,
+		Status:   brainstore.ActionStatusPendingOversee,
+	})
 	if err != nil || len(pendingList) != 1 {
-		t.Fatalf("expected 1 remaining pending_oversee item, got %d (err=%v)", len(pendingList), err)
+		t.Fatalf("expected 1 remaining pending_oversee item on thPendingID, got %d (err=%v)", len(pendingList), err)
 	}
 }
 
@@ -541,6 +581,366 @@ func TestNodeTraceInputListFlowRunsAndActionFlowRunFilter(t *testing.T) {
 	}
 	if len(r2Actions) != 1 || r2Actions[0].ID != actR2.ID {
 		t.Fatalf("expected only actR2 for FlowRunID=%q, got %+v", r2.ID, r2Actions)
+	}
+}
+
+func TestClaimAndRejectActionItemAtomic(t *testing.T) {
+	ctx := context.Background()
+	bs := openTestBrainStore(t)
+
+	if _, err := bs.ClaimActionForExecution(ctx, "missing_id"); !errors.Is(err, l1store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on missing claim, got %v", err)
+	}
+	if _, err := bs.RejectActionItemAtomic(ctx, "missing_id", "nope"); !errors.Is(err, l1store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on missing reject, got %v", err)
+	}
+
+	item, err := bs.InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID: "th_claim",
+		Kind:     brainstore.ActionKindSlackReply,
+		Status:   brainstore.ActionStatusPendingOversee,
+		Title:    "Draft reply",
+		Payload:  map[string]any{"text": "olhando"},
+	})
+	if err != nil {
+		t.Fatalf("InsertActionItem: %v", err)
+	}
+
+	// 1. First claim transitions pending_oversee -> executing.
+	claimed, err := bs.ClaimActionForExecution(ctx, item.ID)
+	if err != nil {
+		t.Fatalf("ClaimActionForExecution: %v", err)
+	}
+	if claimed.Status != brainstore.ActionStatusExecuting {
+		t.Fatalf("expected status executing, got %q", claimed.Status)
+	}
+
+	// 2. Concurrent/duplicate claim or reject while executing returns ErrActionStateConflict + current state.
+	cur, err := bs.ClaimActionForExecution(ctx, item.ID)
+	if !errors.Is(err, brainstore.ErrActionStateConflict) || cur == nil || cur.Status != brainstore.ActionStatusExecuting {
+		t.Fatalf("expected ErrActionStateConflict with executing item, got item=%+v err=%v", cur, err)
+	}
+	curRej, err := bs.RejectActionItemAtomic(ctx, item.ID, "too late")
+	if !errors.Is(err, brainstore.ErrActionStateConflict) || curRej == nil || curRej.Status != brainstore.ActionStatusExecuting {
+		t.Fatalf("expected ErrActionStateConflict rejecting executing item, got item=%+v err=%v", curRej, err)
+	}
+
+	// 3. Transition to failed (simulating effector failure), then verify retry claim succeeds AND atomic reject from failed succeeds.
+	claimed.Status = brainstore.ActionStatusFailed
+	claimed.Result = map[string]any{"error": "slack timeout"}
+	if _, err := bs.UpdateActionItem(ctx, *claimed); err != nil {
+		t.Fatalf("UpdateActionItem failed: %v", err)
+	}
+
+	retried, err := bs.ClaimActionForExecution(ctx, item.ID)
+	if err != nil || retried.Status != brainstore.ActionStatusExecuting {
+		t.Fatalf("expected retry claim from failed -> executing, got %+v err=%v", retried, err)
+	}
+
+	// Mark failed again, then reject atomically.
+	retried.Status = brainstore.ActionStatusFailed
+	if _, err := bs.UpdateActionItem(ctx, *retried); err != nil {
+		t.Fatalf("UpdateActionItem failed 2: %v", err)
+	}
+	rejected, err := bs.RejectActionItemAtomic(ctx, item.ID, "No longer needed")
+	if err != nil {
+		t.Fatalf("RejectActionItemAtomic from failed: %v", err)
+	}
+	if rejected.Status != brainstore.ActionStatusRejected ||
+		rejected.Result["rejected_reason"] != "No longer needed" ||
+		rejected.Result["error"] != "slack timeout" {
+		t.Fatalf("unexpected rejected item: %+v", rejected)
+	}
+
+	// 4. Rejecting an already-rejected item fails with ErrActionStateConflict.
+	if cur2, err := bs.RejectActionItemAtomic(ctx, item.ID, "again"); !errors.Is(err, brainstore.ErrActionStateConflict) || cur2 == nil || cur2.Status != brainstore.ActionStatusRejected {
+		t.Fatalf("expected ErrActionStateConflict on double reject, got item=%+v err=%v", cur2, err)
+	}
+}
+
+func TestOverseeThreadPaginationAndFailedActionVisibility(t *testing.T) {
+	ctx := context.Background()
+	bs := openTestBrainStore(t)
+
+	mkThread := func(chID, ts, text string) string {
+		res, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+			Profile:        "T_CAPIM",
+			WorkspaceID:    "T_CAPIM",
+			WorkspaceName:  "Capim",
+			ChannelID:      chID,
+			ChannelName:    chID,
+			ChannelKind:    brainstore.ChannelKindPublic,
+			ThreadTS:       ts,
+			IsActualThread: true,
+			Messages: []brainstore.ThreadMessage{
+				{
+					MessageTS:    ts,
+					ThreadTS:     ts,
+					AuthorID:     "U_1",
+					AuthorName:   "Alice",
+					RawText:      text,
+					RenderedText: text,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("UpsertThreadWithMessages(%s): %v", ts, err)
+		}
+		return res.Thread.ID
+	}
+
+	// Oldest thread has a failed action; middle thread has pending_oversee; 3 newer threads have no oversee items.
+	thFailed := mkThread("C_1", "1734600100.000100", "Old failed thread")
+	thPending := mkThread("C_2", "1734600200.000100", "Middle pending thread")
+	thNoise1 := mkThread("C_3", "1734600300.000100", "Newer noise 1")
+	_ = mkThread("C_4", "1734600400.000100", "Newer noise 2")
+	_ = mkThread("C_5", "1734600500.000100", "Newest noise 3")
+
+	if _, err := bs.InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID:  thFailed,
+		Kind:      brainstore.ActionKindSlackReply,
+		Status:    brainstore.ActionStatusFailed,
+		Title:     "Failed reply",
+		Result:    map[string]any{"error": "network error"},
+		CreatedAt: time.Now().UTC().Add(-2 * time.Minute),
+	}); err != nil {
+		t.Fatalf("InsertActionItem failed: %v", err)
+	}
+	if _, err := bs.InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID:  thFailed,
+		Kind:      brainstore.ActionKindMemoryFact,
+		Status:    brainstore.ActionStatusExecuted,
+		Title:     "Newer executed fact",
+		CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("InsertActionItem executed: %v", err)
+	}
+	if _, err := bs.InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID: thPending,
+		Kind:     brainstore.ActionKindLitchiWorkspace,
+		Status:   brainstore.ActionStatusPendingOversee,
+		Title:    "Pending workspace",
+	}); err != nil {
+		t.Fatalf("InsertActionItem pending: %v", err)
+	}
+	if _, err := bs.InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID: thNoise1,
+		Kind:     brainstore.ActionKindSlackReaction,
+		Status:   brainstore.ActionStatusExecuted,
+		Title:    "Already executed",
+	}); err != nil {
+		t.Fatalf("InsertActionItem noise executed: %v", err)
+	}
+
+	// Pre-pagination Kind="oversee" with Limit=1 must skip the 3 newer non-oversee threads
+	// and paginate through [thPending] -> [thFailed].
+	page1, err := bs.ListThreadsCursor(ctx, brainstore.ThreadFilter{
+		Kind:  "oversee",
+		Limit: 1,
+	})
+	if err != nil {
+		t.Fatalf("ListThreadsCursor page1: %v", err)
+	}
+	if len(page1.Threads) != 1 || page1.Threads[0].ID != thPending || !page1.HasMore || page1.NextCursor == "" {
+		t.Fatalf("unexpected oversee page1: %+v", page1)
+	}
+
+	page2, err := bs.ListThreadsCursor(ctx, brainstore.ThreadFilter{
+		Kind:   "oversee",
+		Limit:  1,
+		Cursor: page1.NextCursor,
+	})
+	if err != nil {
+		t.Fatalf("ListThreadsCursor page2: %v", err)
+	}
+	if len(page2.Threads) != 1 || page2.Threads[0].ID != thFailed || page2.HasMore {
+		t.Fatalf("unexpected oversee page2: %+v", page2)
+	}
+
+	// Verify ThreadBrainSummaries reports BrainStatus="failed" and FailedActionCount=1 when pendingOversee==0 && failedCount>0.
+	sums, err := bs.ThreadBrainSummaries(ctx, []string{thFailed, thPending})
+	if err != nil {
+		t.Fatalf("ThreadBrainSummaries: %v", err)
+	}
+	if sums[thFailed].BrainStatus != brainstore.BrainThreadStatusFailed || sums[thFailed].FailedActionCount != 1 || sums[thFailed].PendingOverseeCount != 0 {
+		t.Fatalf("expected thFailed summary status='failed' failed_action_count=1, got %+v", sums[thFailed])
+	}
+	if sums[thPending].BrainStatus != brainstore.BrainThreadStatusPendingOversee || sums[thPending].PendingOverseeCount != 1 {
+		t.Fatalf("expected thPending summary status='pending_oversee', got %+v", sums[thPending])
+	}
+
+	// Verify ListActionItems orders failed items ahead of executed items even if executed item is newer.
+	failedThreadActs, err := bs.ListActionItems(ctx, brainstore.ActionItemFilter{ThreadID: thFailed})
+	if err != nil || len(failedThreadActs) != 2 || failedThreadActs[0].Status != brainstore.ActionStatusFailed {
+		t.Fatalf("expected failed action ordered first in ListActionItems, got %+v (err=%v)", failedThreadActs, err)
+	}
+}
+
+func TestClearThreadsAndDMMergeActionCleanup(t *testing.T) {
+	ctx := context.Background()
+	bs := openTestBrainStore(t)
+
+	// 1. DM merge test: create two unthreaded DM fragments far apart, attach action/run/workspace to secondary,
+	// then bridge them within MatchDMWindow and verify migration to primary.
+	dm1, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:        "T_A",
+		ChannelID:      "D_MERGE",
+		ChannelKind:    brainstore.ChannelKindDM,
+		ThreadTS:       "1734700100.000100",
+		IsActualThread: false,
+		Messages: []brainstore.ThreadMessage{
+			{MessageTS: "1734700100.000100", AuthorID: "U_1", RawText: "First DM", RenderedText: "First DM"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("dm1 upsert: %v", err)
+	}
+	dm2, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:        "T_A",
+		ChannelID:      "D_MERGE",
+		ChannelKind:    brainstore.ChannelKindDM,
+		ThreadTS:       "1734700500.000100",
+		IsActualThread: false,
+		Messages: []brainstore.ThreadMessage{
+			{MessageTS: "1734700500.000100", AuthorID: "U_1", RawText: "Later DM fragment", RenderedText: "Later DM fragment"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("dm2 upsert: %v", err)
+	}
+	if dm1.Thread.ID == dm2.Thread.ID {
+		t.Fatalf("expected distinct initial DM fragments before backfill merge")
+	}
+
+	dmAct, err := bs.InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID: dm2.Thread.ID,
+		Kind:     brainstore.ActionKindSlackReply,
+		Status:   brainstore.ActionStatusPendingOversee,
+		Title:    "DM reply on secondary fragment",
+	})
+	if err != nil {
+		t.Fatalf("InsertActionItem dm2: %v", err)
+	}
+	dmRun, err := bs.InsertFlowRun(ctx, brainstore.FlowRun{
+		ThreadID:  dm2.Thread.ID,
+		MessageTS: "1734700500.000100",
+		FlowID:    "90-default-triage",
+		Mode:      brainstore.FlowRunModeLive,
+	})
+	if err != nil {
+		t.Fatalf("InsertFlowRun dm2: %v", err)
+	}
+	if _, err := bs.UpsertThreadWorkspace(ctx, brainstore.ThreadWorkspace{
+		ThreadID:      dm2.Thread.ID,
+		ProjectSlug:   "open-litchi",
+		EnvironmentID: "env_dm2",
+		LastRunID:     "run_dm2",
+	}); err != nil {
+		t.Fatalf("UpsertThreadWorkspace dm2: %v", err)
+	}
+
+	// Backfill bridges both DM fragments under MatchDMWindow.
+	merged, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:        "T_A",
+		ChannelID:      "D_MERGE",
+		ChannelKind:    brainstore.ChannelKindDM,
+		ThreadTS:       "1734700300.000100",
+		IsActualThread: false,
+		MatchDMWindow:  30 * time.Minute,
+		Messages: []brainstore.ThreadMessage{
+			{MessageTS: "1734700100.000100", AuthorID: "U_1", RawText: "First DM", RenderedText: "First DM"},
+			{MessageTS: "1734700300.000100", AuthorID: "U_1", RawText: "Bridging DM", RenderedText: "Bridging DM"},
+			{MessageTS: "1734700500.000100", AuthorID: "U_1", RawText: "Later DM fragment", RenderedText: "Later DM fragment"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("merged DM upsert: %v", err)
+	}
+	survivingID := merged.Thread.ID
+
+	migratedAct, err := bs.GetActionItem(ctx, dmAct.ID)
+	if err != nil || migratedAct.ThreadID != survivingID {
+		t.Fatalf("expected action migrated to surviving DM %q, got %+v (err=%v)", survivingID, migratedAct, err)
+	}
+	migratedRun, err := bs.GetFlowRun(ctx, dmRun.ID)
+	if err != nil || migratedRun.ThreadID != survivingID {
+		t.Fatalf("expected flow run migrated to surviving DM %q, got %+v (err=%v)", survivingID, migratedRun, err)
+	}
+	migratedWS, err := bs.GetThreadWorkspace(ctx, survivingID)
+	if err != nil || migratedWS.EnvironmentID != "env_dm2" {
+		t.Fatalf("expected workspace migrated to surviving DM %q, got %+v (err=%v)", survivingID, migratedWS, err)
+	}
+
+	// 2. Add a second profile T_B thread + pending action, plus a dangling action, then test scoped & global ClearThreads.
+	thB, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:        "T_B",
+		ChannelID:      "C_B",
+		ChannelKind:    brainstore.ChannelKindPublic,
+		ThreadTS:       "1734700900.000100",
+		IsActualThread: true,
+		Messages: []brainstore.ThreadMessage{
+			{MessageTS: "1734700900.000100", ThreadTS: "1734700900.000100", AuthorID: "U_2", RawText: "Profile B", RenderedText: "Profile B"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("thB upsert: %v", err)
+	}
+	if _, err := bs.InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID: thB.Thread.ID,
+		Kind:     brainstore.ActionKindSlackReply,
+		Status:   brainstore.ActionStatusPendingOversee,
+		Title:    "Reply B",
+	}); err != nil {
+		t.Fatalf("InsertActionItem thB: %v", err)
+	}
+	if _, err := bs.UpsertThreadWorkspace(ctx, brainstore.ThreadWorkspace{
+		ThreadID:      thB.Thread.ID,
+		ProjectSlug:   "proj-b",
+		EnvironmentID: "env_b",
+	}); err != nil {
+		t.Fatalf("UpsertThreadWorkspace thB: %v", err)
+	}
+	danglingAct, err := bs.InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID: "thr_deleted_earlier",
+		Kind:     brainstore.ActionKindSlackReply,
+		Status:   brainstore.ActionStatusPendingOversee,
+		Title:    "Dangling",
+	})
+	if err != nil {
+		t.Fatalf("InsertActionItem dangling: %v", err)
+	}
+
+	// Before clear: PendingOverseeCount counts T_A + T_B (= 2), excluding danglingAct.
+	if cnt, err := bs.PendingOverseeCount(ctx); err != nil || cnt != 2 {
+		t.Fatalf("expected PendingOverseeCount=2 before clear, got %d (err=%v)", cnt, err)
+	}
+
+	// Scoped ClearThreads("T_A") removes T_A threads, actions, workspaces, AND dangling actions, preserving T_B.
+	if err := bs.ClearThreads(ctx, "T_A"); err != nil {
+		t.Fatalf("ClearThreads(T_A): %v", err)
+	}
+	if _, err := bs.GetActionItem(ctx, dmAct.ID); !errors.Is(err, l1store.ErrNotFound) {
+		t.Fatalf("expected T_A action deleted by ClearThreads(T_A), got %v", err)
+	}
+	if _, err := bs.GetActionItem(ctx, danglingAct.ID); !errors.Is(err, l1store.ErrNotFound) {
+		t.Fatalf("expected dangling action cleaned up by ClearThreads(T_A), got %v", err)
+	}
+	if _, err := bs.GetThreadWorkspace(ctx, survivingID); !errors.Is(err, l1store.ErrNotFound) {
+		t.Fatalf("expected T_A workspace deleted by ClearThreads(T_A), got %v", err)
+	}
+	if cnt, err := bs.PendingOverseeCount(ctx); err != nil || cnt != 1 {
+		t.Fatalf("expected PendingOverseeCount=1 (T_B) after ClearThreads(T_A), got %d (err=%v)", cnt, err)
+	}
+
+	// Global ClearThreads("") deletes remaining T_B threads, actions, and workspaces.
+	if err := bs.ClearThreads(ctx, ""); err != nil {
+		t.Fatalf("ClearThreads(all): %v", err)
+	}
+	if cnt, err := bs.PendingOverseeCount(ctx); err != nil || cnt != 0 {
+		t.Fatalf("expected PendingOverseeCount=0 after global ClearThreads, got %d (err=%v)", cnt, err)
+	}
+	if _, err := bs.GetThreadWorkspace(ctx, thB.Thread.ID); !errors.Is(err, l1store.ErrNotFound) {
+		t.Fatalf("expected T_B workspace deleted by global ClearThreads, got %v", err)
 	}
 }
 

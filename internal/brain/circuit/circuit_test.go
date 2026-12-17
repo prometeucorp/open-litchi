@@ -392,11 +392,10 @@ func TestDryRunSkipsAgentSubprocessesByDefaultAndDefaultsWorkdirToTempDir(t *tes
 	if err != nil || len(strings.TrimSpace(string(pwdBytes))) == 0 {
 		t.Fatalf("expected CLI subprocess invocation when RunAgents=true, err=%v", err)
 	}
-	wantTmp, _ := filepath.EvalSymlinks(os.TempDir())
 	for _, line := range strings.Split(strings.TrimSpace(string(pwdBytes)), "\n") {
-		gotDir, _ := filepath.EvalSymlinks(strings.TrimSpace(line))
-		if gotDir != wantTmp {
-			t.Fatalf("expected empty agent workdir to default to os.TempDir() (%q), got %q", wantTmp, gotDir)
+		base := filepath.Base(strings.TrimSpace(line))
+		if !strings.HasPrefix(base, "litchi-brain-agent-cwd-") {
+			t.Fatalf("expected isolated ephemeral agent workdir prefix litchi-brain-agent-cwd-*, got %q", strings.TrimSpace(line))
 		}
 	}
 }
