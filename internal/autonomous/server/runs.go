@@ -1553,17 +1553,13 @@ func (m *Module) handleRunStop(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if run.State.IsTerminal() {
-		hub.WriteJSON(w, http.StatusOK, run)
-		return
-	}
-
 	env, err := m.hub.GetEnvironment(r.Context(), run.EnvironmentID)
 	if err != nil {
 		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
+	wasTerminal := run.State.IsTerminal()
 	wasProvisioning := run.State == autoproto.RunStateProvisioning
 	doneCh := m.cancelProvisioningRun(run.ID)
 	stopWaitCtx, stopWaitCancel := context.WithTimeout(r.Context(), runNodeCallTimeout)
@@ -1593,7 +1589,7 @@ func (m *Module) handleRunStop(w http.ResponseWriter, r *http.Request) {
 			Force: req.Force,
 		}, nil)
 		cancel()
-		if stopErr != nil && !(wasProvisioning && strings.Contains(strings.ToLower(stopErr.Error()), "not found")) {
+		if stopErr != nil && !((wasProvisioning || wasTerminal) && strings.Contains(strings.ToLower(stopErr.Error()), "not found")) {
 			hub.WriteNodeRPCError(w, stopErr)
 			return
 		}
@@ -1601,9 +1597,20 @@ func (m *Module) handleRunStop(w http.ResponseWriter, r *http.Request) {
 
 	m.llmProxy.RevokeRun(run.ID)
 	_ = m.store.UpdateRunTakeover(r.Context(), run.ID, false)
-	_ = m.store.UpdateRunState(r.Context(), run.ID, autoproto.RunStateCancelled, "")
-	m.releaseRunLease(r.Context(), run.ID, env.ID, true)
+	if !otherRunActive {
+		m.releaseRunLease(r.Context(), run.ID, env.ID, true)
+	}
 
+	if wasTerminal {
+		if updated, gErr := m.store.GetRun(r.Context(), run.ID); gErr == nil {
+			hub.WriteJSON(w, http.StatusOK, updated)
+			return
+		}
+		hub.WriteJSON(w, http.StatusOK, run)
+		return
+	}
+
+	_ = m.store.UpdateRunState(r.Context(), run.ID, autoproto.RunStateCancelled, "")
 	statePayload, _ := json.Marshal(map[string]any{
 		"state":  autoproto.RunStateCancelled,
 		"reason": "stopped_by_user",

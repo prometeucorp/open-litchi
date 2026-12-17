@@ -873,4 +873,67 @@ func TestStopDuringProvisioningFollowupReplayAbortsRemainingMessagesAndNeverRest
 		t.Fatalf("expected 0 RPCNodeRunStop calls from old run updates while new run %s is active (%d -> %d)",
 			attached.RunID, stopsBeforeOldUpdates, stopsAfterOldUpdates)
 	}
+
+	// Now transition attached (run_new) to RunStateFailed (simulating a failed CLI turn whose
+	// persistent subprocess is still running in the VM) with NO replacement run active yet:
+	// POST /api/v1/runs/{attached.RunID}/stop MUST dispatch RPCNodeRunStop(RunID=attached.RunID)
+	// and preserve its failed state!
+	if err := fn.rpc.Call(ctx, autoproto.RPCServerRunState, autoproto.RunStateNotification{
+		RunID:  attached.RunID,
+		EnvID:  first.EnvironmentID,
+		State:  autoproto.RunStateFailed,
+		Reason: "cli result error while process still alive",
+	}, nil); err != nil {
+		t.Fatalf("transition attached run to failed: %v", err)
+	}
+
+	fn.mu.Lock()
+	stopsBeforeFailedStop := len(fn.runStops)
+	fn.mu.Unlock()
+
+	var stoppedFailedRun struct {
+		ID    string             `json:"id"`
+		State autoproto.RunState `json:"state"`
+	}
+	s.doJSON(http.MethodPost, "/api/v1/runs/"+attached.RunID+"/stop", map[string]any{"force": true}, &stoppedFailedRun, http.StatusOK)
+	if stoppedFailedRun.State != autoproto.RunStateFailed {
+		t.Fatalf("expected stopping a failed run to preserve state=failed, got %q", stoppedFailedRun.State)
+	}
+
+	fn.mu.Lock()
+	stopsAfterFailedStop := len(fn.runStops)
+	var lastStop autoproto.RunActionParams
+	if stopsAfterFailedStop > 0 {
+		lastStop = fn.runStops[stopsAfterFailedStop-1]
+	}
+	fn.mu.Unlock()
+	if stopsAfterFailedStop != stopsBeforeFailedStop+1 || lastStop.RunID != attached.RunID {
+		t.Fatalf("expected 1 RPCNodeRunStop with RunID=%s for failed run without replacement (%d -> %d, last=%+v)",
+			attached.RunID, stopsBeforeFailedStop, stopsAfterFailedStop, lastStop)
+	}
+
+	// Once a replacement run is attached onto that same environment, POST /stop on the failed
+	// attached.RunID returns 200 OK with ZERO RPCNodeRunStop calls!
+	replacement, err := s.mod.LaunchWorkspace(ctx, WorkspaceLaunchRequest{
+		ThreadID:              "th_stop_replay",
+		ProjectSlug:           "payments-api",
+		Title:                 "Replacement after failed run",
+		Prompt:                "Retry after failed run",
+		CLIAdapter:            "claude",
+		RunMode:               "agent_run",
+		ExistingEnvironmentID: first.EnvironmentID,
+		ExistingRunID:         attached.RunID,
+		ReuseWorkspace:        true,
+	})
+	if err != nil || replacement.RunID == "" || replacement.RunID == attached.RunID {
+		t.Fatalf("attach replacement run after failed run: err=%v out=%+v", err, replacement)
+	}
+	s.doJSON(http.MethodPost, "/api/v1/runs/"+attached.RunID+"/stop", map[string]any{}, nil, http.StatusOK)
+	fn.mu.Lock()
+	stopsAfterReplacement := len(fn.runStops)
+	fn.mu.Unlock()
+	if stopsAfterReplacement != stopsAfterFailedStop {
+		t.Fatalf("expected 0 RPCNodeRunStop calls when stopping old failed run while replacement %s is active (%d -> %d)",
+			replacement.RunID, stopsAfterFailedStop, stopsAfterReplacement)
+	}
 }
