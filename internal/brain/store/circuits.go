@@ -82,6 +82,7 @@ const (
 	ActionStatusExecuted       = "executed"
 	ActionStatusWatching       = "watching"
 	ActionStatusRejected       = "rejected"
+	ActionStatusSuperseded     = "superseded"
 	ActionStatusResolved       = "resolved"
 	ActionStatusFailed         = "failed"
 
@@ -1084,15 +1085,29 @@ func (s *Store) FinalizeActionExecution(ctx context.Context, item ActionItem, ex
 	return finalized, nil
 }
 
+// RejectActionOptions configures optional metadata recorded when rejecting or dismissing an ActionItem.
+type RejectActionOptions struct {
+	Reason      string
+	DismissOnly bool
+	RuleSaved   bool
+}
+
 // RejectActionItemAtomic atomically transitions an ActionItem from pending_oversee, failed,
 // or an expired "executing" lease (>= ActionClaimTTL) into "rejected", merging rejected_reason
 // into result_json. Returns (currentItem, ErrActionStateConflict) if the item is in any other status.
 func (s *Store) RejectActionItemAtomic(ctx context.Context, id, reason string) (*ActionItem, error) {
+	return s.RejectActionItemWithOptions(ctx, id, RejectActionOptions{Reason: reason})
+}
+
+// RejectActionItemWithOptions atomically transitions an ActionItem from pending_oversee, failed,
+// or an expired "executing" lease (>= ActionClaimTTL) into "rejected", recording reason and optional
+// dismiss/calibration flags in result_json.
+func (s *Store) RejectActionItemWithOptions(ctx context.Context, id string, opts RejectActionOptions) (*ActionItem, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return nil, l1store.ErrNotFound
 	}
-	reason = strings.TrimSpace(reason)
+	reason := strings.TrimSpace(opts.Reason)
 	ttl := s.effectiveActionClaimTTL()
 
 	var rejected *ActionItem
@@ -1120,12 +1135,18 @@ func (s *Store) RejectActionItemAtomic(ctx context.Context, id, reason string) (
 			now = cur.UpdatedAt.Add(time.Nanosecond)
 		}
 
-		resMap := make(map[string]any, len(cur.Result)+2)
+		resMap := make(map[string]any, len(cur.Result)+4)
 		for k, v := range cur.Result {
 			resMap[k] = v
 		}
 		resMap["rejected_reason"] = reason
 		resMap["rejected_at"] = now.Format(time.RFC3339)
+		if opts.DismissOnly {
+			resMap["dismissed"] = true
+		}
+		if opts.RuleSaved {
+			resMap["rule_saved"] = true
+		}
 		resStr, mErr := marshalOptionalMap(resMap, false)
 		if mErr != nil {
 			return fmt.Errorf("marshal rejected action result: %w", mErr)
@@ -1167,6 +1188,118 @@ func (s *Store) RejectActionItemAtomic(ctx context.Context, id, reason string) (
 		return nil, err
 	}
 	return rejected, nil
+}
+
+// SupersedePendingActionsForThread atomically transitions matching pending_oversee ActionItems
+// on threadID into "superseded" so newer flow runs or operator replies do not pile up stale drafts.
+// If excludeFlowRunID is non-empty, items created by that flow run are preserved.
+// If kinds is non-empty, only items matching one of those kinds are superseded.
+func (s *Store) SupersedePendingActionsForThread(
+	ctx context.Context,
+	threadID string,
+	excludeFlowRunID string,
+	kinds []string,
+	reason string,
+) ([]ActionItem, error) {
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return nil, nil
+	}
+	excludeFlowRunID = strings.TrimSpace(excludeFlowRunID)
+	reason = strings.TrimSpace(reason)
+
+	var cleanKinds []string
+	for _, k := range kinds {
+		if tk := strings.TrimSpace(k); tk != "" {
+			cleanKinds = append(cleanKinds, tk)
+		}
+	}
+
+	var updatedItems []ActionItem
+	err := s.base.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		where := []string{"thread_id = ?", "status = ?"}
+		args := []any{threadID, ActionStatusPendingOversee}
+		if excludeFlowRunID != "" {
+			where = append(where, "flow_run_id != ?")
+			args = append(args, excludeFlowRunID)
+		}
+		if len(cleanKinds) > 0 {
+			ph := make([]string, len(cleanKinds))
+			for i, k := range cleanKinds {
+				ph[i] = "?"
+				args = append(args, k)
+			}
+			where = append(where, "kind IN ("+strings.Join(ph, ",")+")")
+		}
+
+		rows, qErr := tx.QueryContext(
+			ctx,
+			`SELECT `+actionItemSelectCols+` FROM brain_action_items WHERE `+strings.Join(where, " AND "),
+			args...,
+		)
+		if qErr != nil {
+			return qErr
+		}
+		var targets []ActionItem
+		for rows.Next() {
+			it, sErr := scanActionItem(rows)
+			if sErr != nil {
+				_ = rows.Close()
+				return sErr
+			}
+			targets = append(targets, *it)
+		}
+		if rErr := rows.Err(); rErr != nil {
+			_ = rows.Close()
+			return rErr
+		}
+		_ = rows.Close()
+
+		if len(targets) == 0 {
+			return nil
+		}
+
+		now := time.Now().UTC()
+		updatedItems = make([]ActionItem, 0, len(targets))
+		for _, cur := range targets {
+			ts := now
+			if !cur.UpdatedAt.IsZero() && !ts.After(cur.UpdatedAt) {
+				ts = cur.UpdatedAt.Add(time.Nanosecond)
+			}
+			resMap := make(map[string]any, len(cur.Result)+2)
+			for k, v := range cur.Result {
+				resMap[k] = v
+			}
+			if reason != "" {
+				resMap["superseded_reason"] = reason
+			}
+			resMap["superseded_at"] = ts.Format(time.RFC3339)
+			resStr, mErr := marshalOptionalMap(resMap, false)
+			if mErr != nil {
+				return fmt.Errorf("marshal superseded action result: %w", mErr)
+			}
+			if _, execErr := tx.ExecContext(
+				ctx,
+				`UPDATE brain_action_items SET status = ?, result_json = ?, updated_at = ? WHERE id = ? AND status = ?`,
+				ActionStatusSuperseded,
+				resStr,
+				ts,
+				cur.ID,
+				ActionStatusPendingOversee,
+			); execErr != nil {
+				return execErr
+			}
+			cur.Status = ActionStatusSuperseded
+			cur.Result = resMap
+			cur.UpdatedAt = ts
+			updatedItems = append(updatedItems, cur)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return updatedItems, nil
 }
 
 // ListActionItems returns ActionItems matching f, prioritizing pending_oversee items

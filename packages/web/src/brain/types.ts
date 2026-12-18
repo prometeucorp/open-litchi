@@ -358,6 +358,7 @@ export type ActionItemStatus =
   | 'executing'
   | 'executed'
   | 'rejected'
+  | 'superseded'
   | 'resolved'
   | 'failed'
   | string;
@@ -475,8 +476,10 @@ export interface ApproveActionResponse {
 }
 
 export interface RejectActionRequest {
-  reason: string;
+  reason?: string;
+  expected_behavior?: string;
   append_rule?: boolean;
+  dismiss_only?: boolean;
 }
 
 export interface RejectActionResponse {

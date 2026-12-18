@@ -179,6 +179,9 @@ func Attach(h *hub.Hub, cfg Config) (*Module, error) {
 			if thread == nil {
 				return
 			}
+			if !strings.EqualFold(strings.TrimSpace(stage), "sync") && latestThreadMessageIsSelf(messages) {
+				m.supersedePendingRepliesOnSelfMessage(h.Context(), thread.ID)
+			}
 			tv := m.enrichSingleThread(h.Context(), *thread)
 			var removedCopy []string
 			if len(removedThreadIDs) > 0 {

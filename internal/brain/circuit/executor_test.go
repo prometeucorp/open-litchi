@@ -3,11 +3,14 @@ package circuit
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/prometeucorp/open-litchi/internal/brain/agents"
 	brainstore "github.com/prometeucorp/open-litchi/internal/brain/store"
 	"github.com/prometeucorp/open-litchi/internal/brain/workspace"
 )
@@ -772,5 +775,176 @@ func TestSlowEffectorApprovalUsesFreshPostCallPersistenceContext(t *testing.T) {
 	reloaded, err := bs.GetActionItem(ctx, inserted.ID)
 	if err != nil || reloaded.Status != brainstore.ActionStatusExecuted {
 		t.Fatalf("expected SQLite row status=executed, got err=%v item=%+v", err, reloaded)
+	}
+}
+
+func TestFallbackNoRawMemoryFactAndRespectsSelfLastMessage(t *testing.T) {
+	th := brainstore.IncomingThread{
+		ID:          "th_fb",
+		ChannelID:   "C_OPS",
+		ChannelName: "bmp-warroom-ops",
+		ChannelKind: "public_channel",
+		ThreadTS:    "1735000000.000100",
+	}
+	signals := map[string]any{
+		"is_relevant":       0.90,
+		"extract_knowledge": 0.92,
+		"needs_engage":      0.85,
+		"engage_mode":       "ack_and_work",
+		"confidence":        0.85,
+	}
+
+	// 1. Even with high extract_knowledge, fallback MUST NOT copy raw Slack questions into memory_fact.
+	msgsOther := []brainstore.ThreadMessage{
+		{
+			MessageTS:    "1735000000.000100",
+			AuthorName:   "Mariana Machado",
+			IsSelf:       false,
+			RenderedText: "prorrogou para 15 dias será?",
+		},
+	}
+	draftsOther := fallbackSynthesizeActions("n_synth", signals, th, msgsOther, "structured_actions")
+	for _, d := range draftsOther {
+		if d.Kind == brainstore.ActionKindMemoryFact {
+			t.Fatalf("expected heuristic fallback NOT to emit raw memory_fact, got %+v", d)
+		}
+	}
+
+	// 2. When the operator (IsSelf=true) sent the latest message, fallback MUST NOT emit slack_reply or slack_reaction.
+	msgsSelf := append(msgsOther, brainstore.ThreadMessage{
+		MessageTS:    "1735000060.000200",
+		AuthorName:   "Gustavo",
+		IsSelf:       true,
+		RenderedText: "Vou perguntar no grupo",
+	})
+	draftsSelf := fallbackSynthesizeActions("n_synth", signals, th, msgsSelf, "structured_actions")
+	for _, d := range draftsSelf {
+		if d.Kind == brainstore.ActionKindSlackReply || d.Kind == brainstore.ActionKindSlackReaction || d.Kind == brainstore.ActionKindMemoryFact {
+			t.Fatalf("expected no reply/reaction/memory_fact when latest message is self, got %+v", d)
+		}
+	}
+	replyOnlySelf := fallbackSynthesizeActions("n_synth", signals, th, msgsSelf, "reply_only")
+	if len(replyOnlySelf) != 0 {
+		t.Fatalf("expected 0 drafts in reply_only when latest message is self, got %+v", replyOnlySelf)
+	}
+}
+
+func TestLiveFlowSupersedesPriorPendingActionsAndRespectsEmptyAgentOutput(t *testing.T) {
+	eng, wsMgr, bs, _ := newTestCircuitEnv(t)
+	ctx := context.Background()
+
+	up, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:      "T_SUP",
+		ChannelID:    "C_OPS",
+		ChannelName:  "bmp-warroom-ops",
+		ChannelKind:  "public_channel",
+		ThreadTS:     "1735000100.000100",
+		MentionsSelf: true,
+		Messages: []brainstore.ThreadMessage{
+			{MessageTS: "1735000100.000100", AuthorName: "Mariana", RenderedText: "@Gustavo pode olhar esse erro?"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("seed thread: %v", err)
+	}
+
+	flow := workspace.FlowSpec{
+		ID:      "sup-test",
+		Name:    "Supersede Test",
+		Enabled: true,
+		Nodes: []workspace.NodeSpec{
+			{ID: "n_tr", Type: workspace.NodeTypeTrigger, Config: map[string]any{}},
+			{ID: "n_cls", Type: workspace.NodeTypeClassifier, Config: map[string]any{
+				"provider": "heuristic",
+				"questions": map[string]any{
+					"needs_engage": map[string]any{"type": "noul", "instructions": "Needs reply?"},
+					"engage_mode":  map[string]any{"type": "choice", "instructions": "Mode", "criteria": map[string]any{"direct_reply": "Reply"}},
+				},
+			}},
+			{ID: "n_ag", Type: workspace.NodeTypeAgent, Config: map[string]any{
+				"agent_id":    "slack-twin",
+				"output_mode": "structured_actions",
+			}},
+			{ID: "n_out", Type: workspace.NodeTypeOutbox, Config: map[string]any{
+				"default_policy": "oversee",
+			}},
+		},
+		Edges: []workspace.EdgeSpec{
+			{ID: "e1", From: "n_tr", To: "n_cls"},
+			{ID: "e2", From: "n_cls", To: "n_ag"},
+			{ID: "e3", From: "n_ag", To: "n_out"},
+		},
+	}
+
+	run1, err := eng.ExecuteFlow(ctx, RunInput{
+		Flow:          flow,
+		Thread:        *up.Thread,
+		Messages:      up.Messages,
+		Mode:          brainstore.FlowRunModeLive,
+		TriggerSource: "ws",
+	})
+	if err != nil || len(run1.PersistedItems) == 0 {
+		t.Fatalf("run1 failed or empty: err=%v items=%+v", err, run1)
+	}
+
+	// Second message arrives -> run 2 MUST supersede run 1's pending_oversee items so only run 2's items remain pending!
+	msgs2 := append(up.Messages, brainstore.ThreadMessage{
+		MessageTS:    "1735000160.000200",
+		ThreadTS:     up.Thread.ThreadTS,
+		AuthorName:   "Mariana",
+		RenderedText: "Consegue ver agora?",
+	})
+	run2, err := eng.ExecuteFlow(ctx, RunInput{
+		Flow:          flow,
+		Thread:        *up.Thread,
+		Messages:      msgs2,
+		Mode:          brainstore.FlowRunModeLive,
+		TriggerSource: "ws",
+	})
+	if err != nil {
+		t.Fatalf("run2 failed: %v", err)
+	}
+	if len(run2.SupersededItems) != len(run1.PersistedItems) {
+		t.Fatalf("expected run2 to supersede %d items from run1, got %d", len(run1.PersistedItems), len(run2.SupersededItems))
+	}
+	pendingCount, _ := bs.PendingOverseeCount(ctx)
+	if pendingCount != len(run2.PersistedItems) {
+		t.Fatalf("expected pending count=%d (only run2), got %d", len(run2.PersistedItems), pendingCount)
+	}
+
+	// Verify explicit empty {"actions": []} from a real agent is honored (does NOT fall back to heuristic)!
+	fakeScript := filepath.Join(t.TempDir(), "fake-codex")
+	scriptBody := "#!/bin/sh\n" +
+		"echo '{\"actions\":[]}'\n"
+	if wErr := os.WriteFile(fakeScript, []byte(scriptBody), 0o755); wErr != nil {
+		t.Fatalf("write fake codex: %v", wErr)
+	}
+	runner := agents.NewRunner()
+	runner.DisableHostPath = true
+	runner.BinaryPaths = map[string]string{agents.HarnessCodex: fakeScript}
+
+	engWithAgent := NewEngine(EngineConfig{
+		Workspace:   wsMgr,
+		Store:       bs,
+		AgentRunner: runner,
+	})
+	run3, err := engWithAgent.ExecuteFlow(ctx, RunInput{
+		Flow:          flow,
+		Thread:        *up.Thread,
+		Messages:      msgs2,
+		Mode:          brainstore.FlowRunModeLive,
+		TriggerSource: "ws",
+	})
+	if err != nil {
+		t.Fatalf("run3 failed: %v", err)
+	}
+	if len(run3.PersistedItems) != 0 {
+		t.Fatalf("expected explicit empty agent output {\"actions\":[]} to persist 0 actions (no fallback), got %+v", run3.PersistedItems)
+	}
+	if len(run3.SupersededItems) != len(run2.PersistedItems) {
+		t.Fatalf("expected run3 to supersede run2's stale items, got %+v", run3.SupersededItems)
+	}
+	if p, _ := bs.PendingOverseeCount(ctx); p != 0 {
+		t.Fatalf("expected 0 pending items after empty agent run3, got %d", p)
 	}
 }

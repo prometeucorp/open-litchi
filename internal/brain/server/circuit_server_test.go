@@ -1019,3 +1019,88 @@ func TestCanceledApprovalDoesNotStayStuckAndStartupRecoversInterruptedActions(t 
 		t.Fatalf("expected item2 status=rejected, got %s", afterRej.Status)
 	}
 }
+
+func TestDismissOnlyRejectDoesNotPolluteCalibrationRules(t *testing.T) {
+	tmpDir := t.TempDir()
+	st, err := l1store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open memory store: %v", err)
+	}
+	defer st.Close()
+
+	h := hub.New(hub.Config{
+		Store:             st,
+		DataDir:           tmpDir,
+		BrainEnabled:      true,
+		IdleSweepInterval: -1,
+	})
+	defer h.Close()
+
+	mod, err := brainserver.Attach(h, brainserver.Config{
+		BrainDir:    tmpDir + "/brain",
+		AgentRunner: &agents.Runner{DisableHostPath: true},
+	})
+	if err != nil {
+		t.Fatalf("attach brain server: %v", err)
+	}
+
+	ctx := context.Background()
+	up, err := mod.Store().UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:     "T_DIS",
+		ChannelID:   "C_OPS",
+		ChannelName: "ops",
+		ChannelKind: "public_channel",
+		ThreadTS:    "1735000900.000100",
+		Messages: []brainstore.ThreadMessage{
+			{MessageTS: "1735000900.000100", AuthorName: "Mariana", RenderedText: "Oi!"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("seed thread: %v", err)
+	}
+
+	item, err := mod.Store().InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID: up.Thread.ID,
+		Kind:     brainstore.ActionKindSlackReply,
+		Policy:   brainstore.ActionPolicyOversee,
+		Status:   brainstore.ActionStatusPendingOversee,
+		Title:    "Draft to dismiss",
+		Payload:  map[string]any{"text": "Oi!"},
+	})
+	if err != nil {
+		t.Fatalf("insert action item: %v", err)
+	}
+
+	beforeDoc, _ := mod.Workspace().GetContextDoc("calibration_rules.md")
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/brain/actions/"+item.ID+"/reject", bytes.NewReader([]byte(`{"dismiss_only":true}`)))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("dismiss_only reject failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		Action              brainstore.ActionItem       `json:"action"`
+		CalibrationCase     *brainstore.CalibrationCase `json:"calibration_case"`
+		PendingOverseeTotal int                         `json:"pending_oversee_total"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode reject response: %v", err)
+	}
+	if resp.Action.Status != brainstore.ActionStatusRejected || resp.Action.Result["dismissed"] != true {
+		t.Fatalf("expected dismissed rejected action, got %+v", resp.Action)
+	}
+	if resp.CalibrationCase != nil {
+		t.Fatalf("expected nil calibration_case on dismiss_only, got %+v", resp.CalibrationCase)
+	}
+	if resp.PendingOverseeTotal != 0 {
+		t.Fatalf("expected pending_oversee_total=0, got %d", resp.PendingOverseeTotal)
+	}
+
+	afterDoc, _ := mod.Workspace().GetContextDoc("calibration_rules.md")
+	if beforeDoc != nil && afterDoc != nil && beforeDoc.Content != afterDoc.Content {
+		t.Fatalf("expected calibration_rules.md unchanged on dismiss_only, got diff:\n%s", afterDoc.Content)
+	}
+}

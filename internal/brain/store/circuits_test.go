@@ -1079,4 +1079,106 @@ func TestActionClaimTTLExpiryRecoveryAndFinalizeCAS(t *testing.T) {
 	}
 }
 
+func TestSupersedePendingActionsAndDismissOptions(t *testing.T) {
+	ctx := context.Background()
+	base, err := l1store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open base store: %v", err)
+	}
+	t.Cleanup(func() { _ = base.Close() })
+	bs, err := brainstore.New(base)
+	if err != nil {
+		t.Fatalf("brainstore.New: %v", err)
+	}
+
+	up, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:     "T_SUP",
+		ChannelID:   "C_OPS",
+		ChannelName: "ops",
+		ChannelKind: "public_channel",
+		ThreadTS:    "1735000000.000100",
+		Messages: []brainstore.ThreadMessage{
+			{MessageTS: "1735000000.000100", AuthorName: "Mariana", RenderedText: "Prorrogou?"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("seed thread: %v", err)
+	}
+	tid := up.Thread.ID
+
+	oldReply, _ := bs.InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID:  tid,
+		FlowRunID: "fr_1",
+		Kind:      brainstore.ActionKindSlackReply,
+		Status:    brainstore.ActionStatusPendingOversee,
+		Title:     "Old reply",
+	})
+	oldMem, _ := bs.InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID:  tid,
+		FlowRunID: "fr_1",
+		Kind:      brainstore.ActionKindMemoryFact,
+		Status:    brainstore.ActionStatusPendingOversee,
+		Title:     "Old memory",
+	})
+	newReply, _ := bs.InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID:  tid,
+		FlowRunID: "fr_2",
+		Kind:      brainstore.ActionKindSlackReply,
+		Status:    brainstore.ActionStatusPendingOversee,
+		Title:     "New reply",
+	})
+	executedItem, _ := bs.InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID:  tid,
+		FlowRunID: "fr_0",
+		Kind:      brainstore.ActionKindSlackReply,
+		Status:    brainstore.ActionStatusExecuted,
+		Title:     "Already executed",
+	})
+
+	// 1. Supersede only slack_reply from runs != fr_2.
+	sup1, err := bs.SupersedePendingActionsForThread(ctx, tid, "fr_2", []string{brainstore.ActionKindSlackReply}, "Newer run")
+	if err != nil {
+		t.Fatalf("SupersedePendingActionsForThread(kinds): %v", err)
+	}
+	if len(sup1) != 1 || sup1[0].ID != oldReply.ID || sup1[0].Status != brainstore.ActionStatusSuperseded {
+		t.Fatalf("expected only oldReply superseded, got %+v", sup1)
+	}
+	if got, _ := bs.GetActionItem(ctx, oldMem.ID); got.Status != brainstore.ActionStatusPendingOversee {
+		t.Fatalf("expected oldMem still pending_oversee, got %s", got.Status)
+	}
+	if got, _ := bs.GetActionItem(ctx, newReply.ID); got.Status != brainstore.ActionStatusPendingOversee {
+		t.Fatalf("expected newReply preserved (excluded flow run), got %s", got.Status)
+	}
+	if got, _ := bs.GetActionItem(ctx, executedItem.ID); got.Status != brainstore.ActionStatusExecuted {
+		t.Fatalf("expected executedItem untouched, got %s", got.Status)
+	}
+
+	// 2. Dismiss newReply with DismissOnly=true -> records dismissed=true, rule_saved absent.
+	dismissed, err := bs.RejectActionItemWithOptions(ctx, newReply.ID, brainstore.RejectActionOptions{
+		Reason:      "Dismissed",
+		DismissOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("RejectActionItemWithOptions(dismiss): %v", err)
+	}
+	if dismissed.Status != brainstore.ActionStatusRejected || dismissed.Result["dismissed"] != true {
+		t.Fatalf("expected dismissed=true on rejected action, got %+v", dismissed)
+	}
+	if _, hasRule := dismissed.Result["rule_saved"]; hasRule {
+		t.Fatalf("expected no rule_saved flag on dismiss-only action, got %+v", dismissed.Result)
+	}
+
+	// 3. Supersede all remaining pending items (oldMem).
+	sup2, err := bs.SupersedePendingActionsForThread(ctx, tid, "", nil, "Sweep")
+	if err != nil {
+		t.Fatalf("SupersedePendingActionsForThread(all): %v", err)
+	}
+	if len(sup2) != 1 || sup2[0].ID != oldMem.ID {
+		t.Fatalf("expected oldMem superseded, got %+v", sup2)
+	}
+	if pending, _ := bs.PendingOverseeCount(ctx); pending != 0 {
+		t.Fatalf("expected pending count 0, got %d", pending)
+	}
+}
+
 

@@ -58,6 +58,14 @@ function isSafeExternalUrl(raw?: string): boolean {
   return /^https?:\/\//i.test(raw.trim());
 }
 
+function isDismissedAction(act: ActionItem): boolean {
+  return act.status === 'rejected' && act.result?.dismissed === true;
+}
+
+function hasSavedCalibrationRule(act: ActionItem): boolean {
+  return act.result?.rule_saved === true;
+}
+
 function formatCompactAge(isoOrDate: string | undefined | null, nowMs: number): string {
   if (!isoOrDate) return '';
   const ts = Date.parse(isoOrDate);
@@ -722,11 +730,61 @@ export function BrainInboxView({
     }
   };
 
-  const handleRejectAndCalibrate = async (act: ActionItem) => {
+  const handleDismissAction = async (
+    act: ActionItem,
+    pairedReactionAct?: ActionItem,
+  ) => {
     if (!selectedThread) return;
-    const cleanReason =
-      calibrationReason.trim() ||
-      `Não executar ${act.kind} automaticamente neste padrão de conversa.`;
+    const targetThreadId = selectedThread.id;
+    setBusyActionId(act.id);
+    setErrorBanner(null);
+    try {
+      const res = await brainApi.rejectAction(act.id, {
+        dismiss_only: true,
+      });
+      onActionUpdated(
+        targetThreadId,
+        res.action,
+        undefined,
+        res.calibration_case,
+        res.pending_oversee_total,
+      );
+      if (pairedReactionAct && pairedReactionAct.status === 'pending_oversee') {
+        const rRes = await brainApi
+          .rejectAction(pairedReactionAct.id, { dismiss_only: true })
+          .catch(() => null);
+        if (rRes) {
+          onActionUpdated(
+            targetThreadId,
+            rRes.action,
+            undefined,
+            rRes.calibration_case,
+            rRes.pending_oversee_total,
+          );
+        }
+      }
+      if (calibratingActionId === act.id) {
+        setCalibratingActionId(null);
+        setCalibrationReason('');
+      }
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Falha ao dispensar ação.');
+    } finally {
+      setBusyActionId(null);
+    }
+  };
+
+  const handleRejectAndCalibrate = async (
+    act: ActionItem,
+    pairedReactionAct?: ActionItem,
+  ) => {
+    if (!selectedThread) return;
+    const cleanReason = calibrationReason.trim();
+    if (!cleanReason) {
+      await handleDismissAction(act, pairedReactionAct);
+      return;
+    }
+    const targetThreadId = selectedThread.id;
     setBusyActionId(act.id);
     setErrorBanner(null);
     try {
@@ -735,12 +793,26 @@ export function BrainInboxView({
         append_rule: true,
       });
       onActionUpdated(
-        selectedThread.id,
+        targetThreadId,
         res.action,
         undefined,
         res.calibration_case,
         res.pending_oversee_total,
       );
+      if (pairedReactionAct && pairedReactionAct.status === 'pending_oversee') {
+        const rRes = await brainApi
+          .rejectAction(pairedReactionAct.id, { dismiss_only: true })
+          .catch(() => null);
+        if (rRes) {
+          onActionUpdated(
+            targetThreadId,
+            rRes.action,
+            undefined,
+            rRes.calibration_case,
+            rRes.pending_oversee_total,
+          );
+        }
+      }
       setCalibratingActionId(null);
       setCalibrationReason('');
       setActionBanner('Ação dispensada e regra adicionada em calibration_rules.md.');
@@ -935,18 +1007,22 @@ export function BrainInboxView({
   );
 
   const visibleDockItemsCount =
-    companionActions.filter((a) =>
-      [
-        'pending_oversee',
-        'failed',
-        'approved',
-        'executed',
-        'executing',
-        'rejected',
-      ].includes(a.status),
+    companionActions.filter(
+      (a) =>
+        [
+          'pending_oversee',
+          'failed',
+          'approved',
+          'executed',
+          'executing',
+        ].includes(a.status) ||
+        (a.status === 'rejected' && !isDismissedAction(a)),
     ).length +
-    replyActions.filter((a) => ['pending_oversee', 'failed', 'rejected'].includes(a.status))
-      .length;
+    replyActions.filter(
+      (a) =>
+        ['pending_oversee', 'failed'].includes(a.status) ||
+        (a.status === 'rejected' && !isDismissedAction(a)),
+    ).length;
 
   const projectSlugSet = new Set<string>(['auto']);
   for (const p of projects) {
@@ -963,10 +1039,13 @@ export function BrainInboxView({
   }
   const projectSlugOptions = Array.from(projectSlugSet);
 
-  const renderInlineCalibrateBar = (act: ActionItem) => (
+  const renderInlineCalibrateBar = (
+    act: ActionItem,
+    pairedReactionAct?: ActionItem,
+  ) => (
     <div
       key={`calib-${act.id}`}
-      className="flex items-center gap-2 border-b border-line-subtle bg-canvas px-3 py-2 last:border-b-0"
+      className="flex flex-wrap items-center gap-2 border-b border-line-subtle bg-canvas px-3 py-2 last:border-b-0"
     >
       <input
         ref={calibrateInputRef}
@@ -977,7 +1056,7 @@ export function BrainInboxView({
         onKeyDown={(e) => {
           if (e.key === 'Enter') {
             e.preventDefault();
-            void handleRejectAndCalibrate(act);
+            void handleRejectAndCalibrate(act, pairedReactionAct);
           } else if (e.key === 'Escape') {
             e.preventDefault();
             setCalibratingActionId(null);
@@ -985,16 +1064,25 @@ export function BrainInboxView({
           }
         }}
         placeholder="O que fazer diferente? (vira regra)"
-        className="h-7 min-w-0 flex-1 rounded-md border border-line bg-surface px-2.5 text-[12px] text-ink outline-none focus:border-accent"
+        className="h-7 min-w-[180px] flex-1 rounded-md border border-line bg-surface px-2.5 text-[12px] text-ink outline-none focus:border-accent"
       />
       <Button
         variant="primary"
         size="xs"
         loading={busyActionId === act.id}
-        onClick={() => void handleRejectAndCalibrate(act)}
+        disabled={!calibrationReason.trim()}
+        onClick={() => void handleRejectAndCalibrate(act, pairedReactionAct)}
       >
-        Salvar
+        Salvar regra
       </Button>
+      <button
+        type="button"
+        disabled={busyActionId === act.id}
+        onClick={() => void handleDismissAction(act, pairedReactionAct)}
+        className="rounded px-1.5 py-1 text-[11.5px] text-ink-secondary transition-colors hover:bg-elevated hover:text-ink cursor-pointer disabled:opacity-50"
+      >
+        Só dispensar
+      </button>
       <button
         type="button"
         disabled={busyActionId === act.id}
@@ -1535,12 +1623,22 @@ export function BrainInboxView({
                                     </button>
                                     <button
                                       type="button"
-                                      title="Rejeitar e calibrar"
+                                      title="Rejeitar e salvar regra de calibração"
+                                      disabled={busyActionId === act.id}
                                       onClick={() => {
                                         setCalibratingActionId(act.id);
                                         setCalibrationReason('');
                                       }}
-                                      className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-muted transition-colors hover:bg-status-danger-soft hover:text-status-danger cursor-pointer"
+                                      className="rounded px-1.5 py-0.5 text-[11.5px] text-ink-muted transition-colors hover:bg-elevated hover:text-ink cursor-pointer disabled:opacity-50"
+                                    >
+                                      Calibrar
+                                    </button>
+                                    <button
+                                      type="button"
+                                      title="Dispensar"
+                                      disabled={busyActionId === act.id}
+                                      onClick={() => void handleDismissAction(act)}
+                                      className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-muted transition-colors hover:bg-status-danger-soft hover:text-status-danger cursor-pointer disabled:opacity-50"
                                     >
                                       <X className="h-3.5 w-3.5" />
                                     </button>
@@ -1664,12 +1762,22 @@ export function BrainInboxView({
                                     </button>
                                     <button
                                       type="button"
-                                      title="Rejeitar e calibrar"
+                                      title="Rejeitar e salvar regra de calibração"
+                                      disabled={busyActionId === act.id}
                                       onClick={() => {
                                         setCalibratingActionId(act.id);
                                         setCalibrationReason('');
                                       }}
-                                      className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-muted transition-colors hover:bg-status-danger-soft hover:text-status-danger cursor-pointer"
+                                      className="rounded px-1.5 py-0.5 text-[11.5px] text-ink-muted transition-colors hover:bg-elevated hover:text-ink cursor-pointer disabled:opacity-50"
+                                    >
+                                      Calibrar
+                                    </button>
+                                    <button
+                                      type="button"
+                                      title="Dispensar"
+                                      disabled={busyActionId === act.id}
+                                      onClick={() => void handleDismissAction(act)}
+                                      className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-muted transition-colors hover:bg-status-danger-soft hover:text-status-danger cursor-pointer disabled:opacity-50"
                                     >
                                       <X className="h-3.5 w-3.5" />
                                     </button>
@@ -1755,12 +1863,22 @@ export function BrainInboxView({
                                     </button>
                                     <button
                                       type="button"
-                                      title="Rejeitar e calibrar"
+                                      title="Rejeitar e salvar regra de calibração"
+                                      disabled={busyActionId === act.id}
                                       onClick={() => {
                                         setCalibratingActionId(act.id);
                                         setCalibrationReason('');
                                       }}
-                                      className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-muted transition-colors hover:bg-status-danger-soft hover:text-status-danger cursor-pointer"
+                                      className="rounded px-1.5 py-0.5 text-[11.5px] text-ink-muted transition-colors hover:bg-elevated hover:text-ink cursor-pointer disabled:opacity-50"
+                                    >
+                                      Calibrar
+                                    </button>
+                                    <button
+                                      type="button"
+                                      title="Dispensar"
+                                      disabled={busyActionId === act.id}
+                                      onClick={() => void handleDismissAction(act)}
+                                      className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-muted transition-colors hover:bg-status-danger-soft hover:text-status-danger cursor-pointer disabled:opacity-50"
                                     >
                                       <X className="h-3.5 w-3.5" />
                                     </button>
@@ -1894,12 +2012,22 @@ export function BrainInboxView({
                                   </button>
                                   <button
                                     type="button"
-                                    title="Rejeitar e calibrar"
+                                    title="Rejeitar e salvar regra de calibração"
+                                    disabled={busyActionId === act.id}
                                     onClick={() => {
                                       setCalibratingActionId(act.id);
                                       setCalibrationReason('');
                                     }}
-                                    className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-muted transition-colors hover:bg-status-danger-soft hover:text-status-danger cursor-pointer"
+                                    className="rounded px-1.5 py-0.5 text-[11.5px] text-ink-muted transition-colors hover:bg-elevated hover:text-ink cursor-pointer disabled:opacity-50"
+                                  >
+                                    Calibrar
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="Dispensar"
+                                    disabled={busyActionId === act.id}
+                                    onClick={() => void handleDismissAction(act)}
+                                    className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-muted transition-colors hover:bg-status-danger-soft hover:text-status-danger cursor-pointer disabled:opacity-50"
                                   >
                                     <X className="h-3.5 w-3.5" />
                                   </button>
@@ -2017,13 +2145,14 @@ export function BrainInboxView({
                           );
                         }
 
-                        if (act.status === 'rejected') {
+                        if (act.status === 'rejected' && !isDismissedAction(act)) {
                           return (
                             <div
                               key={act.id}
                               className="flex min-h-[36px] items-center border-b border-line-subtle px-3.5 py-1.5 text-[12px] text-ink-muted opacity-70 last:border-b-0"
                             >
-                              ✕ {act.title || act.kind} dispensado · regra salva
+                              ✕ {act.title || act.kind} dispensado
+                              {hasSavedCalibrationRule(act) ? ' · regra salva' : ''}
                             </div>
                           );
                         }
@@ -2034,9 +2163,13 @@ export function BrainInboxView({
                       {/* 2. Natural Borderless Reply Composer */}
                       {replyActions.map((act) => {
                         const isFailed = act.status === 'failed';
+                        const replyPairedReaction =
+                          !isFailed && act.id === pendingReplyAct?.id
+                            ? pairedPendingReaction
+                            : undefined;
                         if (act.status === 'pending_oversee' || isFailed) {
                           if (calibratingActionId === act.id) {
-                            return renderInlineCalibrateBar(act);
+                            return renderInlineCalibrateBar(act, replyPairedReaction);
                           }
 
                           const seedPayload = act.final_payload ?? act.payload;
@@ -2112,12 +2245,24 @@ export function BrainInboxView({
                                 <div className="flex items-center gap-1.5">
                                   <button
                                     type="button"
-                                    title="Rejeitar rascunho e calibrar"
+                                    title="Rejeitar rascunho e salvar regra de calibração"
+                                    disabled={busyActionId === act.id}
                                     onClick={() => {
                                       setCalibratingActionId(act.id);
                                       setCalibrationReason('');
                                     }}
-                                    className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-muted transition-colors hover:bg-status-danger-soft hover:text-status-danger cursor-pointer"
+                                    className="rounded px-1.5 py-0.5 text-[11.5px] text-ink-muted transition-colors hover:bg-elevated hover:text-ink cursor-pointer disabled:opacity-50"
+                                  >
+                                    Calibrar
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="Dispensar rascunho"
+                                    disabled={busyActionId === act.id}
+                                    onClick={() =>
+                                      void handleDismissAction(act, replyPairedReaction)
+                                    }
+                                    className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-muted transition-colors hover:bg-status-danger-soft hover:text-status-danger cursor-pointer disabled:opacity-50"
                                   >
                                     <X className="h-3.5 w-3.5" />
                                   </button>
@@ -2141,13 +2286,14 @@ export function BrainInboxView({
                           );
                         }
 
-                        if (act.status === 'rejected') {
+                        if (act.status === 'rejected' && !isDismissedAction(act)) {
                           return (
                             <div
                               key={act.id}
                               className="flex min-h-[36px] items-center border-b border-line-subtle px-3.5 py-1.5 text-[12px] text-ink-muted opacity-70 last:border-b-0"
                             >
-                              ✕ Resposta dispensada · regra salva
+                              ✕ Resposta dispensada
+                              {hasSavedCalibrationRule(act) ? ' · regra salva' : ''}
                             </div>
                           );
                         }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"sync"
 	"time"
@@ -91,11 +92,12 @@ type RunInput struct {
 }
 
 // RunResult contains the persisted FlowRun trace, proposed or persisted ActionItems,
-// and any 1:1 linked Open Litchi ThreadWorkspace.
+// superseded prior pending ActionItems, and any 1:1 linked Open Litchi ThreadWorkspace.
 type RunResult struct {
 	Run             *brainstore.FlowRun         `json:"run"`
 	ProposedActions []brainstore.ActionItem     `json:"proposed_actions"`
 	PersistedItems  []brainstore.ActionItem     `json:"actions,omitempty"`
+	SupersededItems []brainstore.ActionItem     `json:"superseded_actions,omitempty"`
 	Workspace       *brainstore.ThreadWorkspace `json:"workspace,omitempty"`
 }
 
@@ -104,6 +106,11 @@ type outboxRule struct {
 	defaultPolicy  string
 	minConfidence  float64
 	maxBlastRadius float64
+}
+
+type resolvedDraft struct {
+	draft  ProposedDraft
+	policy string
 }
 
 type waveNodeOutcome struct {
@@ -277,10 +284,6 @@ func (e *Engine) ExecuteFlow(ctx context.Context, in RunInput) (*RunResult, erro
 	}
 
 	// Route drafts from activated producer nodes through activated outbox nodes.
-	type resolvedDraft struct {
-		draft  ProposedDraft
-		policy string
-	}
 	var finalDrafts []resolvedDraft
 	incomingByOutbox := make(map[string][]map[string]any)
 	dispatchedByOutbox := make(map[string][]map[string]any)
@@ -325,6 +328,8 @@ func (e *Engine) ExecuteFlow(ctx context.Context, in RunInput) (*RunResult, erro
 			}
 		}
 	}
+
+	finalDrafts = dedupeResolvedDrafts(finalDrafts)
 
 	// Enrich activated Outbox traces with incoming_drafts and dispatched_actions BEFORE persisting FlowRun.
 	for i := range traces {
@@ -420,7 +425,21 @@ func (e *Engine) ExecuteFlow(ctx context.Context, in RunInput) (*RunResult, erro
 		}, nil
 	}
 
-	// Live mode: persist ActionItems and auto-execute those with policy == "auto".
+	// Live mode: supersede stale pending_oversee actions from prior runs on this thread,
+	// then persist the fresh ActionItems and auto-execute those with policy == "auto".
+	var superseded []brainstore.ActionItem
+	if e.store != nil && strings.TrimSpace(in.Thread.ID) != "" && runStatus == "completed" {
+		if sup, sErr := e.store.SupersedePendingActionsForThread(
+			ctx,
+			in.Thread.ID,
+			savedRun.ID,
+			nil,
+			"Superseded by newer flow run",
+		); sErr == nil && len(sup) > 0 {
+			superseded = sup
+		}
+	}
+
 	persisted := make([]brainstore.ActionItem, 0, len(finalDrafts))
 	var latestWS *brainstore.ThreadWorkspace
 
@@ -481,8 +500,57 @@ func (e *Engine) ExecuteFlow(ctx context.Context, in RunInput) (*RunResult, erro
 		Run:             savedRun,
 		ProposedActions: persisted,
 		PersistedItems:  persisted,
+		SupersededItems: superseded,
 		Workspace:       latestWS,
 	}, nil
+}
+
+func dedupeResolvedDrafts(drafts []resolvedDraft) []resolvedDraft {
+	if len(drafts) <= 1 {
+		return drafts
+	}
+	out := make([]resolvedDraft, 0, len(drafts))
+	seen := make(map[string]int, len(drafts))
+	for _, rd := range drafts {
+		key := resolvedDraftDedupeKey(rd.draft)
+		if idx, exists := seen[key]; exists {
+			if rd.draft.Confidence >= out[idx].draft.Confidence {
+				out[idx] = rd
+			}
+			continue
+		}
+		seen[key] = len(out)
+		out = append(out, rd)
+	}
+	return out
+}
+
+func resolvedDraftDedupeKey(d ProposedDraft) string {
+	norm := func(s string) string {
+		return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(s)), " "))
+	}
+	switch d.Kind {
+	case brainstore.ActionKindSlackReply:
+		return brainstore.ActionKindSlackReply
+	case brainstore.ActionKindResolveItems:
+		return brainstore.ActionKindResolveItems
+	case brainstore.ActionKindLitchiWorkspace:
+		slug := norm(cfgString(d.Payload, "project_slug", "auto"))
+		return brainstore.ActionKindLitchiWorkspace + ":" + slug
+	case brainstore.ActionKindSlackReaction:
+		emoji := norm(firstNonEmpty(cfgString(d.Payload, "emoji", ""), cfgString(d.Payload, "reaction", "")))
+		return brainstore.ActionKindSlackReaction + ":" + emoji
+	case brainstore.ActionKindMemoryFact:
+		fact := norm(firstNonEmpty(cfgString(d.Payload, "fact", ""), cfgString(d.Payload, "text", ""), d.Title))
+		return brainstore.ActionKindMemoryFact + ":" + fact
+	case brainstore.ActionKindSlackOutreach:
+		ch := norm(firstNonEmpty(cfgString(d.Payload, "channel", ""), cfgString(d.Payload, "channel_id", "")))
+		txt := norm(firstNonEmpty(cfgString(d.Payload, "text", ""), d.Title))
+		return brainstore.ActionKindSlackOutreach + ":" + ch + ":" + txt
+	default:
+		txt := norm(firstNonEmpty(cfgString(d.Payload, "summary", ""), cfgString(d.Payload, "text", ""), d.Title))
+		return d.Kind + ":" + txt
+	}
 }
 
 func (e *Engine) executeSingleNode(
@@ -816,10 +884,15 @@ func (e *Engine) executeSingleNode(
 		var drafts []ProposedDraft
 		hasParsedAgentOutput := false
 		providerUsed := "heuristic_fallback"
+		agentErrMsg := ""
 		allowAgents := mode != brainstore.FlowRunModeDryRun || in.RunAgents
 
 		if allowAgents && e.agentRunner != nil && e.workspace != nil && agentID != "" {
-			if agentSpec, err := e.workspace.GetAgent(agentID); err == nil && agentSpec != nil {
+			agentSpec, err := e.workspace.GetAgent(agentID)
+			if err != nil {
+				agentErrMsg = fmt.Sprintf("load agent %q: %v", agentID, err)
+				log.Printf("[brain-circuit] agent %s fallback: %s", agentID, agentErrMsg)
+			} else if agentSpec != nil {
 				sysPrompt := buildSystemPromptWithAgentDocs(e.workspace, *agentSpec, extraFiles)
 				userPrompt := buildAgentSynthesisPrompt(contextSnap, transcript, signalsSnap, in.Thread, outputMode)
 				rawJSON, execErr := e.agentRunner.ExecuteJSON(ctx, agents.ExecuteRequest{
@@ -831,8 +904,15 @@ func (e *Engine) executeSingleNode(
 					SystemPrompt: sysPrompt,
 					UserPrompt:   userPrompt,
 				}, nil)
-				if execErr == nil {
-					if parsed, pErr := parseSynthesizedActions(node.ID, rawJSON, signalsSnap, in.Thread, in.Messages, outputMode); pErr == nil && (len(parsed) > 0 || outputMode == "reply_only") {
+				if execErr != nil {
+					agentErrMsg = execErr.Error()
+					log.Printf("[brain-circuit] agent %s (%s) execution failed, using fallback: %v", agentSpec.ID, agents.NormalizeHarness(agentSpec.Harness), execErr)
+				} else {
+					parsed, pErr := parseSynthesizedActions(node.ID, rawJSON, signalsSnap, in.Thread, in.Messages, outputMode)
+					if pErr != nil {
+						agentErrMsg = fmt.Sprintf("parse agent output: %v", pErr)
+						log.Printf("[brain-circuit] agent %s (%s) JSON parse failed, using fallback: %v", agentSpec.ID, agents.NormalizeHarness(agentSpec.Harness), pErr)
+					} else {
 						drafts = parsed
 						hasParsedAgentOutput = true
 						providerUsed = agentSpec.ID + ":" + agents.NormalizeHarness(agentSpec.Harness)
@@ -841,7 +921,7 @@ func (e *Engine) executeSingleNode(
 			}
 		}
 
-		if !hasParsedAgentOutput && len(drafts) == 0 {
+		if !hasParsedAgentOutput {
 			drafts = fallbackSynthesizeActions(node.ID, signalsSnap, in.Thread, in.Messages, outputMode)
 		}
 
@@ -853,8 +933,22 @@ func (e *Engine) executeSingleNode(
 		summary := fmt.Sprintf("Synthesized %d action(s) [%s] via %s", len(drafts), strings.Join(kinds, ", "), providerUsed)
 		if mode == brainstore.FlowRunModeDryRun && !in.RunAgents {
 			summary += " (saved agent skipped in fast dry-run; enable run_agents to test)"
+		} else if agentErrMsg != "" {
+			summary += fmt.Sprintf(" (agent error: %s)", summarizeSnippet(agentErrMsg, 120))
 		}
 		dur := time.Since(nodeStart).Milliseconds()
+		nodeOut := map[string]any{
+			"agent_id":      agentID,
+			"output_mode":   outputMode,
+			"provider":      providerUsed,
+			"fallback_only": isFallbackOnly,
+			"draft_count":   len(drafts),
+			"kinds":         kinds,
+			"drafts":        serializeDraftsForTrace(drafts),
+		}
+		if agentErrMsg != "" {
+			nodeOut["agent_error"] = agentErrMsg
+		}
 		return waveNodeOutcome{
 			nodeID: node.ID,
 			status: brainstore.NodeStatusActivated,
@@ -873,15 +967,7 @@ func (e *Engine) executeSingleNode(
 					"signals":             cloneAnyMap(signalsSnap),
 					"transcript":          transcript,
 				},
-				Output: map[string]any{
-					"agent_id":      agentID,
-					"output_mode":   outputMode,
-					"provider":      providerUsed,
-					"fallback_only": isFallbackOnly,
-					"draft_count":   len(drafts),
-					"kinds":         kinds,
-					"drafts":        serializeDraftsForTrace(drafts),
-				},
+				Output: nodeOut,
 			},
 		}
 
