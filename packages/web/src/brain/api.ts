@@ -411,7 +411,10 @@ export const brainApi = {
     ),
 
   // Slack & Threads
-  getSlackStatus: () => request<SlackStatusResponse>('/api/v1/brain/slack/status'),
+  getSlackStatus: (forceRefresh = false) =>
+    request<SlackStatusResponse>(
+      forceRefresh ? '/api/v1/brain/slack/status?refresh=1' : '/api/v1/brain/slack/status',
+    ),
 
   startLoginAuto: (workspaceUrl?: string) =>
     request<{ ok: boolean; login_job: SlackStatusResponse['login_job'] }>(

@@ -471,7 +471,7 @@ if [[ "$DO_INSTALL" -eq 1 ]]; then
     <key>HOME</key>
     <string>${HOME}</string>
     <key>PATH</key>
-    <string>${DEST_APP}/Contents/Resources/bin:${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/Applications/Tailscale.app/Contents/MacOS:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>${DEST_APP}/Contents/Resources/bin:${HOME}/.local/bin:${HOME}/.homebrew/bin:${HOME}/homebrew/bin:${HOME}/.bun/bin:${HOME}/.cargo/bin:${HOME}/go/bin:/opt/homebrew/bin:/usr/local/bin:/Applications/Tailscale.app/Contents/MacOS:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
   <key>WorkingDirectory</key>
   <string>${DATA_DIR}</string>

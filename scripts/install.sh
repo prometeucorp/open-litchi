@@ -562,7 +562,7 @@ install_macos_launch_agent() {
     <key>HOME</key>
     <string>${HOME}</string>
     <key>PATH</key>
-    <string>${INSTALL_DIR}:/opt/homebrew/bin:/usr/local/bin:/Applications/Tailscale.app/Contents/MacOS:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>${INSTALL_DIR}:${HOME}/.local/bin:${HOME}/.homebrew/bin:${HOME}/homebrew/bin:${HOME}/.bun/bin:${HOME}/.cargo/bin:${HOME}/go/bin:/opt/homebrew/bin:/usr/local/bin:/Applications/Tailscale.app/Contents/MacOS:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
   <key>WorkingDirectory</key>
   <string>${DATA_DIR}</string>

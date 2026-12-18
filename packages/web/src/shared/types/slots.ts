@@ -36,5 +36,6 @@ export interface SettingsExtensionTab {
   label: string;
   icon: ReactNode;
   count?: number;
+  onRefresh?: () => void | Promise<void>;
   render: () => ReactNode;
 }
