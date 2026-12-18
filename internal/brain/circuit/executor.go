@@ -1511,7 +1511,7 @@ func (e *Engine) ExecuteActionItem(
 				item.Status = brainstore.ActionStatusExecuting
 				_, _ = e.store.UpdateActionItem(pCtx, item)
 			}
-			cnt, rErr := e.store.ResolveOpenItemsForThread(pCtx, item.ThreadID, reason)
+			cnt, rErr := e.store.ResolveOpenItemsForThreadExcludingRun(pCtx, item.ThreadID, item.FlowRunID, reason)
 			pCancel()
 			if rErr != nil {
 				execErr = rErr

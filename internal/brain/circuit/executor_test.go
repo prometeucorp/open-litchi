@@ -1060,3 +1060,114 @@ EOF
 		t.Fatalf("expected outbox dispatched_actions (%d) to match surviving ProposedActions (%d)", len(dispatched), len(res.ProposedActions))
 	}
 }
+
+func TestAutoResolveItemsDoesNotCloseSiblingDraftsInSameRun(t *testing.T) {
+	_, wsMgr, bs, _ := newTestCircuitEnv(t)
+	ctx := context.Background()
+
+	up, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:     "T_RES",
+		ChannelID:   "C_OPS",
+		ChannelName: "ops",
+		ChannelKind: "public_channel",
+		ThreadTS:    "1735003000.000100",
+		Messages: []brainstore.ThreadMessage{
+			{MessageTS: "1735003000.000100", AuthorName: "Mariana", RenderedText: "Resolvido, contratos prorrogados!"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("seed thread: %v", err)
+	}
+
+	// Seed an active followup_watch from an earlier run that SHOULD be resolved.
+	priorWatch, err := bs.InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID:  up.Thread.ID,
+		FlowRunID: "fr_earlier",
+		Kind:      brainstore.ActionKindFollowupWatch,
+		Policy:    brainstore.ActionPolicyAuto,
+		Status:    brainstore.ActionStatusExecuted,
+		Title:     "Prior active watch",
+	})
+	if err != nil {
+		t.Fatalf("insert prior watch: %v", err)
+	}
+
+	// Agent emits high-confidence resolve_items (auto-executed) + lower-confidence memory_fact (pending_oversee).
+	fakeScript := filepath.Join(t.TempDir(), "fake-codex-resolve")
+	scriptBody := "#!/bin/sh\n" +
+		`cat <<'EOF'
+{"actions":[
+  {"kind":"resolve_items","title":"Close open items","confidence":0.98,"blast_radius":0.0,"payload":{"reason":"Issue resolved"}},
+  {"kind":"memory_fact","title":"Save decision","confidence":0.70,"blast_radius":0.2,"payload":{"fact":"BMP disbursement date extended to 15 days"}}
+]}
+EOF
+`
+	if wErr := os.WriteFile(fakeScript, []byte(scriptBody), 0o755); wErr != nil {
+		t.Fatalf("write fake codex: %v", wErr)
+	}
+	runner := agents.NewRunner()
+	runner.DisableHostPath = true
+	runner.BinaryPaths = map[string]string{agents.HarnessCodex: fakeScript}
+
+	eng := NewEngine(EngineConfig{
+		Workspace:   wsMgr,
+		Store:       bs,
+		AgentRunner: runner,
+	})
+
+	flow := workspace.FlowSpec{
+		ID:      "auto-resolve-test",
+		Name:    "Auto Resolve Test",
+		Enabled: true,
+		Nodes: []workspace.NodeSpec{
+			{ID: "n_tr", Type: workspace.NodeTypeTrigger, Config: map[string]any{}},
+			{ID: "n_ag", Type: workspace.NodeTypeAgent, Config: map[string]any{"agent_id": "slack-twin"}},
+			{ID: "n_out", Type: workspace.NodeTypeOutbox, Config: map[string]any{
+				"default_policy": "by_confidence",
+				"auto_rule": map[string]any{
+					"min_confidence":   0.90,
+					"max_blast_radius": 0.5,
+				},
+			}},
+		},
+		Edges: []workspace.EdgeSpec{
+			{ID: "e1", From: "n_tr", To: "n_ag"},
+			{ID: "e2", From: "n_ag", To: "n_out"},
+		},
+	}
+
+	res, err := eng.ExecuteFlow(ctx, RunInput{
+		Flow:          flow,
+		Thread:        *up.Thread,
+		Messages:      up.Messages,
+		Mode:          brainstore.FlowRunModeLive,
+		TriggerSource: "ws",
+	})
+	if err != nil {
+		t.Fatalf("ExecuteFlow live: %v", err)
+	}
+	if len(res.PersistedItems) != 2 {
+		t.Fatalf("expected 2 persisted items, got %+v", res.PersistedItems)
+	}
+
+	// Prior watch MUST be resolved.
+	reloadedWatch, err := bs.GetActionItem(ctx, priorWatch.ID)
+	if err != nil || reloadedWatch.Status != brainstore.ActionStatusResolved {
+		t.Fatalf("expected prior watch resolved, got err=%v item=%+v", err, reloadedWatch)
+	}
+
+	// Sibling memory_fact from the SAME run MUST remain pending_oversee (NOT closed by resolve_items)!
+	var memID string
+	for _, it := range res.PersistedItems {
+		if it.Kind == brainstore.ActionKindMemoryFact {
+			memID = it.ID
+		}
+	}
+	if memID == "" {
+		t.Fatalf("expected memory_fact in persisted items, got %+v", res.PersistedItems)
+	}
+	reloadedMem, err := bs.GetActionItem(ctx, memID)
+	if err != nil || reloadedMem.Status != brainstore.ActionStatusPendingOversee {
+		t.Fatalf("expected same-run memory_fact to stay pending_oversee, got err=%v item=%+v", err, reloadedMem)
+	}
+}

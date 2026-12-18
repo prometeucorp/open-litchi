@@ -1632,15 +1632,24 @@ func (s *Store) PendingOverseeCount(ctx context.Context) (int, error) {
 // ResolveOpenItemsForThread marks any open (pending_oversee, watching, or active followup_watch)
 // ActionItems on threadID as "resolved", recording reason in result_json, and returns the resolved count.
 func (s *Store) ResolveOpenItemsForThread(ctx context.Context, threadID, reason string) (int, error) {
+	return s.ResolveOpenItemsForThreadExcludingRun(ctx, threadID, "", reason)
+}
+
+// ResolveOpenItemsForThreadExcludingRun marks any open (pending_oversee, watching, or active
+// followup_watch) ActionItems on threadID as "resolved" while preserving items belonging to
+// excludeFlowRunID (when non-empty), so a resolve_items action does not sweep fresh sibling
+// drafts emitted in the same flow run.
+func (s *Store) ResolveOpenItemsForThreadExcludingRun(ctx context.Context, threadID, excludeFlowRunID, reason string) (int, error) {
 	threadID = strings.TrimSpace(threadID)
 	if threadID == "" {
 		return 0, nil
 	}
+	excludeFlowRunID = strings.TrimSpace(excludeFlowRunID)
 	reason = strings.TrimSpace(reason)
 
 	var resolvedCount int
 	err := s.base.WithWriteTx(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `
+		query := `
 			SELECT id, result_json
 			FROM brain_action_items
 			WHERE thread_id = ?
@@ -1648,13 +1657,19 @@ func (s *Store) ResolveOpenItemsForThread(ctx context.Context, threadID, reason 
 				status IN (?, ?)
 				OR (kind = ? AND status = ?)
 			  )
-		`,
+		`
+		args := []any{
 			threadID,
 			ActionStatusPendingOversee,
 			ActionStatusWatching,
 			ActionKindFollowupWatch,
 			ActionStatusExecuted,
-		)
+		}
+		if excludeFlowRunID != "" {
+			query += ` AND flow_run_id != ?`
+			args = append(args, excludeFlowRunID)
+		}
+		rows, err := tx.QueryContext(ctx, query, args...)
 		if err != nil {
 			return err
 		}
