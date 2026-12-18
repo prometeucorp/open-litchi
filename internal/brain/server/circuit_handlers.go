@@ -674,6 +674,15 @@ func (m *Module) runLiveFlowAndBroadcast(
 			PendingOverseeTotal: &pending,
 		})
 	}
+	for i := range res.SupersededItems {
+		itemCopy := res.SupersededItems[i]
+		m.broker.Publish(BrainStreamEnvelope{
+			Kind:                "action_item_upsert",
+			ActionItem:          &itemCopy,
+			UnreadTotal:         unread,
+			PendingOverseeTotal: &pending,
+		})
+	}
 	for i := range res.PersistedItems {
 		itemCopy := res.PersistedItems[i]
 		m.broker.Publish(BrainStreamEnvelope{
@@ -695,6 +704,39 @@ func (m *Module) runLiveFlowAndBroadcast(
 	}
 
 	return res, nil
+}
+
+func latestThreadMessageIsSelf(msgs []brainstore.ThreadMessage) bool {
+	if len(msgs) == 0 {
+		return false
+	}
+	return msgs[len(msgs)-1].IsSelf
+}
+
+// supersedePendingRepliesOnSelfMessage clears stale pending reply/reaction drafts
+// when the operator has already replied directly in Slack.
+func (m *Module) supersedePendingRepliesOnSelfMessage(ctx context.Context, threadID string) {
+	superseded, err := m.store.SupersedePendingActionsForThread(
+		ctx,
+		threadID,
+		"",
+		[]string{brainstore.ActionKindSlackReply, brainstore.ActionKindSlackReaction},
+		"Superseded by operator reply in Slack",
+	)
+	if err != nil || len(superseded) == 0 {
+		return
+	}
+	unread, _ := m.store.TotalUnreadCount(ctx)
+	pending, _ := m.store.PendingOverseeCount(ctx)
+	for i := range superseded {
+		itemCopy := superseded[i]
+		m.broker.Publish(BrainStreamEnvelope{
+			Kind:                "action_item_upsert",
+			ActionItem:          &itemCopy,
+			UnreadTotal:         unread,
+			PendingOverseeTotal: &pending,
+		})
+	}
 }
 
 // maybeTriggerLiveBrain implements the Live Brain auto-triage hook on OnThreadUpsert:
@@ -783,6 +825,10 @@ func (m *Module) maybeTriggerLiveBrain(th brainstore.IncomingThread, msgs []brai
 				if len(dbMsgs) > 0 {
 					curMsgs = dbMsgs
 				}
+			}
+
+			if latestThreadMessageIsSelf(curMsgs) {
+				m.supersedePendingRepliesOnSelfMessage(runCtx, curTh.ID)
 			}
 
 			dedupTS := strings.TrimSpace(curTh.LastMessageTS)
@@ -1131,16 +1177,32 @@ func (m *Module) handleRejectAction(w http.ResponseWriter, r *http.Request) {
 		Reason           string `json:"reason"`
 		ExpectedBehavior string `json:"expected_behavior"`
 		AppendRule       bool   `json:"append_rule"`
+		DismissOnly      bool   `json:"dismiss_only"`
 	}
 	if err := hub.DecodeJSONOptional(r, &body); err != nil {
 		hub.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	reason := firstNonEmpty(strings.TrimSpace(body.Reason), strings.TrimSpace(body.ExpectedBehavior), "Rejected during Oversee")
-	expected := firstNonEmpty(strings.TrimSpace(body.ExpectedBehavior), reason)
+	rawReason := strings.TrimSpace(body.Reason)
+	rawExpected := strings.TrimSpace(body.ExpectedBehavior)
+	ruleToAdd := ""
+	if !body.DismissOnly && body.AppendRule {
+		ruleToAdd = firstNonEmpty(rawExpected, rawReason)
+	}
 
-	updatedItem, err := m.store.RejectActionItemAtomic(r.Context(), id, reason)
+	defaultReason := "Rejected during Oversee"
+	if body.DismissOnly {
+		defaultReason = "Dismissed"
+	}
+	reason := firstNonEmpty(rawReason, rawExpected, defaultReason)
+	expected := firstNonEmpty(rawExpected, reason)
+
+	updatedItem, err := m.store.RejectActionItemWithOptions(r.Context(), id, brainstore.RejectActionOptions{
+		Reason:      reason,
+		DismissOnly: body.DismissOnly,
+		RuleSaved:   false,
+	})
 	if errors.Is(err, l1store.ErrNotFound) {
 		hub.WriteJSONError(w, http.StatusNotFound, "action item not found")
 		return
@@ -1154,15 +1216,32 @@ func (m *Module) handleRejectAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ruleAdded := ""
-	if body.AppendRule && expected != "" {
-		ruleAdded = expected
-		_ = m.workspace.AppendMarkdownBullet("calibration_rules.md", ruleAdded)
-	}
-	calCase := m.recordCalibrationCase(r.Context(), *updatedItem, "rejected", expected, ruleAdded)
+	postCtx, postCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+	defer postCancel()
 
-	unread, _ := m.store.TotalUnreadCount(r.Context())
-	pending, _ := m.store.PendingOverseeCount(r.Context())
+	var calCase *brainstore.CalibrationCase
+	var ruleSaveErr error
+	if !body.DismissOnly {
+		ruleAdded := ""
+		if ruleToAdd != "" {
+			if aErr := m.workspace.AppendMarkdownBullet("calibration_rules.md", ruleToAdd); aErr != nil {
+				ruleSaveErr = aErr
+				log.Printf("[brain] append calibration_rules.md failed for action %s: %v", id, aErr)
+			} else {
+				ruleAdded = ruleToAdd
+				if marked, mErr := m.store.MarkActionRuleSaved(postCtx, updatedItem.ID); mErr != nil {
+					ruleSaveErr = mErr
+					log.Printf("[brain] mark rule_saved failed for action %s: %v", id, mErr)
+				} else if marked != nil {
+					updatedItem = marked
+				}
+			}
+		}
+		calCase = m.recordCalibrationCase(postCtx, *updatedItem, "rejected", expected, ruleAdded)
+	}
+
+	unread, _ := m.store.TotalUnreadCount(postCtx)
+	pending, _ := m.store.PendingOverseeCount(postCtx)
 	m.broker.Publish(BrainStreamEnvelope{
 		Kind:                "action_item_upsert",
 		ActionItem:          updatedItem,
@@ -1170,8 +1249,8 @@ func (m *Module) handleRejectAction(w http.ResponseWriter, r *http.Request) {
 		PendingOverseeTotal: &pending,
 	})
 	if updatedItem.ThreadID != "" {
-		if th, msgs, tErr := m.store.GetThreadDetail(r.Context(), updatedItem.ThreadID); tErr == nil && th != nil {
-			tv := m.enrichSingleThread(r.Context(), *th)
+		if th, msgs, tErr := m.store.GetThreadDetail(postCtx, updatedItem.ThreadID); tErr == nil && th != nil {
+			tv := m.enrichSingleThread(postCtx, *th)
 			m.broker.Publish(BrainStreamEnvelope{
 				Kind:                "thread_upsert",
 				Thread:              &tv,
@@ -1180,6 +1259,11 @@ func (m *Module) handleRejectAction(w http.ResponseWriter, r *http.Request) {
 				PendingOverseeTotal: &pending,
 			})
 		}
+	}
+
+	if ruleSaveErr != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, fmt.Sprintf("action rejected, but failed to save calibration rule: %v", ruleSaveErr))
+		return
 	}
 
 	hub.WriteJSON(w, http.StatusOK, map[string]any{

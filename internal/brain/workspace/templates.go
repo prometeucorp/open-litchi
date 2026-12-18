@@ -142,7 +142,7 @@ nodes:
       channel_kinds: ["public_channel", "private_channel"]
       channels: ["#incidents", "#alerts", "#eng-prod", "#infra-prod"]
       require_mention: false
-      ignore_self_last_message: false
+      ignore_self_last_message: true
 
   - id: n_ctx
     type: context
@@ -291,7 +291,7 @@ nodes:
       channel_kinds: ["dm", "mpim", "public_channel", "private_channel"]
       channels: []
       require_mention: false
-      ignore_self_last_message: false
+      ignore_self_last_message: true
 
   - id: n_ctx_triage
     type: context

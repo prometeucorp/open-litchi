@@ -137,15 +137,16 @@ func buildAgentSynthesisPrompt(
 	sb.WriteString("### Allowed Action Kinds & Payload Schemas\n")
 	if mode == "reply_only" {
 		sb.WriteString("- `slack_reply`: payload `{ \"text\": \"...\", \"reaction\": \"eyes\" }`\n")
-		sb.WriteString("IMPORTANT: output_mode is `reply_only`. Emit ONLY `slack_reply` action(s) (or `\"actions\": []` if no reply should be sent). Do NOT emit `memory_fact`, `slack_outreach`, `followup_watch`, `resolve_items`, `organize`, or standalone `slack_reaction`.\n\n")
+		sb.WriteString("IMPORTANT: output_mode is `reply_only`. Emit at most ONE `slack_reply` action (or `\"actions\": []` if no reply should be sent, e.g. when the latest message is already from `(self)`). Do NOT emit `memory_fact`, `slack_outreach`, `followup_watch`, `resolve_items`, `organize`, or standalone `slack_reaction`.\n\n")
 	} else {
-		sb.WriteString("- `slack_reply`: payload `{ \"text\": \"...\", \"reaction\": \"eyes\" }`\n")
-		sb.WriteString("- `slack_reaction`: payload `{ \"emoji\": \"eyes\", \"reaction\": \"eyes\" }`\n")
+		sb.WriteString("- `slack_reply`: payload `{ \"text\": \"...\", \"reaction\": \"eyes\" }` (at most ONE per thread; omit if the latest message is already from `(self)` and addresses the thread)\n")
+		sb.WriteString("- `slack_reaction`: payload `{ \"emoji\": \"eyes\", \"reaction\": \"eyes\" }` (omit if already addressed by `(self)`)\n")
 		sb.WriteString("- `slack_outreach`: payload `{ \"channel\": \"#team-channel\", \"text\": \"...\" }`\n")
-		sb.WriteString("- `memory_fact`: payload `{ \"fact\": \"concise durable fact/decision\", \"text\": \"...\" }`\n")
+		sb.WriteString("- `memory_fact`: payload `{ \"fact\": \"concise durable fact/decision\", \"text\": \"...\" }` (ONLY emit for concrete, durable decisions/architectural facts/operational rules worth remembering long-term; NEVER copy raw questions, pings, or transient chat messages)\n")
 		sb.WriteString("- `followup_watch`: payload `{ \"summary\": \"what to follow up on\", \"due_at\": \"RFC3339 timestamp\", \"reaction\": \"eyes\" }`\n")
 		sb.WriteString("- `resolve_items`: payload `{ \"reason\": \"why prior open items are now resolved\" }`\n")
 		sb.WriteString("- `organize`: payload `{ \"summary\": \"structured task / note\", \"text\": \"...\" }`\n\n")
+		sb.WriteString("If no action is warranted (for instance, the operator `(self)` already replied and handled the thread), return `{\"actions\": []}`.\n\n")
 	}
 	sb.WriteString("### Required JSON Output Shape\n")
 	sb.WriteString("{\n  \"actions\": [\n    {\n      \"kind\": \"slack_reply\",\n      \"title\": \"Short UI label\",\n      \"rationale\": \"1-sentence why\",\n      \"confidence\": 0.88,\n      \"blast_radius\": 1.0,\n      \"payload\": { \"text\": \"...\", \"reaction\": \"eyes\" }\n    }\n  ]\n}\n\n")
@@ -351,20 +352,20 @@ func fallbackSynthesizeActions(
 	conf := signalFloat(signals, "confidence", 0.80)
 	blast := signalFloat(signals, "blast_radius", 1.0)
 	resolvesOpen := signalFloat(signals, "resolves_open_item", 0)
-	extractKnowledge := signalFloat(signals, "extract_knowledge", 0)
 	needsFollowup := signalFloat(signals, "needs_followup", 0)
 	needsEngage := signalFloat(signals, "needs_engage", 0)
 	needsAction := signalFloat(signals, "needs_action", 0)
 	engageMode := strings.ToLower(signalString(signals, "engage_mode", ""))
 	actionKind := strings.ToLower(signalString(signals, "action_kind", ""))
 
+	lastIsSelf := latestMessageIsSelf(messages)
 	lastText, lastAuthor := latestNonSelfMessage(thread, messages)
 	isPT := looksPortuguese(lastText)
 	replyTS := effectiveReplyThreadTS(thread)
 	lastTS := effectiveReactionTS(thread, messages)
 
 	if mode == "reply_only" {
-		if engageMode == "none" {
+		if engageMode == "none" || lastIsSelf {
 			return []ProposedDraft{}
 		}
 		replyText := buildFallbackReplyDraft(isPT, engageMode, actionKind, resolvesOpen, lastAuthor)
@@ -405,29 +406,9 @@ func fallbackSynthesizeActions(
 		})
 	}
 
-	if extractKnowledge >= 0.55 {
-		snippet := summarizeSnippet(lastText, 140)
-		chLabel := firstNonEmpty(thread.ChannelName, thread.ChannelID, "slack")
-		if !strings.HasPrefix(chLabel, "#") && thread.ChannelKind != "dm" {
-			chLabel = "#" + chLabel
-		}
-		fact := fmt.Sprintf("[%s] %s", chLabel, snippet)
-		if lastAuthor != "" {
-			fact = fmt.Sprintf("[%s · %s] %s", chLabel, lastAuthor, snippet)
-		}
-		drafts = append(drafts, ProposedDraft{
-			SourceNodeID: nodeID,
-			Kind:         "memory_fact",
-			Title:        "Registrar fato em learned_memory.md",
-			Rationale:    fmt.Sprintf("extract_knowledge=%.2f", extractKnowledge),
-			Confidence:   conf,
-			BlastRadius:  0.2,
-			Payload: map[string]any{
-				"fact": fact,
-				"text": fact,
-			},
-		})
-	}
+	// NOTE: We intentionally do NOT synthesize `memory_fact` actions in the heuristic fallback.
+	// Extracting durable facts/decisions for learned_memory.md requires LLM synthesis; copying raw
+	// Slack messages (questions, pings, fragments) creates noisy "Lembrar:" spam.
 
 	if needsFollowup >= 0.55 {
 		due := time.Now().UTC().Add(24 * time.Hour)
@@ -495,7 +476,7 @@ func fallbackSynthesizeActions(
 		}
 	}
 
-	if needsEngage >= 0.45 && engageMode != "none" {
+	if !lastIsSelf && needsEngage >= 0.45 && engageMode != "none" {
 		if engageMode == "reaction_only" || (resolvesOpen >= 0.65 && engageMode == "") {
 			emoji := "eyes"
 			if resolvesOpen >= 0.65 {
@@ -534,8 +515,8 @@ func fallbackSynthesizeActions(
 		}
 	}
 
-	// Ensure an activated agent node always emits at least a lightweight ack/note when triggered.
-	if len(drafts) == 0 {
+	// Ensure an activated agent node emits a lightweight ack when triggered by someone else.
+	if len(drafts) == 0 && !lastIsSelf {
 		drafts = append(drafts, ProposedDraft{
 			SourceNodeID: nodeID,
 			Kind:         "slack_reaction",
@@ -893,6 +874,13 @@ func effectiveReactionTS(thread brainstore.IncomingThread, messages []brainstore
 		}
 	}
 	return firstNonEmpty(thread.LastMessageTS, thread.ThreadTS, thread.FirstMessageTS)
+}
+
+func latestMessageIsSelf(messages []brainstore.ThreadMessage) bool {
+	if len(messages) == 0 {
+		return false
+	}
+	return messages[len(messages)-1].IsSelf
 }
 
 func latestNonSelfMessage(thread brainstore.IncomingThread, messages []brainstore.ThreadMessage) (text string, author string) {
