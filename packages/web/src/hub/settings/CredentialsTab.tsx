@@ -8,6 +8,7 @@ import {
   Sparkles,
   Terminal,
   Trash2,
+  Zap,
 } from 'lucide-react';
 import { formatRelativeTime } from '../../shared/lib/format';
 import {
@@ -31,7 +32,7 @@ import {
 } from '../../shared/components/ui';
 import type { CreateSecretRequest, SecretMeta } from '../types';
 
-type CredentialId = 'github' | 'claude' | 'openai' | 'antigravity';
+type CredentialId = 'github' | 'claude' | 'openai' | 'antigravity' | 'typesafe';
 type ClaudeAuthMode = 'oauth' | 'api_key';
 type CodexAuthMode = 'oauth_json' | 'api_key';
 type AntigravityAuthMode = 'gemini_api_key' | 'cloud_adc';
@@ -62,6 +63,11 @@ const DRAWER_META: Record<CredentialId, { title: string; description: string }> 
   antigravity: {
     title: 'Google Antigravity',
     description: 'Optional headless Gemini or Google Cloud ADC credentials injected at runtime.',
+  },
+  typesafe: {
+    title: 'TypeSafe Jev',
+    description:
+      'System-1 neural classifier API key (/v1/systemone) for fast, calibrated Brain circuit triage.',
   },
 };
 
@@ -105,6 +111,7 @@ export function CredentialsTab({
       googleAdcJson: map.GOOGLE_APPLICATION_CREDENTIALS_JSON,
       googleQuotaProject: map.GOOGLE_CLOUD_QUOTA_PROJECT,
       googleCloudLocation: map.GOOGLE_CLOUD_LOCATION,
+      typesafeApiKey: map.TYPESAFE_API_KEY,
     };
   }, [secrets]);
 
@@ -332,6 +339,14 @@ export function CredentialsTab({
           ? 'Connected · Cloud ADC'
           : 'Sign in interactively',
     },
+    {
+      id: 'typesafe',
+      name: 'TypeSafe Jev',
+      description: 'System-1 classifier API key (/v1/systemone) for Brain circuits',
+      icon: <Zap className="h-4 w-4" />,
+      statusTone: providerSecrets.typesafeApiKey ? 'success' : 'neutral',
+      statusText: providerSecrets.typesafeApiKey ? 'Connected · API Key' : 'Not configured',
+    },
   ];
 
   const hasAdcConfig = Boolean(
@@ -518,6 +533,20 @@ export function CredentialsTab({
                 saveSuccessText: 'GitHub token saved.',
                 removeSuccessText: 'GitHub token removed.',
                 noun: 'token',
+              })}
+
+            {activeId === 'typesafe' &&
+              renderSingleTokenForm({
+                inputId: 'typesafe-api-key',
+                secretKey: 'TYPESAFE_API_KEY',
+                existing: providerSecrets.typesafeApiKey,
+                savedLabel: 'TypeSafe Jev API key saved',
+                fieldLabel: 'TypeSafe API key (TYPESAFE_API_KEY)',
+                placeholder: 'ts_...',
+                hint: 'Used by Brain System-1 Classifier nodes (POST /v1/systemone) for calibrated noul, choice, and score signals.',
+                saveSuccessText: 'TypeSafe Jev API key saved.',
+                removeSuccessText: 'TypeSafe Jev API key removed.',
+                noun: 'key',
               })}
 
             {activeId === 'claude' && (

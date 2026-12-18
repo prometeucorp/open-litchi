@@ -5,18 +5,29 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/prometeucorp/open-litchi/internal/brain/agents"
+	"github.com/prometeucorp/open-litchi/internal/brain/circuit"
+	"github.com/prometeucorp/open-litchi/internal/brain/jev"
 	brainslack "github.com/prometeucorp/open-litchi/internal/brain/slack"
 	brainstore "github.com/prometeucorp/open-litchi/internal/brain/store"
+	"github.com/prometeucorp/open-litchi/internal/brain/workspace"
 	"github.com/prometeucorp/open-litchi/internal/hub"
 )
 
 // Config configures the Layer 3 Brain Core Server attached to a Layer 1 *hub.Hub.
 type Config struct {
-	SlackClient *brainslack.Client
-	DialWS      brainslack.WSDialFunc
+	BrainDir        string
+	WorkspaceBridge circuit.WorkspaceBridge
+	SlackClient     *brainslack.Client
+	JevClient       *jev.Client
+	AgentRunner     *agents.Runner
+	DialWS          brainslack.WSDialFunc
 }
 
 // LoginJobStatus tracks an asynchronous `slackcli auth login-auto` browser sign-in flow.
@@ -28,19 +39,47 @@ type LoginJobStatus struct {
 	Error        string     `json:"error,omitempty"`
 }
 
-// Module implements Layer 3 Brain Core (multi-workspace Slack integration, setup,
-// channel policies, and real-time incoming thread observation) on top of *hub.Hub.
+type liveThreadJob struct {
+	dirty      bool
+	latestTh   brainstore.IncomingThread
+	latestMsgs []brainstore.ThreadMessage
+}
+
+// Module implements Layer 3 Brain Core (multi-workspace Slack integration, disk-synced
+// cognitive circuits, Jev/Agent triage, Oversee queue, and 1:1 workspace dispatch) on top of *hub.Hub.
 type Module struct {
-	hub      *hub.Hub
-	cfg      Config
-	store    *brainstore.Store
-	broker   *BrainBroker
-	slackMgr *brainslack.Manager
+	hub         *hub.Hub
+	cfg         Config
+	brainDir    string
+	store       *brainstore.Store
+	workspace   *workspace.Manager
+	engine      *circuit.Engine
+	agentRunner *agents.Runner
+	broker      *BrainBroker
+	slackMgr    *brainslack.Manager
 
 	statusSignalCh chan struct{}
 
 	loginMu  sync.Mutex
 	loginJob LoginJobStatus
+
+	liveMu          sync.Mutex
+	liveThreads     map[string]*liveThreadJob
+	threadFlowMu    sync.Mutex
+	threadFlowLocks map[string]*sync.Mutex
+}
+
+func (m *Module) lockThreadFlow(threadID string) func() {
+	m.threadFlowMu.Lock()
+	mu, ok := m.threadFlowLocks[threadID]
+	if !ok {
+		mu = &sync.Mutex{}
+		m.threadFlowLocks[threadID] = mu
+	}
+	m.threadFlowMu.Unlock()
+
+	mu.Lock()
+	return mu.Unlock
 }
 
 // Attach wires the Layer 3 Brain Core Server onto h.
@@ -53,18 +92,80 @@ func Attach(h *hub.Hub, cfg Config) (*Module, error) {
 	if err != nil {
 		return nil, err
 	}
+	if n, rErr := bs.RecoverInterruptedActions(h.Context(), "interrupted by server restart"); rErr == nil && n > 0 {
+		log.Printf("[brain] recovered %d interrupted action item(s) to failed state", n)
+	}
+
+	brainDir := strings.TrimSpace(cfg.BrainDir)
+	var cleanupTempDir string
+	if brainDir == "" {
+		if dataDir := strings.TrimSpace(h.Config().DataDir); dataDir != "" {
+			brainDir = filepath.Join(dataDir, "brain")
+		} else {
+			tmpDir, tErr := os.MkdirTemp("", "open-litchi-brain-*")
+			if tErr != nil {
+				return nil, tErr
+			}
+			brainDir = tmpDir
+			cleanupTempDir = tmpDir
+		}
+	}
+
+	wsMgr := workspace.NewManager(brainDir)
+	if err := wsMgr.EnsureBootstrapped(); err != nil {
+		if cleanupTempDir != "" {
+			_ = os.RemoveAll(cleanupTempDir)
+		}
+		return nil, err
+	}
+	if cleanupTempDir != "" {
+		h.RegisterCloseHook(func() {
+			_ = os.RemoveAll(cleanupTempDir)
+		})
+	}
 
 	cli := cfg.SlackClient
 	if cli == nil {
 		cli = brainslack.NewClient()
 	}
 
+	lookupSecretCtx := func(ctx context.Context, key string) (string, bool) {
+		if h.Vault() == nil {
+			return "", false
+		}
+		return h.Vault().LookupKey(ctx, "", key)
+	}
+	lookupSecretSync := func(key string) (string, bool) {
+		return lookupSecretCtx(h.Context(), key)
+	}
+
+	runner := cfg.AgentRunner
+	if runner == nil {
+		runner = agents.NewRunner(lookupSecretSync)
+	}
+
+	eng := circuit.NewEngine(circuit.EngineConfig{
+		Workspace:       wsMgr,
+		Store:           bs,
+		JevClient:       cfg.JevClient,
+		AgentRunner:     runner,
+		SlackClient:     cli,
+		WorkspaceBridge: cfg.WorkspaceBridge,
+		LookupSecret:    lookupSecretCtx,
+	})
+
 	m := &Module{
 		hub:            h,
 		cfg:            cfg,
+		brainDir:       wsMgr.Dir(),
 		store:          bs,
+		workspace:      wsMgr,
+		engine:         eng,
+		agentRunner:    runner,
 		broker:         NewBrainBroker(),
-		statusSignalCh: make(chan struct{}, 1),
+		statusSignalCh:  make(chan struct{}, 1),
+		liveThreads:     make(map[string]*liveThreadJob),
+		threadFlowLocks: make(map[string]*sync.Mutex),
 	}
 
 	mgr, err := brainslack.NewManager(h.Context(), brainslack.ManagerOptions{
@@ -78,20 +179,24 @@ func Attach(h *hub.Hub, cfg Config) (*Module, error) {
 			if thread == nil {
 				return
 			}
-			cp := *thread
+			tv := m.enrichSingleThread(h.Context(), *thread)
 			var removedCopy []string
 			if len(removedThreadIDs) > 0 {
 				removedCopy = append([]string(nil), removedThreadIDs...)
 			}
 			unread, _ := m.store.TotalUnreadCount(h.Context())
+			pending, _ := m.store.PendingOverseeCount(h.Context())
 			m.broker.Publish(BrainStreamEnvelope{
-				Kind:             "thread_upsert",
-				Thread:           &cp,
-				Messages:         messages,
-				RemovedThreadIDs: removedCopy,
-				Stage:            stage,
-				UnreadTotal:      unread,
+				Kind:                "thread_upsert",
+				Thread:              &tv,
+				Messages:            messages,
+				RemovedThreadIDs:    removedCopy,
+				Stage:               stage,
+				UnreadTotal:         unread,
+				PendingOverseeTotal: &pending,
 			})
+
+			m.maybeTriggerLiveBrain(*thread, messages, stage)
 		},
 	})
 	if err != nil {
@@ -145,11 +250,44 @@ func (m *Module) registerRoutes() {
 	h.RegisterProtectedRoute("GET /api/v1/brain/threads/{id}", http.HandlerFunc(m.handleGetThread))
 	h.RegisterProtectedRoute("POST /api/v1/brain/threads/{id}/hydrate", http.HandlerFunc(m.handleHydrateThread))
 	h.RegisterProtectedRoute("POST /api/v1/brain/threads/{id}/read", http.HandlerFunc(m.handleMarkThreadRead))
+	h.RegisterProtectedRoute("POST /api/v1/brain/threads/{id}/process", http.HandlerFunc(m.handleProcessThread))
+
+	// Brain Circuit Engine, Config, Context Docs, Agents, Oversee Actions & Calibration Cases.
+	h.RegisterProtectedRoute("GET /api/v1/brain/config", http.HandlerFunc(m.handleGetBrainConfig))
+	h.RegisterProtectedRoute("PATCH /api/v1/brain/config", http.HandlerFunc(m.handleUpdateBrainConfig))
+
+	h.RegisterProtectedRoute("GET /api/v1/brain/flows", http.HandlerFunc(m.handleListFlows))
+	h.RegisterProtectedRoute("POST /api/v1/brain/flows", http.HandlerFunc(m.handleCreateFlow))
+	h.RegisterProtectedRoute("PUT /api/v1/brain/flows/{id}", http.HandlerFunc(m.handleUpdateFlow))
+	h.RegisterProtectedRoute("DELETE /api/v1/brain/flows/{id}", http.HandlerFunc(m.handleDeleteFlow))
+	h.RegisterProtectedRoute("POST /api/v1/brain/flows/simulate", http.HandlerFunc(m.handleSimulateFlow))
+
+	h.RegisterProtectedRoute("GET /api/v1/brain/runs", http.HandlerFunc(m.handleListFlowRuns))
+	h.RegisterProtectedRoute("GET /api/v1/brain/runs/{id}", http.HandlerFunc(m.handleGetFlowRun))
+
+	h.RegisterProtectedRoute("GET /api/v1/brain/context", http.HandlerFunc(m.handleListContextDocs))
+	h.RegisterProtectedRoute("PUT /api/v1/brain/context/{filename}", http.HandlerFunc(m.handlePutContextDoc))
+	h.RegisterProtectedRoute("DELETE /api/v1/brain/context/{filename}", http.HandlerFunc(m.handleDeleteContextDoc))
+
+	h.RegisterProtectedRoute("GET /api/v1/brain/agents", http.HandlerFunc(m.handleListAgents))
+	h.RegisterProtectedRoute("POST /api/v1/brain/agents", http.HandlerFunc(m.handleCreateAgent))
+	h.RegisterProtectedRoute("PUT /api/v1/brain/agents/{id}", http.HandlerFunc(m.handlePutAgent))
+	h.RegisterProtectedRoute("DELETE /api/v1/brain/agents/{id}", http.HandlerFunc(m.handleDeleteAgent))
+
+	h.RegisterProtectedRoute("GET /api/v1/brain/actions", http.HandlerFunc(m.handleListActions))
+	h.RegisterProtectedRoute("POST /api/v1/brain/actions/{id}/approve", http.HandlerFunc(m.handleApproveAction))
+	h.RegisterProtectedRoute("POST /api/v1/brain/actions/{id}/reject", http.HandlerFunc(m.handleRejectAction))
+
+	h.RegisterProtectedRoute("GET /api/v1/brain/calibration-cases", http.HandlerFunc(m.handleListCalibrationCases))
+	h.RegisterProtectedRoute("POST /api/v1/brain/calibration-cases", http.HandlerFunc(m.handleCreateCalibrationCase))
+	h.RegisterProtectedRoute("DELETE /api/v1/brain/calibration-cases/{id}", http.HandlerFunc(m.handleDeleteCalibrationCase))
 
 	// Real-time Brain WebSocket stream.
 	h.RegisterProtectedRoute("GET /ws/v1/brain/events", http.HandlerFunc(m.handleBrainEventsWS))
 }
 
 func (m *Module) Store() *brainstore.Store          { return m.store }
+func (m *Module) Workspace() *workspace.Manager     { return m.workspace }
+func (m *Module) Engine() *circuit.Engine           { return m.engine }
 func (m *Module) Broker() *BrainBroker              { return m.broker }
 func (m *Module) SlackManager() *brainslack.Manager { return m.slackMgr }

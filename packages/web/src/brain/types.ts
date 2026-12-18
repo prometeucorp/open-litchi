@@ -12,7 +12,23 @@ export type SlackChannelKind =
   | 'dm'
   | 'mpim';
 
-export type FeedKindFilter = 'all' | 'unread' | 'mentions' | 'channels' | 'dms';
+export type FeedKindFilter =
+  | 'all'
+  | 'oversee'
+  | 'unread'
+  | 'mentions'
+  | 'channels'
+  | 'dms';
+
+export type BrainThreadStatus =
+  | ''
+  | 'pending_oversee'
+  | 'failed'
+  | 'active_workspace'
+  | 'watching'
+  | 'resolved'
+  | 'ignored'
+  | string;
 
 export interface SlackCLIInfo {
   installed: boolean;
@@ -174,6 +190,11 @@ export interface IncomingThread {
   last_event_at: string;
   cursor?: string;
   hydrated_at?: string;
+  pending_oversee_count?: number;
+  failed_action_count?: number;
+  brain_status?: BrainThreadStatus;
+  linked_environment_id?: string;
+  linked_project_slug?: string;
 }
 
 export interface ThreadMessage {
@@ -197,10 +218,200 @@ export interface ThreadMessage {
   created_at: string;
 }
 
+export interface HarnessStatus {
+  id: string;
+  installed: boolean;
+  binary_path?: string;
+  auth_source?: string;
+  ready: boolean;
+}
+
+export interface BrainConfig {
+  live_enabled: boolean;
+  brain_dir: string;
+  jev_base_url: string;
+  typesafe_key_configured: boolean;
+  pending_oversee_total: number;
+  harnesses: HarnessStatus[];
+}
+
+export interface UpdateBrainConfigPatch {
+  live_enabled?: boolean;
+  jev_base_url?: string;
+}
+
+export interface ContextDoc {
+  filename: string;
+  title: string;
+  content: string;
+  updated_at: string;
+}
+
+export interface AgentSpec {
+  id: string;
+  name: string;
+  harness: string;
+  model?: string;
+  workdir?: string;
+  max_turns?: number;
+  timeout_sec?: number;
+  context_files?: string[];
+  system_prompt: string;
+  raw_yaml?: string;
+}
+
+export type BrainNodeType =
+  | 'trigger'
+  | 'context'
+  | 'classifier'
+  | 'gate'
+  | 'agent'
+  | 'litchi_workspace'
+  | 'outbox';
+
+export interface NodePosition {
+  x: number;
+  y: number;
+}
+
+export interface QuestionSpec {
+  type: 'noul' | 'choice' | 'score' | string;
+  instructions: string;
+  criteria?: Record<string, string> | string[];
+}
+
+export interface GateCondition {
+  signal: string;
+  op: '>=' | '>' | '<=' | '<' | '==' | '!=' | string;
+  value: number | string | boolean;
+}
+
+export interface NodeSpec {
+  id: string;
+  type: BrainNodeType;
+  label: string;
+  position: NodePosition;
+  config: Record<string, unknown>;
+}
+
+export interface EdgeSpec {
+  id: string;
+  from: string;
+  to: string;
+  label?: string;
+}
+
+export interface FlowSpec {
+  id: string;
+  name: string;
+  description?: string;
+  enabled: boolean;
+  priority: number;
+  nodes: NodeSpec[];
+  edges: EdgeSpec[];
+  raw_yaml?: string;
+}
+
+export interface NodeTrace {
+  node_id: string;
+  node_type: string;
+  label: string;
+  status: 'activated' | 'inhibited' | 'skipped' | 'error' | string;
+  duration_ms: number;
+  summary?: string;
+  input?: Record<string, unknown>;
+  signals?: Record<string, unknown>;
+  output?: Record<string, unknown>;
+  error?: string;
+}
+
+export interface FlowRun {
+  id: string;
+  thread_id: string;
+  message_ts?: string;
+  flow_id: string;
+  flow_name: string;
+  mode: 'live' | 'dry_run' | string;
+  trigger_source?: string;
+  status: string;
+  signals?: Record<string, unknown>;
+  node_traces: NodeTrace[];
+  duration_ms: number;
+  error?: string;
+  created_at: string;
+}
+
+export type ActionItemKind =
+  | 'slack_reply'
+  | 'slack_reaction'
+  | 'slack_outreach'
+  | 'memory_fact'
+  | 'litchi_workspace'
+  | 'organize'
+  | 'followup_watch'
+  | 'resolve_items'
+  | string;
+
+export type ActionItemStatus =
+  | 'pending_oversee'
+  | 'approved'
+  | 'executing'
+  | 'executed'
+  | 'rejected'
+  | 'resolved'
+  | 'failed'
+  | string;
+
+export interface ActionItem {
+  id: string;
+  thread_id: string;
+  flow_run_id?: string;
+  source_node_id?: string;
+  kind: ActionItemKind;
+  policy: 'oversee' | 'auto' | string;
+  status: ActionItemStatus;
+  title: string;
+  rationale?: string;
+  confidence?: number;
+  blast_radius?: number;
+  payload: Record<string, unknown>;
+  final_payload?: Record<string, unknown>;
+  result?: Record<string, unknown>;
+  due_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ThreadWorkspace {
+  thread_id: string;
+  project_id?: string;
+  project_slug: string;
+  environment_id: string;
+  last_run_id?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface CalibrationCase {
+  id: string;
+  thread_id: string;
+  message_ts?: string;
+  flow_id: string;
+  action_item_id?: string;
+  verdict: 'edited' | 'rejected' | 'manual_note' | string;
+  expected_behavior: string;
+  rule_added?: string;
+  messages_snapshot: ThreadMessage[];
+  created_at: string;
+}
+
 export interface ThreadDetailResponse {
   thread: IncomingThread;
   messages: ThreadMessage[];
   removed_thread_ids?: string[];
+  latest_run?: FlowRun | null;
+  actions?: ActionItem[];
+  workspace?: ThreadWorkspace | null;
 }
 
 export interface ThreadListResponse {
@@ -208,6 +419,76 @@ export interface ThreadListResponse {
   has_more: boolean;
   next_cursor?: string;
   unread_total: number;
+  pending_oversee_total?: number;
+}
+
+export interface SimulateTestInput {
+  channel_name?: string;
+  channel_kind?: 'public_channel' | 'private_channel' | 'dm' | 'mpim';
+  author_name?: string;
+  text: string;
+  mentions_self?: boolean;
+}
+
+export interface SimulateFlowRequest {
+  flow_id?: string;
+  flow?: FlowSpec;
+  raw_yaml?: string;
+  thread_id?: string;
+  calibration_case_id?: string;
+  test_input?: SimulateTestInput;
+  run_agents?: boolean;
+}
+
+export interface SimulateFlowResponse {
+  run: FlowRun;
+  proposed_actions: ActionItem[];
+}
+
+export interface GetRunResponse {
+  run: FlowRun;
+  actions: ActionItem[];
+}
+
+export interface ProcessThreadResponse {
+  run: FlowRun;
+  actions: ActionItem[];
+  workspace?: ThreadWorkspace | null;
+}
+
+export interface ListActionsResponse {
+  actions: ActionItem[];
+  pending_oversee_total: number;
+}
+
+export interface ApproveActionRequest {
+  payload?: Record<string, unknown>;
+  calibration_note?: string;
+  append_rule?: boolean;
+}
+
+export interface ApproveActionResponse {
+  action: ActionItem;
+  workspace?: ThreadWorkspace | null;
+  calibration_case?: CalibrationCase | null;
+  pending_oversee_total?: number;
+}
+
+export interface RejectActionRequest {
+  reason: string;
+  append_rule?: boolean;
+}
+
+export interface RejectActionResponse {
+  action: ActionItem;
+  calibration_case?: CalibrationCase | null;
+  pending_oversee_total?: number;
+}
+
+export interface BrainProjectOption {
+  id: string;
+  slug?: string;
+  name: string;
 }
 
 export interface BrainStreamEnvelope {
@@ -216,7 +497,10 @@ export interface BrainStreamEnvelope {
     | 'slack_status'
     | 'thread_upsert'
     | 'threads_read'
-    | 'threads_cleared';
+    | 'threads_cleared'
+    | 'flow_run'
+    | 'action_item_upsert'
+    | 'brain_config';
   profile?: string;
   status?: SlackStatusResponse;
   thread?: IncomingThread;
@@ -224,4 +508,8 @@ export interface BrainStreamEnvelope {
   removed_thread_ids?: string[];
   stage?: 'ws' | 'hydrated' | 'sync';
   unread_total: number;
+  pending_oversee_total?: number;
+  flow_run?: FlowRun;
+  action_item?: ActionItem;
+  brain_config?: BrainConfig;
 }

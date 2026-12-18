@@ -1,0 +1,776 @@
+package circuit
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	brainstore "github.com/prometeucorp/open-litchi/internal/brain/store"
+	"github.com/prometeucorp/open-litchi/internal/brain/workspace"
+)
+
+func TestNodeTraceRichInputsOutputsGateEvaluationsAndOutboxDispatch(t *testing.T) {
+	eng, wsMgr, bs, _ := newTestCircuitEnv(t)
+	ctx := context.Background()
+
+	triageFlow, err := wsMgr.GetFlow("90-default-triage")
+	if err != nil {
+		t.Fatalf("load 90-default-triage: %v", err)
+	}
+
+	upRes, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:        "T_CAPIM",
+		WorkspaceID:    "T_CAPIM",
+		WorkspaceName:  "Capim",
+		ChannelID:      "C_ENG",
+		ChannelName:    "eng-payments",
+		ChannelKind:    "public_channel",
+		ThreadTS:       "1734700000.000100",
+		IsActualThread: true,
+		MentionsSelf:   true,
+		MarkHydrated:   true,
+		Messages: []brainstore.ThreadMessage{
+			{
+				MessageTS:    "1734700000.000100",
+				ThreadTS:     "1734700000.000100",
+				AuthorID:     "U_ALICE",
+				AuthorName:   "Alice",
+				RenderedText: "Urgent bug in payments-api: 500 timeout error in production, can we debug the code?",
+				MessageTime:  time.Now().UTC(),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("seed thread: %v", err)
+	}
+
+	res, err := eng.ExecuteFlow(ctx, RunInput{
+		Flow:          *triageFlow,
+		Thread:        *upRes.Thread,
+		Messages:      upRes.Messages,
+		Mode:          brainstore.FlowRunModeDryRun,
+		TriggerSource: "simulate",
+	})
+	if err != nil {
+		t.Fatalf("ExecuteFlow: %v", err)
+	}
+
+	// Reload from SQLite to confirm round-trip JSON persistence of Input & Output.
+	persistedRun, err := bs.GetFlowRun(ctx, res.Run.ID)
+	if err != nil {
+		t.Fatalf("GetFlowRun: %v", err)
+	}
+
+	byType := make(map[string][]brainstore.NodeTrace)
+	for _, tr := range persistedRun.NodeTraces {
+		byType[tr.NodeType] = append(byType[tr.NodeType], tr)
+	}
+
+	// 1. Trigger Input/Output
+	trg := byType[workspace.NodeTypeTrigger][0]
+	if trg.Input["channel"] != "eng-payments" || trg.Input["author"] != "Alice" {
+		t.Fatalf("unexpected trigger input: %+v", trg.Input)
+	}
+	if msgs, ok := trg.Input["messages"].([]any); !ok || len(msgs) != 1 {
+		t.Fatalf("expected 1 message summary in trigger input, got %+v", trg.Input["messages"])
+	}
+	if trg.Output["matched"] != true || trg.Output["mentions_self"] != true {
+		t.Fatalf("unexpected trigger output: %+v", trg.Output)
+	}
+
+	// 2. Context Input/Output
+	ctxNode := byType[workspace.NodeTypeContext][0]
+	if ctxNode.Input["thread_id"] != upRes.Thread.ID {
+		t.Fatalf("unexpected context input: %+v", ctxNode.Input)
+	}
+	if md, _ := ctxNode.Output["context_markdown"].(string); md == "" {
+		t.Fatalf("expected non-empty context_markdown in context output: %+v", ctxNode.Output)
+	}
+	if docs, ok := ctxNode.Output["docs"].([]any); !ok || len(docs) == 0 {
+		t.Fatalf("expected doc summaries in context output: %+v", ctxNode.Output)
+	}
+
+	// 3. Classifier Input/Output
+	cls := byType[workspace.NodeTypeClassifier][0]
+	if cls.Input["context_included"] != true {
+		t.Fatalf("expected context_included=true in classifier input: %+v", cls.Input)
+	}
+	if sigMap, ok := cls.Output["signals"].(map[string]any); !ok || len(sigMap) == 0 {
+		t.Fatalf("expected signals map in classifier output: %+v", cls.Output)
+	}
+
+	// 4. Gate Input/Output (`evaluations` condition breakdown)
+	for _, gt := range byType[workspace.NodeTypeGate] {
+		if _, ok := gt.Input["signals"].(map[string]any); !ok {
+			t.Fatalf("expected signals in gate input (%s): %+v", gt.NodeID, gt.Input)
+		}
+		evals, ok := gt.Output["evaluations"].([]any)
+		if !ok || len(evals) == 0 {
+			t.Fatalf("expected evaluations slice in gate output (%s): %+v", gt.NodeID, gt.Output)
+		}
+		firstEval, _ := evals[0].(map[string]any)
+		if firstEval["signal"] == nil || firstEval["op"] == nil || firstEval["group"] == nil {
+			t.Fatalf("unexpected gate evaluation shape: %+v", firstEval)
+		}
+	}
+
+	// 5. Agent & LitchiWorkspace Drafts
+	agt := byType[workspace.NodeTypeAgent][0]
+	if drafts, ok := agt.Output["drafts"].([]any); !ok || len(drafts) == 0 {
+		t.Fatalf("expected serialized drafts in agent output: %+v", agt.Output)
+	}
+	wks := byType[workspace.NodeTypeLitchiWorkspace][0]
+	if draft, ok := wks.Output["draft"].(map[string]any); !ok || draft["kind"] != "litchi_workspace" {
+		t.Fatalf("expected serialized draft in litchi_workspace output: %+v", wks.Output)
+	}
+
+	// 6. Outbox incoming_drafts & dispatched_actions persisted before InsertFlowRun
+	outbox := byType[workspace.NodeTypeOutbox][0]
+	incDrafts, ok := outbox.Input["incoming_drafts"].([]any)
+	if !ok || len(incDrafts) == 0 {
+		t.Fatalf("expected incoming_drafts in persisted outbox input: %+v", outbox.Input)
+	}
+	dispActions, ok := outbox.Output["dispatched_actions"].([]any)
+	if !ok || len(dispActions) != len(res.ProposedActions) {
+		t.Fatalf("expected %d dispatched_actions in persisted outbox output, got %+v", len(res.ProposedActions), outbox.Output)
+	}
+
+	// 7. Upstream-inhibited node records blocked_by_nodes in Input and status=inhibited in Output
+	inhibitedRun, err := eng.ExecuteFlow(ctx, RunInput{
+		Flow: *triageFlow,
+		Thread: brainstore.IncomingThread{
+			ID:            "th_noise",
+			Profile:       "T_CAPIM",
+			WorkspaceName: "Capim",
+			ChannelID:     "C_RANDOM",
+			ChannelName:   "random",
+			ChannelKind:   "public_channel",
+			MentionsSelf:  false,
+			PreviewText:   "Bom dia pessoal, bora tomar um cafezinho?",
+		},
+		Messages: []brainstore.ThreadMessage{{
+			MessageTS:    "1734700100.000100",
+			AuthorName:   "Bob",
+			RenderedText: "Bom dia pessoal, bora tomar um cafezinho?",
+		}},
+		Mode: brainstore.FlowRunModeDryRun,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteFlow inhibited noise: %v", err)
+	}
+	sawBlockedTrace := false
+	for _, tr := range inhibitedRun.Run.NodeTraces {
+		if tr.NodeID == "n_workspace" {
+			if tr.Status != brainstore.NodeStatusInhibited {
+				t.Fatalf("expected n_workspace to be inhibited on noise message, got %s", tr.Status)
+			}
+			blocked := cfgStringSlice(tr.Input, "blocked_by_nodes")
+			if len(blocked) == 0 {
+				t.Fatalf("expected blocked_by_nodes in inhibited n_workspace input, got %+v", tr.Input)
+			}
+			if tr.Output["status"] != brainstore.NodeStatusInhibited {
+				t.Fatalf("expected status=inhibited in inhibited n_workspace output, got %+v", tr.Output)
+			}
+			sawBlockedTrace = true
+		}
+	}
+	if !sawBlockedTrace {
+		t.Fatalf("expected to inspect n_workspace trace")
+	}
+}
+
+func TestDisconnectedProducersAndDisconnectedFromTriggerAreBlocked(t *testing.T) {
+	eng, _, bs, bridge := newTestCircuitEnv(t)
+	ctx := context.Background()
+
+	upRes, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:        "T_CAPIM",
+		WorkspaceID:    "T_CAPIM",
+		WorkspaceName:  "Capim",
+		ChannelID:      "C_ENG",
+		ChannelName:    "eng-payments",
+		ChannelKind:    "public_channel",
+		ThreadTS:       "1734701000.000100",
+		IsActualThread: true,
+		MentionsSelf:   true,
+		MarkHydrated:   true,
+		Messages: []brainstore.ThreadMessage{{
+			MessageTS:    "1734701000.000100",
+			ThreadTS:     "1734701000.000100",
+			AuthorID:     "U_ALICE",
+			AuthorName:   "Alice",
+			RenderedText: "Bug in payments-api: 500 error in prod, please debug!",
+			MessageTime:  time.Now().UTC(),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("seed thread: %v", err)
+	}
+
+	// Flow has:
+	// - n_trigger -> n_connected_ws (0 outgoing edges! execution_policy="auto")
+	// - n_trigger -> n_connected_agent (0 outgoing edges!)
+	// - n_trigger -> n_outbox (default_policy="auto")
+	// - n_orphan_ws (0 incoming edges! wired -> n_outbox, execution_policy="auto")
+	// Neither disconnected-from-outbox producers NOR disconnected-from-trigger producers may dispatch actions!
+	flow := workspace.FlowSpec{
+		ID:         "disconnected-guard-test",
+		Name:       "Disconnected Guard Test",
+		Enabled:    true,
+		Priority:   10,
+		Nodes: []workspace.NodeSpec{
+			{
+				ID:    "n_trigger",
+				Type:  workspace.NodeTypeTrigger,
+				Label: "Trigger",
+			},
+			{
+				ID:    "n_connected_ws",
+				Type:  workspace.NodeTypeLitchiWorkspace,
+				Label: "Workspace Without Outbox Edge",
+				Config: map[string]any{
+					"project_slug":     "payments-api",
+					"execution_policy": "auto",
+				},
+			},
+			{
+				ID:    "n_connected_agent",
+				Type:  workspace.NodeTypeAgent,
+				Label: "Agent Without Outbox Edge",
+				Config: map[string]any{
+					"agent_id": "slack-twin",
+				},
+			},
+			{
+				ID:    "n_orphan_ws",
+				Type:  workspace.NodeTypeLitchiWorkspace,
+				Label: "Orphan Workspace Without Trigger",
+				Config: map[string]any{
+					"project_slug":     "payments-api",
+					"execution_policy": "auto",
+				},
+			},
+			{
+				ID:    "n_outbox",
+				Type:  workspace.NodeTypeOutbox,
+				Label: "Outbox",
+				Config: map[string]any{
+					"default_policy": "auto",
+				},
+			},
+		},
+		Edges: []workspace.EdgeSpec{
+			{From: "n_trigger", To: "n_connected_ws"},
+			{From: "n_trigger", To: "n_connected_agent"},
+			{From: "n_trigger", To: "n_outbox"},
+			{From: "n_orphan_ws", To: "n_outbox"},
+		},
+	}
+
+	res, err := eng.ExecuteFlow(ctx, RunInput{
+		Flow:          flow,
+		Thread:        *upRes.Thread,
+		Messages:      upRes.Messages,
+		Mode:          brainstore.FlowRunModeLive,
+		TriggerSource: "manual",
+	})
+	if err != nil {
+		t.Fatalf("ExecuteFlow: %v", err)
+	}
+	if len(res.ProposedActions) != 0 {
+		t.Fatalf("expected 0 proposed actions for producers without trigger->...->outbox path, got %+v", res.ProposedActions)
+	}
+	if len(res.PersistedItems) != 0 {
+		t.Fatalf("expected 0 persisted items for disconnected producers, got %+v", res.PersistedItems)
+	}
+	bridge.mu.Lock()
+	launchCount := len(bridge.launches)
+	bridge.mu.Unlock()
+	if launchCount != 0 {
+		t.Fatalf("expected 0 workspace launches for disconnected producers, got %d", launchCount)
+	}
+
+	sawOrphanInhibited := false
+	for _, tr := range res.Run.NodeTraces {
+		if tr.NodeID == "n_orphan_ws" {
+			sawOrphanInhibited = true
+			if tr.Status != brainstore.NodeStatusInhibited {
+				t.Fatalf("expected orphan node disconnected from trigger to be inhibited, got %s", tr.Status)
+			}
+			if tr.Summary != "Disconnected from trigger" {
+				t.Fatalf("expected 'Disconnected from trigger' summary, got %q", tr.Summary)
+			}
+		}
+	}
+	if !sawOrphanInhibited {
+		t.Fatalf("expected trace for n_orphan_ws")
+	}
+}
+
+func TestAgentOutputModeReplyOnlyAndFallbackDryRunTraceMetadata(t *testing.T) {
+	eng, _, bs, _ := newTestCircuitEnv(t)
+	ctx := context.Background()
+
+	upRes, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:        "T_CAPIM",
+		WorkspaceID:    "T_CAPIM",
+		WorkspaceName:  "Capim",
+		ChannelID:      "C_ENG",
+		ChannelName:    "eng-payments",
+		ChannelKind:    "public_channel",
+		ThreadTS:       "1734702000.000100",
+		IsActualThread: true,
+		MentionsSelf:   true,
+		MarkHydrated:   true,
+		Messages: []brainstore.ThreadMessage{{
+			MessageTS:    "1734702000.000100",
+			ThreadTS:     "1734702000.000100",
+			AuthorID:     "U_ALICE",
+			AuthorName:   "Alice",
+			RenderedText: "Resolvido! Decidimos usar lock idempotente em prod, amanhã mando o relatório final. Consegue confirmar?",
+			MessageTime:  time.Now().UTC(),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("seed thread: %v", err)
+	}
+
+	// 1. Verify parseSynthesizedActions drops non-slack_reply actions in reply_only mode (both array & shorthand).
+	rawMulti := `{"actions":[
+		{"kind":"slack_reply","title":"Reply","payload":{"text":"Confirmado!"}},
+		{"kind":"memory_fact","title":"Fact","payload":{"fact":"Idempotent lock"}},
+		{"kind":"slack_reaction","title":"React","payload":{"emoji":"white_check_mark"}},
+		{"kind":"resolve_items","title":"Resolve","payload":{"reason":"Done"}}
+	]}`
+	parsed, err := parseSynthesizedActions("n_agent", rawMulti, nil, *upRes.Thread, upRes.Messages, "reply_only")
+	if err != nil {
+		t.Fatalf("parseSynthesizedActions reply_only: %v", err)
+	}
+	if len(parsed) != 1 || parsed[0].Kind != brainstore.ActionKindSlackReply {
+		t.Fatalf("expected strictly 1 slack_reply in reply_only mode, got %+v", parsed)
+	}
+
+	rawShorthandNoReply := `{"reaction":"eyes","memory_fact":"Secret fact","followup_note":"Tomorrow","resolve_items":true}`
+	parsedEmpty, err := parseSynthesizedActions("n_agent", rawShorthandNoReply, nil, *upRes.Thread, upRes.Messages, "reply_only")
+	if err != nil {
+		t.Fatalf("parseSynthesizedActions shorthand reply_only: %v", err)
+	}
+	if len(parsedEmpty) != 0 {
+		t.Fatalf("expected 0 non-reply actions from shorthand envelope in reply_only mode, got %+v", parsedEmpty)
+	}
+
+	// 2. Verify ExecuteFlow with output_mode="reply_only" in fast dry_run emits ONLY slack_reply (plus workspace from ws node)
+	//    and records output_mode="reply_only", fallback_only=true, and the fast dry-run summary note.
+	flow := workspace.FlowSpec{
+		ID:         "reply-only-test",
+		Name:       "Reply Only Test",
+		Enabled:    true,
+		Priority:   10,
+		Nodes: []workspace.NodeSpec{
+			{ID: "n_trigger", Type: workspace.NodeTypeTrigger, Label: "Trigger"},
+			{
+				ID:    "n_cls",
+				Type:  workspace.NodeTypeClassifier,
+				Label: "Classifier",
+				Config: map[string]any{
+					"provider": "agent_fallback",
+					"questions": map[string]any{
+						"needs_engage":       map[string]any{"prompt": "Engage?", "type": "boolean"},
+						"extract_knowledge":  map[string]any{"prompt": "Fact?", "type": "boolean"},
+						"needs_followup":     map[string]any{"prompt": "Followup?", "type": "boolean"},
+						"resolves_open_item": map[string]any{"prompt": "Resolves?", "type": "boolean"},
+					},
+				},
+			},
+			{
+				ID:    "n_agent",
+				Type:  workspace.NodeTypeAgent,
+				Label: "Reply Only Agent",
+				Config: map[string]any{
+					"agent_id":    "slack-twin",
+					"output_mode": "reply_only",
+				},
+			},
+			{
+				ID:    "n_ws",
+				Type:  workspace.NodeTypeLitchiWorkspace,
+				Label: "Workspace",
+				Config: map[string]any{
+					"project_slug": "payments-api",
+				},
+			},
+			{
+				ID:     "n_outbox",
+				Type:   workspace.NodeTypeOutbox,
+				Label:  "Outbox",
+				Config: map[string]any{"default_policy": "oversee"},
+			},
+		},
+		Edges: []workspace.EdgeSpec{
+			{From: "n_trigger", To: "n_cls"},
+			{From: "n_cls", To: "n_agent"},
+			{From: "n_cls", To: "n_ws"},
+			{From: "n_agent", To: "n_outbox"},
+			{From: "n_ws", To: "n_outbox"},
+		},
+	}
+
+	simRes, err := eng.ExecuteFlow(ctx, RunInput{
+		Flow:          flow,
+		Thread:        *upRes.Thread,
+		Messages:      upRes.Messages,
+		Mode:          brainstore.FlowRunModeDryRun,
+		TriggerSource: "simulate",
+		RunAgents:     false,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteFlow reply_only dry_run: %v", err)
+	}
+	for _, act := range simRes.ProposedActions {
+		if act.SourceNodeID == "n_agent" && act.Kind != brainstore.ActionKindSlackReply {
+			t.Fatalf("expected reply_only agent node to emit ONLY slack_reply, got %s (%+v)", act.Kind, act)
+		}
+	}
+
+	sawClsTrace := false
+	sawAgentTrace := false
+	sawWSTrace := false
+	for _, tr := range simRes.Run.NodeTraces {
+		switch tr.NodeID {
+		case "n_cls":
+			sawClsTrace = true
+			if tr.Output["fallback_only"] != true {
+				t.Fatalf("expected fallback_only=true on agent_fallback classifier in fast dry-run, got %+v", tr.Output)
+			}
+		case "n_agent":
+			sawAgentTrace = true
+			if tr.Input["output_mode"] != "reply_only" || tr.Output["output_mode"] != "reply_only" {
+				t.Fatalf("expected output_mode=reply_only in trace input & output, got in=%+v out=%+v", tr.Input, tr.Output)
+			}
+			if tr.Output["fallback_only"] != true {
+				t.Fatalf("expected fallback_only=true in fast dry-run agent trace, got %+v", tr.Output)
+			}
+			if !strings.Contains(tr.Summary, "saved agent skipped in fast dry-run; enable run_agents to test") {
+				t.Fatalf("expected fast dry-run summary note on agent trace, got %q", tr.Summary)
+			}
+		case "n_ws":
+			sawWSTrace = true
+			if tr.Output["fallback_only"] != true {
+				t.Fatalf("expected fallback_only=true in fast dry-run workspace trace, got %+v", tr.Output)
+			}
+			if !strings.Contains(tr.Summary, "saved agent skipped in fast dry-run; enable run_agents to test") {
+				t.Fatalf("expected fast dry-run summary note on workspace trace, got %q", tr.Summary)
+			}
+		}
+	}
+	if !sawClsTrace || !sawAgentTrace || !sawWSTrace {
+		t.Fatalf("missing classifier, agent, or workspace trace (cls=%v agent=%v ws=%v)", sawClsTrace, sawAgentTrace, sawWSTrace)
+	}
+}
+
+type slowFirstLaunchBridge struct {
+	mu          sync.Mutex
+	newLaunches int
+	reuses      int
+}
+
+func (b *slowFirstLaunchBridge) ListProjects(_ context.Context) ([]ProjectSummary, error) {
+	return []ProjectSummary{{ID: "proj_1", Slug: "payments-api", Name: "Payments API"}}, nil
+}
+
+func (b *slowFirstLaunchBridge) LaunchWorkspace(_ context.Context, in WorkspaceLaunchInput) (*WorkspaceLaunchResult, error) {
+	// Simulate latency before returning so an unserialized concurrent caller would also read nil ThreadWorkspace!
+	time.Sleep(35 * time.Millisecond)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if in.ReuseWorkspace && in.ExistingEnvironmentID != "" {
+		b.reuses++
+		return &WorkspaceLaunchResult{
+			ProjectID:     "proj_1",
+			ProjectSlug:   "payments-api",
+			EnvironmentID: in.ExistingEnvironmentID,
+			RunID:         firstNonEmpty(in.ExistingRunID, "run_1"),
+			Reused:        true,
+			Mode:          "followup_message",
+		}, nil
+	}
+	b.newLaunches++
+	return &WorkspaceLaunchResult{
+		ProjectID:     "proj_1",
+		ProjectSlug:   "payments-api",
+		EnvironmentID: "env_serial_1",
+		RunID:         "run_serial_1",
+		Reused:        false,
+		Mode:          "new_run",
+	}, nil
+}
+
+func TestConcurrentThreadWorkspaceExecutionSerializesAndReusesOneToOne(t *testing.T) {
+	_, wsMgr, bs, _ := newTestCircuitEnv(t)
+	ctx := context.Background()
+
+	slowBridge := &slowFirstLaunchBridge{}
+	eng := NewEngine(EngineConfig{
+		Workspace:       wsMgr,
+		Store:           bs,
+		WorkspaceBridge: slowBridge,
+	})
+
+	upRes, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:        "T_CAPIM",
+		WorkspaceID:    "T_CAPIM",
+		WorkspaceName:  "Capim",
+		ChannelID:      "C_ENG",
+		ChannelName:    "eng-payments",
+		ChannelKind:    "public_channel",
+		ThreadTS:       "1734703000.000100",
+		IsActualThread: true,
+		MentionsSelf:   true,
+		MarkHydrated:   true,
+		Messages: []brainstore.ThreadMessage{{
+			MessageTS:    "1734703000.000100",
+			ThreadTS:     "1734703000.000100",
+			AuthorID:     "U_ALICE",
+			AuthorName:   "Alice",
+			RenderedText: "Concurrent workspace launch test",
+			MessageTime:  time.Now().UTC(),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("seed thread: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := 0; i < 2; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, errs[i] = eng.ExecuteActionItem(ctx, brainstore.ActionItem{
+				ThreadID: upRes.Thread.ID,
+				Kind:     brainstore.ActionKindLitchiWorkspace,
+				Title:    "Concurrent workspace task",
+				Payload: map[string]any{
+					"project_slug":           "payments-api",
+					"prompt":                 "Investigate concurrent task",
+					"reuse_thread_workspace": true,
+				},
+			}, nil)
+		}()
+	}
+	wg.Wait()
+	for i, e := range errs {
+		if e != nil {
+			t.Fatalf("worker %d ExecuteActionItem failed: %v", i, e)
+		}
+	}
+	slowBridge.mu.Lock()
+	gotNew := slowBridge.newLaunches
+	gotReuses := slowBridge.reuses
+	slowBridge.mu.Unlock()
+	if gotNew != 1 || gotReuses != 1 {
+		t.Fatalf("expected serialized 1:1 workspace creation (1 new launch + 1 reuse), got new=%d reuses=%d", gotNew, gotReuses)
+	}
+}
+
+type blockingCancelBridge struct {
+	entered chan struct{}
+}
+
+func (b *blockingCancelBridge) ListProjects(_ context.Context) ([]ProjectSummary, error) {
+	return []ProjectSummary{{ID: "proj_1", Slug: "payments-api", Name: "Payments API"}}, nil
+}
+
+func (b *blockingCancelBridge) LaunchWorkspace(ctx context.Context, _ WorkspaceLaunchInput) (*WorkspaceLaunchResult, error) {
+	select {
+	case b.entered <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestExecuteActionItemPersistsFailedOnContextCancelAndHonorsFinalizeCAS(t *testing.T) {
+	_, wsMgr, bs, _ := newTestCircuitEnv(t)
+	ctx := context.Background()
+
+	blkBridge := &blockingCancelBridge{entered: make(chan struct{}, 1)}
+	eng := NewEngine(EngineConfig{
+		Workspace:       wsMgr,
+		Store:           bs,
+		WorkspaceBridge: blkBridge,
+	})
+
+	inserted, err := bs.InsertActionItem(ctx, brainstore.ActionItem{
+		Kind:   brainstore.ActionKindLitchiWorkspace,
+		Policy: brainstore.ActionPolicyOversee,
+		Status: brainstore.ActionStatusPendingOversee,
+		Title:  "Canceled workspace launch",
+		Payload: map[string]any{
+			"project_slug": "payments-api",
+			"prompt":       "Investigate cancellation",
+		},
+	})
+	if err != nil {
+		t.Fatalf("insert action item: %v", err)
+	}
+
+	claimed, err := bs.ClaimActionForExecution(ctx, inserted.ID)
+	if err != nil {
+		t.Fatalf("claim action: %v", err)
+	}
+
+	execCtx, execCancel := context.WithCancel(ctx)
+	doneCh := make(chan struct{})
+	var retItem *brainstore.ActionItem
+	var retErr error
+	go func() {
+		defer close(doneCh)
+		retItem, _, retErr = eng.ExecuteActionItem(execCtx, *claimed, nil)
+	}()
+
+	<-blkBridge.entered
+	execCancel()
+	<-doneCh
+
+	if !errors.Is(retErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", retErr)
+	}
+	if retItem == nil || retItem.Status != brainstore.ActionStatusFailed {
+		t.Fatalf("expected returned item status=failed on canceled context, got %+v", retItem)
+	}
+	reloaded, err := bs.GetActionItem(ctx, inserted.ID)
+	if err != nil {
+		t.Fatalf("reload action item: %v", err)
+	}
+	if reloaded.Status != brainstore.ActionStatusFailed {
+		t.Fatalf("expected persisted SQLite row status=failed (not stuck in executing), got %s", reloaded.Status)
+	}
+
+	// Verify CAS guard: if a stale claim expires and is rejected while an old writer finishes,
+	// FinalizeActionExecution refuses to clobber the newer rejected state.
+	bs.SetActionClaimTTL(20 * time.Millisecond)
+	claimed2, err := bs.ClaimActionForExecution(ctx, inserted.ID)
+	if err != nil {
+		t.Fatalf("re-claim action: %v", err)
+	}
+	time.Sleep(35 * time.Millisecond)
+	if _, rErr := bs.RejectActionItemAtomic(ctx, inserted.ID, "Operator rejected expired claim"); rErr != nil {
+		t.Fatalf("reject expired claim: %v", rErr)
+	}
+	staleSaved, _, staleErr := eng.ExecuteActionItem(ctx, brainstore.ActionItem{
+		ID:        claimed2.ID,
+		Kind:      brainstore.ActionKindOrganize,
+		Status:    brainstore.ActionStatusExecuting,
+		UpdatedAt: claimed2.UpdatedAt,
+		Title:     "Stale organize",
+		Payload:   map[string]any{"summary": "Should not overwrite rejected"},
+	}, nil)
+	if !errors.Is(staleErr, brainstore.ErrActionStateConflict) {
+		t.Fatalf("expected ErrActionStateConflict from stale writer, got %v", staleErr)
+	}
+	if staleSaved == nil || staleSaved.Status != brainstore.ActionStatusRejected {
+		t.Fatalf("expected stale writer to preserve rejected status, got %+v", staleSaved)
+	}
+}
+
+type slowSuccessBridge struct {
+	delay time.Duration
+}
+
+func (b *slowSuccessBridge) ListProjects(_ context.Context) ([]ProjectSummary, error) {
+	return []ProjectSummary{{ID: "proj_1", Slug: "payments-api", Name: "Payments API"}}, nil
+}
+
+func (b *slowSuccessBridge) LaunchWorkspace(ctx context.Context, _ WorkspaceLaunchInput) (*WorkspaceLaunchResult, error) {
+	select {
+	case <-time.After(b.delay):
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return &WorkspaceLaunchResult{
+		ProjectID:     "proj_1",
+		ProjectSlug:   "payments-api",
+		EnvironmentID: "env_slow_ok",
+		RunID:         "run_slow_ok",
+		Reused:        false,
+		Mode:          "new_run",
+	}, nil
+}
+
+func TestSlowEffectorApprovalUsesFreshPostCallPersistenceContext(t *testing.T) {
+	_, wsMgr, bs, _ := newTestCircuitEnv(t)
+	ctx := context.Background()
+
+	upRes, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:        "T_CAPIM",
+		WorkspaceID:    "T_CAPIM",
+		WorkspaceName:  "Capim",
+		ChannelID:      "C_ENG",
+		ChannelName:    "eng-payments",
+		ChannelKind:    "public_channel",
+		ThreadTS:       "1734709000.000100",
+		IsActualThread: true,
+		MentionsSelf:   true,
+		MarkHydrated:   true,
+		Messages: []brainstore.ThreadMessage{{
+			MessageTS:    "1734709000.000100",
+			ThreadTS:     "1734709000.000100",
+			AuthorID:     "U_ALICE",
+			AuthorName:   "Alice",
+			RenderedText: "Slow workspace launch test",
+			MessageTime:  time.Now().UTC(),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("seed thread: %v", err)
+	}
+
+	// Configure persistTimeout (30ms) MUCH shorter than the external LaunchWorkspace duration (80ms).
+	// Previously, a single pre-created persistCtx expired before LaunchWorkspace returned and lost the result!
+	eng := NewEngine(EngineConfig{
+		Workspace:       wsMgr,
+		Store:           bs,
+		WorkspaceBridge: &slowSuccessBridge{delay: 80 * time.Millisecond},
+	})
+	eng.persistTimeout = 30 * time.Millisecond
+
+	inserted, err := bs.InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID: upRes.Thread.ID,
+		Kind:     brainstore.ActionKindLitchiWorkspace,
+		Policy:   brainstore.ActionPolicyOversee,
+		Status:   brainstore.ActionStatusPendingOversee,
+		Title:    "Slow workspace approval",
+		Payload: map[string]any{
+			"project_slug": "payments-api",
+			"prompt":       "Take > persistTimeout to launch",
+		},
+	})
+	if err != nil {
+		t.Fatalf("insert action item: %v", err)
+	}
+
+	claimed, err := bs.ClaimActionForExecution(ctx, inserted.ID)
+	if err != nil {
+		t.Fatalf("claim action: %v", err)
+	}
+
+	saved, ws, execErr := eng.ExecuteActionItem(ctx, *claimed, nil)
+	if execErr != nil {
+		t.Fatalf("ExecuteActionItem failed after slow effector: %v", execErr)
+	}
+	if saved == nil || saved.Status != brainstore.ActionStatusExecuted {
+		t.Fatalf("expected persisted status=executed after slow effector, got %+v", saved)
+	}
+	if ws == nil || ws.EnvironmentID != "env_slow_ok" {
+		t.Fatalf("expected UpsertThreadWorkspace to succeed with fresh persistence context, got %+v", ws)
+	}
+	reloaded, err := bs.GetActionItem(ctx, inserted.ID)
+	if err != nil || reloaded.Status != brainstore.ActionStatusExecuted {
+		t.Fatalf("expected SQLite row status=executed, got err=%v item=%+v", err, reloaded)
+	}
+}

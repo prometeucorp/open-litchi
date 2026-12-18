@@ -2,15 +2,24 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Radio } from 'lucide-react';
 import { APIError } from '../shared/api/client';
 import type { SettingsExtensionTab } from '../shared/types/slots';
-import { brainApi, buildBrainEventsWsUrl } from './api';
+import { brainApi, buildBrainEventsWsUrl, normalizeActionItem } from './api';
+import { BrainCircuitsView } from './circuits/BrainCircuitsView';
 import { BrainInboxView } from './inbox/BrainInboxView';
 import { SlackSettingsTab } from './settings/SlackSettingsTab';
+import { BrainStudioView } from './studio/BrainStudioView';
 import type {
+  ActionItem,
+  BrainConfig,
+  BrainProjectOption,
   BrainStreamEnvelope,
+  CalibrationCase,
   FeedKindFilter,
+  FlowRun,
   IncomingThread,
   SlackStatusResponse,
+  ThreadDetailResponse,
   ThreadMessage,
+  ThreadWorkspace,
 } from './types';
 
 const PAGE_SIZE = 100;
@@ -49,18 +58,33 @@ function putBoundedTranscript(
 export interface BrainHostCallbacks {
   onSettingsTabsChange: (tabs: SettingsExtensionTab[]) => void;
   onUnreadCountChange: (count: number) => void;
+  onPendingOverseeCountChange?: (count: number) => void;
   onLiveConnectedChange: (connected: boolean) => void;
   onBrainDisabledDetected: () => void;
 }
 
 export interface BrainModuleProps {
-  activeSection: 'brain' | 'background';
+  activeSection: 'brain' | 'brain_circuits' | 'brain_studio' | 'background';
   selectedThreadId: string | null;
+  selectedFlowId?: string | null;
+  simulateThreadId?: string | null;
+  simulateCaseId?: string | null;
+  studioTab?: string;
+  projects?: BrainProjectOption[];
   authRequired: boolean;
   nowMs: number;
   callbacks: BrainHostCallbacks;
   onNavigateThread: (threadId: string | null) => void;
+  onNavigateCircuits?: (opts?: {
+    flowId?: string | null;
+    threadId?: string | null;
+    calibrationCaseId?: string | null;
+  }) => void;
+  onNavigateStudio?: (tab?: string) => void;
+  onNavigateEnvironment?: (envId: string) => void;
+  onNavigateRun?: (runId: string | null, tab?: string) => void;
   onNavigateSlackSettings: () => void;
+  onNavigateCredentialsSettings?: () => void;
   onNavigateBrainInbox: () => void;
   onApiError: (err: unknown, silent?: boolean) => void;
 }
@@ -80,7 +104,7 @@ interface InFlightLiveOverlay {
   seq: number;
   upserted: Map<string, IncomingThread>;
   removed: Set<string>;
-  markAllReadScopes: Set<string>; // '' means global, otherwise workspace profile
+  markAllReadScopes: Set<string>;
 }
 
 function parseCursorUnixNs(cursor?: string): bigint | null {
@@ -132,6 +156,15 @@ export function threadMatchesScopeAndKind(
   filters: Pick<ActiveThreadFilters, 'workspaceFilter' | 'kindFilter'>,
 ): boolean {
   if (filters.workspaceFilter !== 'all' && th.profile !== filters.workspaceFilter) {
+    return false;
+  }
+  if (
+    filters.kindFilter === 'oversee' &&
+    (th.pending_oversee_count ?? 0) <= 0 &&
+    (th.failed_action_count ?? 0) <= 0 &&
+    th.brain_status !== 'pending_oversee' &&
+    th.brain_status !== 'failed'
+  ) {
     return false;
   }
   if (filters.kindFilter === 'unread' && th.unread_count <= 0) {
@@ -191,6 +224,7 @@ function buildServerQueryParams(
   return {
     profile: filters.workspaceFilter !== 'all' ? filters.workspaceFilter : undefined,
     kind:
+      filters.kindFilter === 'oversee' ||
       filters.kindFilter === 'mentions' ||
       filters.kindFilter === 'channels' ||
       filters.kindFilter === 'dms'
@@ -206,15 +240,28 @@ function buildServerQueryParams(
 export function BrainModule({
   activeSection,
   selectedThreadId,
+  selectedFlowId = null,
+  simulateThreadId = null,
+  simulateCaseId = null,
+  studioTab,
+  projects = [],
   authRequired,
   nowMs,
   callbacks,
   onNavigateThread,
+  onNavigateCircuits,
+  onNavigateStudio,
+  onNavigateEnvironment,
   onNavigateSlackSettings,
+  onNavigateCredentialsSettings,
   onNavigateBrainInbox,
   onApiError,
 }: BrainModuleProps) {
   const [slackStatus, setSlackStatus] = useState<SlackStatusResponse | null>(null);
+  const [brainConfig, setBrainConfig] = useState<BrainConfig | null>(null);
+  const [togglingLive, setTogglingLive] = useState(false);
+  const [pendingOverseeTotal, setPendingOverseeTotal] = useState(0);
+
   const [threads, setThreads] = useState<IncomingThread[]>([]);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(false);
@@ -232,13 +279,20 @@ export function BrainModule({
   const [messagesByThreadId, setMessagesByThreadId] = useState<Record<string, ThreadMessage[]>>(
     {},
   );
+  const [latestRunByThreadId, setLatestRunByThreadId] = useState<
+    Record<string, FlowRun | null>
+  >({});
+  const [actionsByThreadId, setActionsByThreadId] = useState<Record<string, ActionItem[]>>({});
+  const [workspaceByThreadId, setWorkspaceByThreadId] = useState<
+    Record<string, ThreadWorkspace | null>
+  >({});
+
   const [serverConfirmed, setServerConfirmed] = useState<ServerConfirmedMatches>({
     query: '',
     ids: {},
   });
   const [unreadTotal, setUnreadTotal] = useState(0);
 
-  // Debounce text search for server queries while clearing immediately when emptied
   useEffect(() => {
     if (!searchQuery.trim()) {
       setDebouncedQuery('');
@@ -317,6 +371,40 @@ export function BrainModule({
     [onApiError],
   );
 
+  const fetchBrainConfig = useCallback(
+    async (silent = true) => {
+      try {
+        const cfg = await brainApi.getConfig();
+        setBrainConfig(cfg);
+        setPendingOverseeTotal(cfg.pending_oversee_total ?? 0);
+      } catch (err) {
+        handleBrainError(err, silent);
+      }
+    },
+    [handleBrainError],
+  );
+
+  const handleToggleLive = useCallback(
+    async (next: boolean) => {
+      setTogglingLive(true);
+      try {
+        const cfg = await brainApi.updateConfig({ live_enabled: next });
+        setBrainConfig(cfg);
+        setPendingOverseeTotal(cfg.pending_oversee_total ?? 0);
+      } catch (err) {
+        handleBrainError(err, false);
+      } finally {
+        setTogglingLive(false);
+      }
+    },
+    [handleBrainError],
+  );
+
+  const handleUpdateJevBaseUrl = useCallback(async (nextUrl: string) => {
+    const cfg = await brainApi.updateConfig({ jev_base_url: nextUrl });
+    setBrainConfig(cfg);
+  }, []);
+
   const evictDeletedThreads = useCallback(
     (deletedIds: string[], redirectTo?: IncomingThread) => {
       const removedSet = new Set(
@@ -345,6 +433,39 @@ export function BrainModule({
         return changed ? { query: prev.query, ids: nextIds } : prev;
       });
       setMessagesByThreadId((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of removedSet) {
+          if (id in next) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setActionsByThreadId((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of removedSet) {
+          if (id in next) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setLatestRunByThreadId((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of removedSet) {
+          if (id in next) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      setWorkspaceByThreadId((prev) => {
         let changed = false;
         const next = { ...prev };
         for (const id of removedSet) {
@@ -444,7 +565,7 @@ export function BrainModule({
         }
       } else {
         const next = [...prev];
-        next[idx] = incoming;
+        next[idx] = { ...prev[idx], ...incoming };
         commitThreads(sortThreadsDesc(next));
       }
 
@@ -457,33 +578,125 @@ export function BrainModule({
     [commitThreads, evictDeletedThreads],
   );
 
-  const applyScopedMarkAllRead = useCallback((scopeProfile?: string) => {
-    const cleanScope = scopeProfile && scopeProfile !== 'all' ? scopeProfile : '';
-    const overlay = inFlightOverlayRef.current;
-    if (overlay) {
-      overlay.markAllReadScopes.add(cleanScope);
-      for (const [id, th] of overlay.upserted.entries()) {
-        if (!cleanScope || th.profile === cleanScope) {
-          overlay.upserted.set(id, { ...th, unread_count: 0 });
+  const upsertActionForThread = useCallback(
+    (threadId: string, incomingAct: ActionItem) => {
+      if (!threadId || !incomingAct.id) return;
+      setActionsByThreadId((prev) => {
+        const current = prev[threadId] || [];
+        const exists = current.some((a) => a.id === incomingAct.id);
+        const nextList = exists
+          ? current.map((a) => (a.id === incomingAct.id ? incomingAct : a))
+          : [...current, incomingAct];
+        const pendingCnt = nextList.filter((a) => a.status === 'pending_oversee').length;
+        const failedCnt = nextList.filter((a) => a.status === 'failed').length;
+
+        const existingThread = threadsRef.current.find((t) => t.id === threadId);
+        if (existingThread) {
+          const nextStatus =
+            pendingCnt > 0
+              ? 'pending_oversee'
+              : failedCnt > 0
+                ? 'failed'
+                : existingThread.linked_environment_id
+                  ? 'active_workspace'
+                  : existingThread.brain_status === 'pending_oversee' ||
+                      existingThread.brain_status === 'failed'
+                    ? ''
+                    : existingThread.brain_status;
+          const updatedThread: IncomingThread = {
+            ...existingThread,
+            pending_oversee_count: pendingCnt,
+            failed_action_count: failedCnt,
+            brain_status: nextStatus,
+          };
+          const nextThreads = threadsRef.current.map((t) =>
+            t.id === threadId ? updatedThread : t,
+          );
+          commitThreads(
+            activeFiltersRef.current.kindFilter === 'oversee'
+              ? nextThreads.filter((t) => threadMatchesScopeAndKind(t, activeFiltersRef.current))
+              : nextThreads,
+          );
+          if (selectedThreadIdRef.current === threadId) {
+            setSelectedThreadSnapshot(updatedThread);
+          }
         }
-      }
+
+        return {
+          ...prev,
+          [threadId]: nextList,
+        };
+      });
+    },
+    [commitThreads],
+  );
+
+  const pruneThreadCachesForScope = useCallback((cleanScope: string) => {
+    if (!cleanScope) {
+      setMessagesByThreadId({});
+      setActionsByThreadId({});
+      setLatestRunByThreadId({});
+      setWorkspaceByThreadId({});
+      return;
     }
 
-    setSelectedThreadSnapshot((prev) => {
-      if (!prev) return prev;
-      if (cleanScope && prev.profile !== cleanScope) return prev;
-      return { ...prev, unread_count: 0 };
-    });
-    const updated = threadsRef.current.map((t) => {
-      if (cleanScope && t.profile !== cleanScope) return t;
-      return t.unread_count === 0 ? t : { ...t, unread_count: 0 };
-    });
-    commitThreads(
-      activeFiltersRef.current.kindFilter === 'unread'
-        ? updated.filter((t) => t.unread_count > 0)
-        : updated,
-    );
-  }, [commitThreads]);
+    const clearedIds = new Set<string>();
+    for (const t of threadsRef.current) {
+      if (t.profile === cleanScope) clearedIds.add(t.id);
+    }
+    if (selectedSnapshotRef.current?.profile === cleanScope) {
+      clearedIds.add(selectedSnapshotRef.current.id);
+    }
+    if (clearedIds.size === 0) return;
+
+    const dropKeys = <T,>(rec: Record<string, T>): Record<string, T> => {
+      let changed = false;
+      const next = { ...rec };
+      for (const id of clearedIds) {
+        if (id in next) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : rec;
+    };
+
+    setMessagesByThreadId(dropKeys);
+    setActionsByThreadId(dropKeys);
+    setLatestRunByThreadId(dropKeys);
+    setWorkspaceByThreadId(dropKeys);
+  }, []);
+
+  const applyScopedMarkAllRead = useCallback(
+    (scopeProfile?: string) => {
+      const cleanScope = scopeProfile && scopeProfile !== 'all' ? scopeProfile : '';
+      const overlay = inFlightOverlayRef.current;
+      if (overlay) {
+        overlay.markAllReadScopes.add(cleanScope);
+        for (const [id, th] of overlay.upserted.entries()) {
+          if (!cleanScope || th.profile === cleanScope) {
+            overlay.upserted.set(id, { ...th, unread_count: 0 });
+          }
+        }
+      }
+
+      setSelectedThreadSnapshot((prev) => {
+        if (!prev) return prev;
+        if (cleanScope && prev.profile !== cleanScope) return prev;
+        return { ...prev, unread_count: 0 };
+      });
+      const updated = threadsRef.current.map((t) => {
+        if (cleanScope && t.profile !== cleanScope) return t;
+        return t.unread_count === 0 ? t : { ...t, unread_count: 0 };
+      });
+      commitThreads(
+        activeFiltersRef.current.kindFilter === 'unread'
+          ? updated.filter((t) => t.unread_count > 0)
+          : updated,
+      );
+    },
+    [commitThreads],
+  );
 
   const fetchStatus = useCallback(
     async (silent = true, forceRefresh = false) => {
@@ -524,6 +737,7 @@ export function BrainModule({
         let more = false;
         let pagesFetched = 0;
         let latestUnreadTotal = 0;
+        let latestPendingTotal: number | undefined;
 
         for (let pageIdx = 0; pageIdx < targetPages; pageIdx++) {
           const res = await brainApi.listThreads(
@@ -535,6 +749,9 @@ export function BrainModule({
           accumulated.push(...rows);
           pagesFetched += 1;
           latestUnreadTotal = res.unread_total ?? 0;
+          if (typeof res.pending_oversee_total === 'number') {
+            latestPendingTotal = res.pending_oversee_total;
+          }
           more = Boolean(res.has_more) && Boolean(res.next_cursor);
           cursor = more ? res.next_cursor ?? null : null;
           if (!more) {
@@ -544,8 +761,6 @@ export function BrainModule({
 
         if (seq !== fetchSeqRef.current) return;
 
-        // Server rows in `accumulated` are already matched against SQLite's full message history
-        // for `filters.query`; preserve their confirmed IDs so earlier-message hits never vanish.
         const confirmedMap: Record<string, boolean> = {};
         for (const srvRow of accumulated) {
           if (!overlay.removed.has(srvRow.id)) {
@@ -553,7 +768,6 @@ export function BrainModule({
           }
         }
 
-        // Reconcile any live WebSocket events that arrived while HTTP pagination was in flight.
         let merged = accumulated.filter((t) => !overlay.removed.has(t.id));
         if (overlay.markAllReadScopes.size > 0) {
           const globalRead = overlay.markAllReadScopes.has('');
@@ -603,6 +817,9 @@ export function BrainModule({
         setHasMore(more);
         setNextCursor(cursor);
         setUnreadTotal(latestUnreadTotal);
+        if (latestPendingTotal !== undefined) {
+          setPendingOverseeTotal(latestPendingTotal);
+        }
         if (merged.length > 0 || latestUnreadTotal > 0) {
           setHasEverHadThreads(true);
         }
@@ -651,33 +868,25 @@ export function BrainModule({
           return { query: confirmedQuery, ids: nextIds };
         });
       }
-      commitThreads(deduplicateAndSortThreads([...threadsRef.current, ...page]));
+      commitThreads(
+        deduplicateAndSortThreads([...threadsRef.current, ...page]).filter((t) =>
+          threadMatchesScopeAndKind(t, filters),
+        ),
+      );
       const resolvedNextCursor = more ? res.next_cursor ?? null : null;
       hasMoreRef.current = more;
       nextCursorRef.current = resolvedNextCursor;
       setHasMore(more);
       setNextCursor(resolvedNextCursor);
       setUnreadTotal(res.unread_total ?? 0);
+      if (typeof res.pending_oversee_total === 'number') {
+        setPendingOverseeTotal(res.pending_oversee_total);
+      }
       if (page.length > 0) {
         setHasEverHadThreads(true);
       }
     } catch (err) {
       if (seq === fetchSeqRef.current) {
-        const maxCap = Math.max(
-          MAX_LIVE_THREADS_CEILING,
-          PAGE_SIZE * Math.max(1, loadedPageCountRef.current),
-        );
-        if (threadsRef.current.length > maxCap) {
-          const trimmed = threadsRef.current.slice(0, maxCap);
-          const tailCursor = resolveThreadCursor(trimmed[trimmed.length - 1]);
-          if (tailCursor) {
-            commitThreads(trimmed);
-            hasMoreRef.current = true;
-            nextCursorRef.current = tailCursor;
-            setHasMore(true);
-            setNextCursor(tailCursor);
-          }
-        }
         handleBrainError(err, false);
       }
     } finally {
@@ -690,8 +899,34 @@ export function BrainModule({
   fetchThreadsRef.current = fetchThreads;
   const fetchStatusRef = useRef(fetchStatus);
   fetchStatusRef.current = fetchStatus;
+  const fetchBrainConfigRef = useRef(fetchBrainConfig);
+  fetchBrainConfigRef.current = fetchBrainConfig;
 
-  // Reload page 1 from the server whenever workspace, kind, or debounced search query changes
+  const applyThreadDetailResponse = useCallback(
+    (detail: ThreadDetailResponse) => {
+      upsertThread(detail.thread, detail.messages || [], detail.removed_thread_ids, false);
+      if (detail.latest_run !== undefined) {
+        setLatestRunByThreadId((prev) => ({
+          ...prev,
+          [detail.thread.id]: detail.latest_run ?? null,
+        }));
+      }
+      if (detail.actions !== undefined) {
+        setActionsByThreadId((prev) => ({
+          ...prev,
+          [detail.thread.id]: detail.actions ?? [],
+        }));
+      }
+      if (detail.workspace !== undefined) {
+        setWorkspaceByThreadId((prev) => ({
+          ...prev,
+          [detail.thread.id]: detail.workspace ?? null,
+        }));
+      }
+    },
+    [upsertThread],
+  );
+
   useEffect(() => {
     if (authRequired) return;
     loadedPageCountRef.current = 1;
@@ -702,10 +937,11 @@ export function BrainModule({
     void fetchThreads({ silent: true, preservePages: false });
   }, [authRequired, activeServerFilters, fetchThreads]);
 
-  // Live `/ws/v1/brain/events` subscription with unconditional post-subscribe inbox resync
+  // Live `/ws/v1/brain/events` subscription
   useEffect(() => {
     if (authRequired) return;
     void fetchStatus(true);
+    void fetchBrainConfig(true);
 
     let disposed = false;
     let ws: WebSocket | null = null;
@@ -715,10 +951,9 @@ export function BrainModule({
     const resyncAfterSubscribe = (isReconnect: boolean) => {
       if (disposed) return;
       if (isReconnect) {
-        // Clear cached message transcripts from prior connection so viewing any thread
-        // reloads messages that may have arrived while offline.
         setMessagesByThreadId({});
         void fetchStatusRef.current(true);
+        void fetchBrainConfigRef.current(true);
       }
       void fetchThreadsRef.current({
         silent: true,
@@ -731,8 +966,7 @@ export function BrainModule({
           .getThread(openId)
           .then((detail) => {
             if (!disposed) {
-              // Keep open detail up-to-date without disturbing list cursor pagination.
-              upsertThread(detail.thread, detail.messages || [], undefined, false);
+              applyThreadDetailResponse(detail);
             }
           })
           .catch((err) => {
@@ -764,6 +998,9 @@ export function BrainModule({
               setHasEverHadThreads(true);
             }
           }
+          if (typeof env.pending_oversee_total === 'number') {
+            setPendingOverseeTotal(env.pending_oversee_total);
+          }
 
           if (env.kind === 'subscribed') {
             if (!syncedThisSocket) {
@@ -786,7 +1023,6 @@ export function BrainModule({
           } else if (env.kind === 'thread_upsert' && env.thread) {
             const th = env.thread;
             upsertThread(th, env.messages, env.removed_thread_ids, true);
-            // If user is currently viewing this exact thread in Brain Inbox, mark new arrivals read
             if (
               activeSectionRef.current === 'brain' &&
               selectedThreadIdRef.current === th.id &&
@@ -812,10 +1048,38 @@ export function BrainModule({
                 onNavigateThreadRef.current(null);
               }
             }
-            if (!clearedScope) {
-              setMessagesByThreadId({});
+            pruneThreadCachesForScope(clearedScope);
+            if (typeof env.pending_oversee_total !== 'number') {
+              if (!clearedScope) {
+                setPendingOverseeTotal(0);
+              }
+              void fetchBrainConfigRef.current(true);
             }
             void fetchThreadsRef.current({ silent: true, preservePages: false });
+          } else if (env.kind === 'flow_run' && env.flow_run) {
+            const run = env.flow_run;
+            if (run.thread_id && run.mode !== 'dry_run') {
+              setLatestRunByThreadId((prev) => ({
+                ...prev,
+                [run.thread_id]: run,
+              }));
+              if (selectedThreadIdRef.current === run.thread_id) {
+                void brainApi
+                  .getThread(run.thread_id)
+                  .then((detail) => {
+                    if (!disposed) applyThreadDetailResponse(detail);
+                  })
+                  .catch(() => {});
+              }
+            }
+          } else if (env.kind === 'action_item_upsert' && env.action_item) {
+            const act = normalizeActionItem(env.action_item);
+            upsertActionForThread(act.thread_id, act);
+          } else if (env.kind === 'brain_config' && env.brain_config) {
+            setBrainConfig(env.brain_config);
+            if (typeof env.brain_config.pending_oversee_total === 'number') {
+              setPendingOverseeTotal(env.brain_config.pending_oversee_total);
+            }
           }
         } catch {
           // Ignore malformed WS frames
@@ -853,12 +1117,26 @@ export function BrainModule({
         }
       }
     };
-  }, [authRequired, fetchStatus, upsertThread, applyScopedMarkAllRead, evictDeletedThreads]);
+  }, [
+    authRequired,
+    fetchStatus,
+    fetchBrainConfig,
+    upsertThread,
+    upsertActionForThread,
+    applyThreadDetailResponse,
+    applyScopedMarkAllRead,
+    evictDeletedThreads,
+    pruneThreadCachesForScope,
+  ]);
 
-  // Report unread count & live WS state to AppShell rail
+  // Report unread count, pending oversee count & live WS state to AppShell rail
   useEffect(() => {
     callbacksRef.current.onUnreadCountChange(unreadTotal);
   }, [unreadTotal]);
+
+  useEffect(() => {
+    callbacksRef.current.onPendingOverseeCountChange?.(pendingOverseeTotal);
+  }, [pendingOverseeTotal]);
 
   const anyLiveConnected = useMemo(
     () =>
@@ -879,8 +1157,7 @@ export function BrainModule({
     [slackStatus],
   );
 
-  // Inject Settings -> Slack tab into HubSettingsView (depends ONLY on slackStatus,
-  // reading navigation through a ref so parent renders never trigger a re-registration loop).
+  // Inject Settings -> Slack tab into HubSettingsView
   useEffect(() => {
     callbacksRef.current.onSettingsTabsChange([
       {
@@ -906,15 +1183,6 @@ export function BrainModule({
   const handleLoadMore = useCallback(() => {
     void loadMoreThreads();
   }, [loadMoreThreads]);
-
-  const handleThreadLoaded = useCallback(
-    (thread: IncomingThread, messages: ThreadMessage[]) => {
-      // Loading an existing thread detail (e.g. via deep link) updates detail state and
-      // existing list rows without inserting out-of-page rows into the paged feed.
-      upsertThread(thread, messages, undefined, false);
-    },
-    [upsertThread],
-  );
 
   const handleThreadHydrated = useCallback(
     (thread: IncomingThread, messages: ThreadMessage[], removedIds?: string[]) => {
@@ -947,16 +1215,26 @@ export function BrainModule({
   );
 
   const handleThreadsCleared = useCallback(
-    (scopeProfile: string | undefined, nextUnread: number) => {
+    (
+      scopeProfile: string | undefined,
+      nextUnread: number,
+      nextPendingTotal?: number,
+    ) => {
       const cleanScope = scopeProfile && scopeProfile !== 'all' ? scopeProfile : '';
       if (!cleanScope || selectedSnapshotRef.current?.profile === cleanScope) {
         setSelectedThreadSnapshot(null);
         onNavigateThreadRef.current(null);
       }
-      if (!cleanScope) {
-        setMessagesByThreadId({});
-      }
+      pruneThreadCachesForScope(cleanScope);
       setUnreadTotal(nextUnread);
+      if (typeof nextPendingTotal === 'number') {
+        setPendingOverseeTotal(nextPendingTotal);
+      } else {
+        if (!cleanScope) {
+          setPendingOverseeTotal(0);
+        }
+        void fetchBrainConfigRef.current(true);
+      }
       loadedPageCountRef.current = 1;
       hasMoreRef.current = false;
       nextCursorRef.current = null;
@@ -964,7 +1242,7 @@ export function BrainModule({
       setNextCursor(null);
       void fetchThreadsRef.current({ silent: true, preservePages: false });
     },
-    [],
+    [pruneThreadCachesForScope],
   );
 
   const handleRefreshThreads = useCallback(
@@ -972,16 +1250,116 @@ export function BrainModule({
     [],
   );
 
-  if (activeSection !== 'brain') {
+  const handleThreadProcessed = useCallback(
+    (
+      threadId: string,
+      run: FlowRun,
+      actions: ActionItem[],
+      workspace: ThreadWorkspace | null,
+    ) => {
+      setLatestRunByThreadId((prev) => ({ ...prev, [threadId]: run }));
+      setActionsByThreadId((prev) => ({ ...prev, [threadId]: actions }));
+      setWorkspaceByThreadId((prev) => ({ ...prev, [threadId]: workspace }));
+      void fetchBrainConfigRef.current(true);
+    },
+    [],
+  );
+
+  const handleActionUpdated = useCallback(
+    (
+      threadId: string,
+      action: ActionItem,
+      workspace?: ThreadWorkspace | null,
+      _calibrationCase?: CalibrationCase | null,
+      nextPendingTotal?: number,
+    ) => {
+      upsertActionForThread(threadId, action);
+      if (workspace) {
+        setWorkspaceByThreadId((prev) => ({ ...prev, [threadId]: workspace }));
+        const existingThread = threadsRef.current.find((t) => t.id === threadId);
+        if (existingThread) {
+          upsertThread(
+            {
+              ...existingThread,
+              linked_environment_id: workspace.environment_id,
+              linked_project_slug: workspace.project_slug,
+            },
+            undefined,
+            undefined,
+            false,
+          );
+        }
+      }
+      if (typeof nextPendingTotal === 'number') {
+        setPendingOverseeTotal(nextPendingTotal);
+      } else {
+        void fetchBrainConfigRef.current(true);
+      }
+    },
+    [upsertActionForThread, upsertThread],
+  );
+
+  if (activeSection === 'background') {
     return null;
+  }
+
+  if (activeSection === 'brain_circuits') {
+    return (
+      <BrainCircuitsView
+        liveEnabled={Boolean(brainConfig?.live_enabled)}
+        togglingLive={togglingLive}
+        wsConnected={anyLiveConnected}
+        brainDir={brainConfig?.brain_dir || ''}
+        selectedFlowId={selectedFlowId}
+        simulateThreadId={simulateThreadId}
+        simulateCaseId={simulateCaseId}
+        threads={threads}
+        projects={projects}
+        onToggleLive={(next) => void handleToggleLive(next)}
+        onSelectFlowId={(fid) =>
+          onNavigateCircuits?.({ flowId: fid, threadId: null, calibrationCaseId: null })
+        }
+      />
+    );
+  }
+
+  if (activeSection === 'brain_studio') {
+    return (
+      <BrainStudioView
+        config={brainConfig}
+        liveEnabled={Boolean(brainConfig?.live_enabled)}
+        togglingLive={togglingLive}
+        wsConnected={anyLiveConnected}
+        initialTab={studioTab}
+        nowMs={nowMs}
+        onToggleLive={(next) => void handleToggleLive(next)}
+        onRefreshConfig={() => fetchBrainConfig(false)}
+        onUpdateJevBaseUrl={handleUpdateJevBaseUrl}
+        onTabChange={(tab) => onNavigateStudio?.(tab)}
+        onRetestCaseInCanvas={(cc) =>
+          onNavigateCircuits?.({
+            flowId: cc.flow_id || null,
+            calibrationCaseId: cc.id,
+          })
+        }
+        onOpenCredentialsSettings={onNavigateCredentialsSettings}
+      />
+    );
   }
 
   return (
     <BrainInboxView
       status={slackStatus}
+      liveEnabled={Boolean(brainConfig?.live_enabled)}
+      togglingLive={togglingLive}
+      pendingOverseeTotal={pendingOverseeTotal}
       threads={threads}
       selectedThreadSnapshot={selectedThreadSnapshot}
       messagesByThreadId={messagesByThreadId}
+      latestRunByThreadId={latestRunByThreadId}
+      actionsByThreadId={actionsByThreadId}
+      workspaceByThreadId={workspaceByThreadId}
+      projects={projects}
       serverConfirmedQuery={serverConfirmed.query}
       serverConfirmedIds={serverConfirmed.ids}
       selectedThreadId={selectedThreadId}
@@ -994,13 +1372,20 @@ export function BrainModule({
       kindFilter={kindFilter}
       searchQuery={searchQuery}
       nowMs={nowMs}
+      onToggleLive={(next) => void handleToggleLive(next)}
       onWorkspaceFilterChange={setWorkspaceFilter}
       onKindFilterChange={setKindFilter}
       onSearchQueryChange={setSearchQuery}
       onLoadMore={handleLoadMore}
       onSelectThread={onNavigateThread}
       onOpenSlackSettings={onNavigateSlackSettings}
-      onThreadLoaded={handleThreadLoaded}
+      onSimulateInCanvas={(threadId, flowId) =>
+        onNavigateCircuits?.({ flowId: flowId ?? null, threadId })
+      }
+      onOpenEnvironment={onNavigateEnvironment}
+      onThreadDetailLoaded={applyThreadDetailResponse}
+      onThreadProcessed={handleThreadProcessed}
+      onActionUpdated={handleActionUpdated}
       onThreadHydrated={handleThreadHydrated}
       onThreadMissing={handleThreadMissing}
       onThreadMarkedRead={handleThreadMarkedRead}

@@ -30,6 +30,7 @@ type serverConfig struct {
 	ShowLoginURL        bool
 	ListenAddr          string
 	DataDir             string
+	BrainDir            string
 	NodeToken           string
 	AuthToken           string
 	MasterKey           string
@@ -179,11 +180,12 @@ func buildHub(st *store.Store, cfg serverConfig) (*hub.Hub, error) {
 		AutonomousEnabled: cfg.Autonomous,
 		BrainEnabled:      cfg.Brain,
 	})
-	if err := attachAutonomousServer(h, cfg); err != nil {
+	autoMod, err := attachAutonomousServer(h, cfg)
+	if err != nil {
 		_ = h.Close()
 		return nil, err
 	}
-	if err := attachBrainServer(h, cfg); err != nil {
+	if err := attachBrainServer(h, cfg, autoMod); err != nil {
 		_ = h.Close()
 		return nil, err
 	}
@@ -205,6 +207,7 @@ func parseServerConfig(
 	showLoginURL := fs.Bool("login-url", false, "Print a one-click auto-login Web UI URL and exit")
 	listenAddr := fs.String("listen", "127.0.0.1:8090", "HTTP listen address")
 	dataDir := fs.String("data-dir", "", "Directory for SQLite database, master key, server.env, and artifacts (default ~/.open-litchi)")
+	brainDir := fs.String("brain-dir", "", "Directory for Layer 3 Brain context Markdown, CLI agents, and flow YAMLs (default <data-dir>/brain)")
 	nodeToken := fs.String("node-token", "", "Shared bearer token required by litchi-node tunnels")
 	authToken := fs.String("auth-token", "", "Optional bearer/cookie token protecting operator API and proxies")
 	masterKey := fs.String("master-key", "", "Optional 32-byte AES-256-GCM master key (hex or base64; auto-generated in <data-dir>/master.key if omitted)")
@@ -255,6 +258,7 @@ func parseServerConfig(
 		ShowLoginURL:        *showLoginURL,
 		ListenAddr:          envOrDefaultWith(lookupEnv, "LITCHI_LISTEN", "127.0.0.1:8090"),
 		DataDir:             finalDataDir,
+		BrainDir:            strings.TrimSpace(getEnvWith(lookupEnv, "LITCHI_BRAIN_DIR")),
 		NodeToken:           getEnvWith(lookupEnv, "LITCHI_NODE_TOKEN"),
 		AuthToken:           getEnvWith(lookupEnv, "LITCHI_AUTH_TOKEN"),
 		MasterKey:           getEnvWith(lookupEnv, "LITCHI_MASTER_KEY"),
@@ -315,6 +319,12 @@ func parseServerConfig(
 	}
 	if visited["open"] {
 		cfg.OpenBrowser = *openBrowser
+	}
+	if visited["brain-dir"] {
+		cfg.BrainDir = strings.TrimSpace(*brainDir)
+	}
+	if cfg.BrainDir == "" && strings.TrimSpace(cfg.DataDir) != "" {
+		cfg.BrainDir = filepath.Join(cfg.DataDir, "brain")
 	}
 
 	if cfg.Autonomous && !autonomousCompiledIn {

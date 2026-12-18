@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 
 export type HubSection = 'environments' | 'projects' | 'fleet' | 'settings';
 export type AutonomousSection = 'runs' | 'automations';
-export type BrainSection = 'brain';
+export type BrainSection = 'brain' | 'brain_circuits' | 'brain_studio';
 export type NavSection = HubSection | AutonomousSection | BrainSection;
 
 export type AppRoute =
@@ -12,7 +12,15 @@ export type AppRoute =
   | { space: 'hub'; section: 'settings'; tab?: string }
   | { space: 'autonomous'; section: 'runs'; runId: string | null; tab?: string }
   | { space: 'autonomous'; section: 'automations' }
-  | { space: 'brain'; section: 'brain'; threadId: string | null };
+  | { space: 'brain'; section: 'brain'; threadId: string | null }
+  | {
+      space: 'brain';
+      section: 'brain_circuits';
+      flowId: string | null;
+      threadId?: string | null;
+      calibrationCaseId?: string | null;
+    }
+  | { space: 'brain'; section: 'brain_studio'; tab?: string };
 
 function decodeSegment(seg: string): string {
   try {
@@ -67,6 +75,22 @@ export function parseRoute(pathname: string, search: string): AppRoute {
   }
 
   if (segments[0] === 'brain') {
+    if (segments[1] === 'circuits') {
+      return {
+        space: 'brain',
+        section: 'brain_circuits',
+        flowId: segments[2] || null,
+        threadId: params.get('thread') || null,
+        calibrationCaseId: params.get('case') || null,
+      };
+    }
+    if (segments[1] === 'studio') {
+      return {
+        space: 'brain',
+        section: 'brain_studio',
+        tab,
+      };
+    }
     const threadId =
       segments[1] === 'threads'
         ? segments[2] || null
@@ -113,6 +137,18 @@ export function buildRouteUrl(route: AppRoute): string {
       return route.threadId
         ? `/brain/threads/${encodeURIComponent(route.threadId)}`
         : '/brain';
+    case 'brain_circuits': {
+      const base = route.flowId
+        ? `/brain/circuits/${encodeURIComponent(route.flowId)}`
+        : '/brain/circuits';
+      const searchParams = new URLSearchParams();
+      if (route.threadId) searchParams.set('thread', route.threadId);
+      if (route.calibrationCaseId) searchParams.set('case', route.calibrationCaseId);
+      const q = searchParams.toString();
+      return q ? `${base}?${q}` : base;
+    }
+    case 'brain_studio':
+      return `/brain/studio${qs(route.tab)}`;
   }
 }
 

@@ -312,9 +312,10 @@ func (p *Plugin) handleRunStop(ctx context.Context, rawParams json.RawMessage) (
 	if err := json.Unmarshal(rawParams, &params); err != nil {
 		return nil, fmt.Errorf("invalid run stop params: %w", err)
 	}
+	targetRunID := strings.TrimSpace(params.RunID)
 	envID := strings.TrimSpace(params.EnvID)
-	if envID == "" && strings.TrimSpace(params.RunID) != "" {
-		if r := p.getRun(params.RunID); r != nil {
+	if envID == "" && targetRunID != "" {
+		if r := p.getRun(targetRunID); r != nil {
 			envID = r.envID
 		}
 	}
@@ -322,9 +323,35 @@ func (p *Plugin) handleRunStop(ctx context.Context, rawParams json.RawMessage) (
 		return nil, errors.New("env_id is required")
 	}
 
-	if params.RunID != "" {
-		if r := p.removeRun(params.RunID); r != nil {
-			r.close()
+	if targetRunID != "" {
+		var staleRun *activeRun
+		mismatch := false
+		p.mu.Lock()
+		activeID := p.runByEnv[envID]
+		if activeID != "" && activeID != targetRunID {
+			mismatch = true
+			staleRun = p.runs[targetRunID]
+			delete(p.runs, targetRunID)
+		} else {
+			staleRun = p.runs[targetRunID]
+			delete(p.runs, targetRunID)
+			if p.runByEnv[envID] == targetRunID {
+				delete(p.runByEnv, envID)
+			}
+		}
+		p.mu.Unlock()
+		if staleRun != nil {
+			staleRun.close()
+		}
+		if mismatch {
+			// Forward RunID-scoped stop to VM so vmrunner marks targetRunID stopped
+			// without touching activeID's watchdog or adapter!
+			if vmRPC, ok := p.daemon.GetEnvRPC(envID); ok {
+				stopCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				_ = vmRPC.Call(stopCtx, autoproto.RPCVMAgentStop, params, nil)
+				cancel()
+			}
+			return map[string]any{"ok": true, "ignored": "run_id_mismatch"}, nil
 		}
 	} else if r := p.removeRunByEnv(envID); r != nil {
 		r.close()
@@ -345,9 +372,7 @@ func (p *Plugin) handleRunStop(ctx context.Context, rawParams json.RawMessage) (
 
 func (p *Plugin) beforeEnvTeardown(ctx context.Context, envID string, force bool) {
 	run := p.removeRunByEnv(envID)
-	runID := ""
 	if run != nil {
-		runID = run.runID
 		run.close()
 	}
 	vmRPC, ok := p.daemon.GetEnvRPC(envID)
@@ -361,7 +386,6 @@ func (p *Plugin) beforeEnvTeardown(ctx context.Context, envID string, force bool
 	stopCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	_ = vmRPC.Call(stopCtx, autoproto.RPCVMAgentStop, autoproto.RunActionParams{
-		RunID: runID,
 		EnvID: envID,
 		Force: force,
 	}, nil)

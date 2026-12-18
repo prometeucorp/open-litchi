@@ -230,6 +230,32 @@
   animation: litchi-indeterminate 1.4s ease-in-out infinite;
 }
 
+@keyframes litchi-synapse-dash {
+  to {
+    stroke-dashoffset: -28;
+  }
+}
+
+.animate-synapse-dash {
+  animation: litchi-synapse-dash 0.75s linear infinite;
+}
+
+@keyframes litchi-node-fire-pop {
+  0% {
+    transform: scale(0.985);
+  }
+  50% {
+    transform: scale(1.018);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.animate-node-fire {
+  animation: litchi-node-fire-pop 0.32s ease;
+}
+
 /* Ensure noVNC inner container fills cleanly */
 .novnc-stage > div {
   background-color: var(--bg-canvas) !important;

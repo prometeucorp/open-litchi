@@ -10,9 +10,9 @@ import (
 
 const autonomousCompiledIn = false
 
-func attachAutonomousServer(_ *hub.Hub, cfg serverConfig) error {
+func attachAutonomousServer(_ *hub.Hub, cfg serverConfig) (any, error) {
 	if cfg.Autonomous {
-		return errors.New("autonomous mode is disabled in coreonly builds (rebuild without -tags coreonly or pass --autonomous=false)")
+		return nil, errors.New("autonomous mode is disabled in coreonly builds (rebuild without -tags coreonly or pass --autonomous=false)")
 	}
-	return nil
+	return nil, nil
 }

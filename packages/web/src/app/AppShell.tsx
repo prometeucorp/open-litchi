@@ -4,11 +4,13 @@ import {
   Box,
   Brain,
   FolderGit2,
+  GitBranch,
   KeyRound,
   Menu,
   Moon,
   Server,
   Settings,
+  Sparkles,
   Sun,
   X,
   Zap,
@@ -37,7 +39,9 @@ interface NavItemDef {
   label: string;
   icon: typeof Box;
   attention?: boolean;
+  pulse?: boolean;
   dotTone?: StatusTone;
+  accentActive?: boolean;
 }
 
 export interface AppShellProps {
@@ -46,6 +50,7 @@ export interface AppShellProps {
   autonomousNeedsAttention: boolean;
   brainEnabled?: boolean;
   brainUnreadCount?: number;
+  brainPendingOverseeCount?: number;
   brainLiveConnected?: boolean;
   serverInfo: ServerInfo | null;
   hasAuthToken: boolean;
@@ -68,6 +73,7 @@ export function AppShell({
   autonomousNeedsAttention,
   brainEnabled = false,
   brainUnreadCount = 0,
+  brainPendingOverseeCount = 0,
   brainLiveConnected = false,
   serverInfo,
   hasAuthToken,
@@ -103,19 +109,43 @@ export function AppShell({
       ]
     : [];
 
+  const hasBrainAttention = brainPendingOverseeCount > 0 || brainUnreadCount > 0;
   const brainNavItems: NavItemDef[] = brainEnabled
     ? [
         {
           id: 'brain',
           label:
-            brainUnreadCount > 0
-              ? `Brain · Incoming Threads (${brainUnreadCount} new)`
-              : brainLiveConnected
-                ? 'Brain · Incoming Threads (Live)'
-                : 'Brain · Incoming Threads',
+            brainPendingOverseeCount > 0
+              ? `Brain · Threads & Oversee (${brainPendingOverseeCount} pending)`
+              : brainUnreadCount > 0
+                ? `Brain · Threads & Oversee (${brainUnreadCount} new)`
+                : brainLiveConnected
+                  ? 'Brain · Threads & Oversee (Live)'
+                  : 'Brain · Threads & Oversee',
           icon: Brain,
-          attention: brainUnreadCount > 0,
-          dotTone: brainUnreadCount > 0 ? 'info' : brainLiveConnected ? 'success' : undefined,
+          attention: hasBrainAttention,
+          pulse: hasBrainAttention,
+          dotTone:
+            brainPendingOverseeCount > 0
+              ? 'attention'
+              : brainUnreadCount > 0
+                ? 'info'
+                : brainLiveConnected
+                  ? 'success'
+                  : undefined,
+          accentActive: true,
+        },
+        {
+          id: 'brain_circuits',
+          label: 'Brain · Circuits',
+          icon: GitBranch,
+          accentActive: true,
+        },
+        {
+          id: 'brain_studio',
+          label: 'Brain · Persona & Agents',
+          icon: Sparkles,
+          accentActive: true,
         },
       ]
     : [];
@@ -147,16 +177,22 @@ export function AppShell({
           }}
           aria-label={item.label}
           aria-current={isActive ? 'page' : undefined}
-          className={`relative flex h-9 w-9 items-center justify-center rounded-lg transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 ${
+          className={`relative flex h-9 w-9 items-center justify-center rounded-lg border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 ${
             isActive
-              ? 'bg-elevated text-ink'
-              : 'text-ink-muted hover:bg-elevated/60 hover:text-ink'
+              ? item.accentActive
+                ? 'border-accent/35 bg-accent-soft text-accent'
+                : 'border-line bg-elevated text-ink'
+              : 'border-transparent text-ink-muted hover:bg-elevated/60 hover:text-ink'
           }`}
         >
           <Icon className="h-[18px] w-[18px]" strokeWidth={isActive ? 2 : 1.75} />
           {item.attention ? (
             <span className="absolute right-1.5 top-1.5">
-              <StatusDot tone={item.dotTone ?? 'attention'} pulse={item.dotTone !== 'info'} size="sm" />
+              <StatusDot
+                tone={item.dotTone ?? 'attention'}
+                pulse={item.pulse ?? item.dotTone !== 'info'}
+                size="sm"
+              />
             </span>
           ) : item.dotTone ? (
             <span className="absolute right-1.5 top-1.5">

@@ -20,6 +20,7 @@ import (
 	"github.com/hashicorp/yamux"
 
 	aprotocol "github.com/prometeucorp/open-litchi/internal/autonomous/protocol"
+	"github.com/prometeucorp/open-litchi/internal/autonomous/vmrunner/adapters"
 	"github.com/prometeucorp/open-litchi/internal/protocol"
 	"github.com/prometeucorp/open-litchi/internal/vmagent"
 )
@@ -883,5 +884,113 @@ done
 	}
 	if !strings.Contains(envSh3, "export APP_SECRET='keep-me'") {
 		t.Fatalf("expected APP_SECRET preserved:\n%s", envSh3)
+	}
+}
+
+type fakeLiveAdapter struct {
+	mu       sync.Mutex
+	stopped  int
+	messages []string
+	doneCh   chan struct{}
+	once     sync.Once
+}
+
+func newFakeLiveAdapter() *fakeLiveAdapter {
+	return &fakeLiveAdapter{doneCh: make(chan struct{})}
+}
+
+func (f *fakeLiveAdapter) Name() string { return "fake" }
+func (f *fakeLiveAdapter) Start(_ context.Context, _ adapters.StartConfig, _ adapters.Callbacks) error {
+	return nil
+}
+func (f *fakeLiveAdapter) SendMessage(_ context.Context, msg string) error {
+	f.mu.Lock()
+	f.messages = append(f.messages, msg)
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeLiveAdapter) Stop(_ context.Context) error {
+	f.mu.Lock()
+	f.stopped++
+	f.mu.Unlock()
+	f.once.Do(func() { close(f.doneCh) })
+	return nil
+}
+func (f *fakeLiveAdapter) Done() <-chan struct{} { return f.doneCh }
+
+func TestStaleRunStopAndStoppedRunStartDoNotKillNewRunAdapter(t *testing.T) {
+	d := vmagent.New(vmagent.Config{
+		Workspace: t.TempDir(),
+		RunDir:    t.TempDir(),
+	})
+	r := &Runner{
+		daemon:       d,
+		runEnv:       make(map[string]string),
+		pendingHuman: make(map[string]chan string),
+		stoppedRuns:  make(map[string]struct{}),
+	}
+	ctx := context.Background()
+
+	// 1. Pre-stopping run_old BEFORE rpcAgentStart arrives records run_old in stoppedRuns
+	//    and blocks late rpcAgentStart / rpcAgentSendMessage for run_old!
+	preStopRaw, _ := json.Marshal(aprotocol.RunActionParams{RunID: "run_old", EnvID: "env_1", Force: true})
+	if _, err := r.rpcAgentStop(ctx, preStopRaw); err != nil {
+		t.Fatalf("pre-stop run_old: %v", err)
+	}
+
+	oldStartRaw, _ := json.Marshal(aprotocol.VMAgentStartParams{
+		RunID:      "run_old",
+		EnvID:      "env_1",
+		CLIAdapter: "claude-code",
+		Prompt:     "Late start from stopped run_old",
+	})
+	if _, err := r.rpcAgentStart(ctx, oldStartRaw); err == nil {
+		t.Fatalf("expected late rpcAgentStart for stopped run_old to be rejected")
+	}
+
+	// 2. Simulate run_new active with a live adapter on the reused VM.
+	liveNew := newFakeLiveAdapter()
+	r.mu.Lock()
+	r.agentGen = 2
+	r.runID = "run_new"
+	r.cliAdapter = "claude-code"
+	r.adapter = liveNew
+	r.mu.Unlock()
+
+	// 3. A late/stale RPCVMAgentStop carrying RunID="run_old" MUST NOT stop run_new's adapter!
+	res, err := r.rpcAgentStop(ctx, preStopRaw)
+	if err != nil {
+		t.Fatalf("stale rpcAgentStop for run_old returned error: %v", err)
+	}
+	resMap, _ := res.(map[string]any)
+	if resMap["ignored"] != "run_id_mismatch" {
+		t.Fatalf("expected ignored=run_id_mismatch on stale stop, got %+v", res)
+	}
+	liveNew.mu.Lock()
+	stoppedAfterStale := liveNew.stopped
+	liveNew.mu.Unlock()
+	if stoppedAfterStale != 0 {
+		t.Fatalf("expected run_new adapter NOT stopped by stale run_old stop, stopped=%d", stoppedAfterStale)
+	}
+	if r.getRunID() != "run_new" {
+		t.Fatalf("expected active runID to remain run_new, got %q", r.getRunID())
+	}
+
+	// 4. A late RPCVMAgentSendMessage for run_old is also rejected without touching run_new!
+	oldMsgRaw, _ := json.Marshal(aprotocol.RunMessageParams{RunID: "run_old", EnvID: "env_1", Message: "stale"})
+	if _, err := r.rpcAgentSendMessage(ctx, oldMsgRaw); err == nil {
+		t.Fatalf("expected stale rpcAgentSendMessage for run_old to be rejected")
+	}
+
+	// 5. Stopping run_new explicitly (RunID="run_new") DOES stop run_new's adapter!
+	newStopRaw, _ := json.Marshal(aprotocol.RunActionParams{RunID: "run_new", EnvID: "env_1", Force: true})
+	if _, err := r.rpcAgentStop(ctx, newStopRaw); err != nil {
+		t.Fatalf("stop run_new: %v", err)
+	}
+	liveNew.mu.Lock()
+	stoppedAfterNew := liveNew.stopped
+	liveNew.mu.Unlock()
+	if stoppedAfterNew != 1 {
+		t.Fatalf("expected run_new adapter stopped once on matching RunID stop, got %d", stoppedAfterNew)
 	}
 }
