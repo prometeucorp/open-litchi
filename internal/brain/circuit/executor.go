@@ -109,8 +109,9 @@ type outboxRule struct {
 }
 
 type resolvedDraft struct {
-	draft  ProposedDraft
-	policy string
+	draft        ProposedDraft
+	policy       string
+	outboxNodeID string
 }
 
 type waveNodeOutcome struct {
@@ -303,33 +304,42 @@ func (e *Engine) ExecuteFlow(ctx context.Context, in RunInput) (*RunResult, erro
 		}
 		for _, d := range drafts {
 			pol := resolveActionPolicy(d, matchedOutbox)
-			finalDrafts = append(finalDrafts, resolvedDraft{
-				draft:  d,
-				policy: pol,
-			})
+			outboxID := ""
 			if matchedOutbox != nil {
-				incomingByOutbox[matchedOutbox.nodeID] = append(incomingByOutbox[matchedOutbox.nodeID], map[string]any{
+				outboxID = matchedOutbox.nodeID
+				incomingByOutbox[outboxID] = append(incomingByOutbox[outboxID], map[string]any{
 					"source_node_id": d.SourceNodeID,
 					"kind":           d.Kind,
 					"title":          d.Title,
 					"confidence":     d.Confidence,
 					"blast_radius":   d.BlastRadius,
-				})
-				dispatchedByOutbox[matchedOutbox.nodeID] = append(dispatchedByOutbox[matchedOutbox.nodeID], map[string]any{
-					"source_node_id": d.SourceNodeID,
-					"kind":           d.Kind,
-					"policy":         pol,
-					"title":          d.Title,
-					"rationale":      d.Rationale,
-					"confidence":     d.Confidence,
-					"blast_radius":   d.BlastRadius,
-					"payload":        cloneAnyMap(d.Payload),
 				})
 			}
+			finalDrafts = append(finalDrafts, resolvedDraft{
+				draft:        d,
+				policy:       pol,
+				outboxNodeID: outboxID,
+			})
 		}
 	}
 
-	finalDrafts = dedupeResolvedDrafts(finalDrafts)
+	finalDrafts = dedupeResolvedDrafts(finalDrafts, in.Thread, in.Messages)
+
+	for _, rd := range finalDrafts {
+		if rd.outboxNodeID == "" {
+			continue
+		}
+		dispatchedByOutbox[rd.outboxNodeID] = append(dispatchedByOutbox[rd.outboxNodeID], map[string]any{
+			"source_node_id": rd.draft.SourceNodeID,
+			"kind":           rd.draft.Kind,
+			"policy":         rd.policy,
+			"title":          rd.draft.Title,
+			"rationale":      rd.draft.Rationale,
+			"confidence":     rd.draft.Confidence,
+			"blast_radius":   rd.draft.BlastRadius,
+			"payload":        cloneAnyMap(rd.draft.Payload),
+		})
+	}
 
 	// Enrich activated Outbox traces with incoming_drafts and dispatched_actions BEFORE persisting FlowRun.
 	for i := range traces {
@@ -425,30 +435,15 @@ func (e *Engine) ExecuteFlow(ctx context.Context, in RunInput) (*RunResult, erro
 		}, nil
 	}
 
-	// Live mode: supersede stale pending_oversee actions from prior runs on this thread,
-	// then persist the fresh ActionItems and auto-execute those with policy == "auto".
-	var superseded []brainstore.ActionItem
-	if e.store != nil && strings.TrimSpace(in.Thread.ID) != "" && runStatus == "completed" {
-		if sup, sErr := e.store.SupersedePendingActionsForThread(
-			ctx,
-			in.Thread.ID,
-			savedRun.ID,
-			nil,
-			"Superseded by newer flow run",
-		); sErr == nil && len(sup) > 0 {
-			superseded = sup
-		}
-	}
-
-	persisted := make([]brainstore.ActionItem, 0, len(finalDrafts))
-	var latestWS *brainstore.ThreadWorkspace
-
+	// Live mode: atomically supersede stale pending_oversee actions from prior runs on this thread
+	// and persist the fresh ActionItems in a single transaction, then auto-execute policy == "auto".
+	toInsertItems := make([]brainstore.ActionItem, 0, len(finalDrafts))
 	for _, rd := range finalDrafts {
 		initialStatus := brainstore.ActionStatusPendingOversee
 		if rd.policy == brainstore.ActionPolicyAuto {
 			initialStatus = brainstore.ActionStatusApproved
 		}
-		toInsert := brainstore.ActionItem{
+		toInsertItems = append(toInsertItems, brainstore.ActionItem{
 			ThreadID:     in.Thread.ID,
 			FlowRunID:    savedRun.ID,
 			SourceNodeID: rd.draft.SourceNodeID,
@@ -463,31 +458,46 @@ func (e *Engine) ExecuteFlow(ctx context.Context, in RunInput) (*RunResult, erro
 			DueAt:        rd.draft.DueAt,
 			CreatedAt:    now,
 			UpdatedAt:    now,
-		}
+		})
+	}
 
-		var item *brainstore.ActionItem
-		if e.store != nil {
-			var iErr error
-			item, iErr = e.store.InsertActionItem(ctx, toInsert)
-			if iErr != nil {
-				return nil, fmt.Errorf("persist action item: %w", iErr)
-			}
-		} else {
-			toInsert.ID = "act_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
-			cp := toInsert
-			item = &cp
+	var persisted []brainstore.ActionItem
+	var superseded []brainstore.ActionItem
+	if e.store != nil {
+		var pErr error
+		persisted, superseded, pErr = e.store.ReplacePendingActionsForThread(
+			ctx,
+			brainstore.ReplacePendingActionsOptions{
+				ThreadID:          in.Thread.ID,
+				FlowRunID:         savedRun.ID,
+				SupersedePrior:    strings.TrimSpace(in.Thread.ID) != "" && runStatus == "completed",
+				SupersedeReason:   "Superseded by newer flow run",
+				AnalyzedMessageTS: msgTS,
+			},
+			toInsertItems,
+		)
+		if pErr != nil {
+			return nil, fmt.Errorf("persist action items: %w", pErr)
 		}
+	} else {
+		persisted = make([]brainstore.ActionItem, 0, len(toInsertItems))
+		for _, item := range toInsertItems {
+			item.ID = "act_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+			persisted = append(persisted, item)
+		}
+	}
 
-		if rd.policy == brainstore.ActionPolicyAuto {
-			executed, ws, _ := e.ExecuteActionItem(ctx, *item, nil)
+	var latestWS *brainstore.ThreadWorkspace
+	for i := range persisted {
+		if persisted[i].Policy == brainstore.ActionPolicyAuto {
+			executed, ws, _ := e.ExecuteActionItem(ctx, persisted[i], nil)
 			if executed != nil {
-				item = executed
+				persisted[i] = *executed
 			}
 			if ws != nil {
 				latestWS = ws
 			}
 		}
-		persisted = append(persisted, *item)
 	}
 
 	if latestWS == nil && e.store != nil && strings.TrimSpace(in.Thread.ID) != "" {
@@ -505,14 +515,18 @@ func (e *Engine) ExecuteFlow(ctx context.Context, in RunInput) (*RunResult, erro
 	}, nil
 }
 
-func dedupeResolvedDrafts(drafts []resolvedDraft) []resolvedDraft {
+func dedupeResolvedDrafts(
+	drafts []resolvedDraft,
+	thread brainstore.IncomingThread,
+	messages []brainstore.ThreadMessage,
+) []resolvedDraft {
 	if len(drafts) <= 1 {
 		return drafts
 	}
 	out := make([]resolvedDraft, 0, len(drafts))
 	seen := make(map[string]int, len(drafts))
 	for _, rd := range drafts {
-		key := resolvedDraftDedupeKey(rd.draft)
+		key := resolvedDraftDedupeKey(rd.draft, thread, messages)
 		if idx, exists := seen[key]; exists {
 			if rd.draft.Confidence >= out[idx].draft.Confidence {
 				out[idx] = rd
@@ -525,7 +539,11 @@ func dedupeResolvedDrafts(drafts []resolvedDraft) []resolvedDraft {
 	return out
 }
 
-func resolvedDraftDedupeKey(d ProposedDraft) string {
+func resolvedDraftDedupeKey(
+	d ProposedDraft,
+	thread brainstore.IncomingThread,
+	messages []brainstore.ThreadMessage,
+) string {
 	norm := func(s string) string {
 		return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(s)), " "))
 	}
@@ -539,7 +557,9 @@ func resolvedDraftDedupeKey(d ProposedDraft) string {
 		return brainstore.ActionKindLitchiWorkspace + ":" + slug
 	case brainstore.ActionKindSlackReaction:
 		emoji := norm(firstNonEmpty(cfgString(d.Payload, "emoji", ""), cfgString(d.Payload, "reaction", "")))
-		return brainstore.ActionKindSlackReaction + ":" + emoji
+		ch := norm(firstNonEmpty(cfgString(d.Payload, "channel_id", ""), cfgString(d.Payload, "channel", ""), thread.ChannelID))
+		ts := norm(firstNonEmpty(cfgString(d.Payload, "timestamp", ""), cfgString(d.Payload, "message_ts", ""), effectiveReactionTS(thread, messages)))
+		return brainstore.ActionKindSlackReaction + ":" + ch + ":" + ts + ":" + emoji
 	case brainstore.ActionKindMemoryFact:
 		fact := norm(firstNonEmpty(cfgString(d.Payload, "fact", ""), cfgString(d.Payload, "text", ""), d.Title))
 		return brainstore.ActionKindMemoryFact + ":" + fact

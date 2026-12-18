@@ -827,6 +827,10 @@ func (m *Module) maybeTriggerLiveBrain(th brainstore.IncomingThread, msgs []brai
 				}
 			}
 
+			if latestThreadMessageIsSelf(curMsgs) {
+				m.supersedePendingRepliesOnSelfMessage(runCtx, curTh.ID)
+			}
+
 			dedupTS := strings.TrimSpace(curTh.LastMessageTS)
 			if ran, hErr := m.store.HasLiveFlowRun(runCtx, curTh.ID, dedupTS); hErr == nil && !ran {
 				flowSpec, found, fErr := m.selectFlowForThread(curTh, curMsgs, "", false)
@@ -1197,7 +1201,7 @@ func (m *Module) handleRejectAction(w http.ResponseWriter, r *http.Request) {
 	updatedItem, err := m.store.RejectActionItemWithOptions(r.Context(), id, brainstore.RejectActionOptions{
 		Reason:      reason,
 		DismissOnly: body.DismissOnly,
-		RuleSaved:   ruleToAdd != "",
+		RuleSaved:   false,
 	})
 	if errors.Is(err, l1store.ErrNotFound) {
 		hub.WriteJSONError(w, http.StatusNotFound, "action item not found")
@@ -1212,16 +1216,32 @@ func (m *Module) handleRejectAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	postCtx, postCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+	defer postCancel()
+
 	var calCase *brainstore.CalibrationCase
+	var ruleSaveErr error
 	if !body.DismissOnly {
+		ruleAdded := ""
 		if ruleToAdd != "" {
-			_ = m.workspace.AppendMarkdownBullet("calibration_rules.md", ruleToAdd)
+			if aErr := m.workspace.AppendMarkdownBullet("calibration_rules.md", ruleToAdd); aErr != nil {
+				ruleSaveErr = aErr
+				log.Printf("[brain] append calibration_rules.md failed for action %s: %v", id, aErr)
+			} else {
+				ruleAdded = ruleToAdd
+				if marked, mErr := m.store.MarkActionRuleSaved(postCtx, updatedItem.ID); mErr != nil {
+					ruleSaveErr = mErr
+					log.Printf("[brain] mark rule_saved failed for action %s: %v", id, mErr)
+				} else if marked != nil {
+					updatedItem = marked
+				}
+			}
 		}
-		calCase = m.recordCalibrationCase(r.Context(), *updatedItem, "rejected", expected, ruleToAdd)
+		calCase = m.recordCalibrationCase(postCtx, *updatedItem, "rejected", expected, ruleAdded)
 	}
 
-	unread, _ := m.store.TotalUnreadCount(r.Context())
-	pending, _ := m.store.PendingOverseeCount(r.Context())
+	unread, _ := m.store.TotalUnreadCount(postCtx)
+	pending, _ := m.store.PendingOverseeCount(postCtx)
 	m.broker.Publish(BrainStreamEnvelope{
 		Kind:                "action_item_upsert",
 		ActionItem:          updatedItem,
@@ -1229,8 +1249,8 @@ func (m *Module) handleRejectAction(w http.ResponseWriter, r *http.Request) {
 		PendingOverseeTotal: &pending,
 	})
 	if updatedItem.ThreadID != "" {
-		if th, msgs, tErr := m.store.GetThreadDetail(r.Context(), updatedItem.ThreadID); tErr == nil && th != nil {
-			tv := m.enrichSingleThread(r.Context(), *th)
+		if th, msgs, tErr := m.store.GetThreadDetail(postCtx, updatedItem.ThreadID); tErr == nil && th != nil {
+			tv := m.enrichSingleThread(postCtx, *th)
 			m.broker.Publish(BrainStreamEnvelope{
 				Kind:                "thread_upsert",
 				Thread:              &tv,
@@ -1239,6 +1259,11 @@ func (m *Module) handleRejectAction(w http.ResponseWriter, r *http.Request) {
 				PendingOverseeTotal: &pending,
 			})
 		}
+	}
+
+	if ruleSaveErr != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, fmt.Sprintf("action rejected, but failed to save calibration rule: %v", ruleSaveErr))
+		return
 	}
 
 	hub.WriteJSON(w, http.StatusOK, map[string]any{

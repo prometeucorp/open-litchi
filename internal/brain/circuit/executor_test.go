@@ -948,3 +948,115 @@ func TestLiveFlowSupersedesPriorPendingActionsAndRespectsEmptyAgentOutput(t *tes
 		t.Fatalf("expected 0 pending items after empty agent run3, got %d", p)
 	}
 }
+
+func TestDedupePreservesDistinctReactionTimestampsAndMatchesOutboxTrace(t *testing.T) {
+	_, wsMgr, bs, _ := newTestCircuitEnv(t)
+	ctx := context.Background()
+
+	up, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:     "T_DED",
+		ChannelID:   "C_OPS",
+		ChannelName: "ops",
+		ChannelKind: "public_channel",
+		ThreadTS:    "1735002000.000100",
+		Messages: []brainstore.ThreadMessage{
+			{MessageTS: "1735002000.000100", AuthorName: "Mariana", RenderedText: "Msg 1"},
+			{MessageTS: "1735002060.000200", ThreadTS: "1735002000.000100", AuthorName: "Mariana", RenderedText: "Msg 2"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("seed thread: %v", err)
+	}
+
+	// Fake agent returns 2 duplicate slack_reply drafts + 2 distinct-timestamp eyes reactions + 1 duplicate eyes reaction.
+	fakeScript := filepath.Join(t.TempDir(), "fake-codex-dedupe")
+	scriptBody := "#!/bin/sh\n" +
+		`cat <<'EOF'
+{"actions":[
+  {"kind":"slack_reply","title":"Reply 1","confidence":0.70,"payload":{"text":"First draft"}},
+  {"kind":"slack_reply","title":"Reply 2","confidence":0.92,"payload":{"text":"Better draft"}},
+  {"kind":"slack_reaction","title":"React msg 1","payload":{"emoji":"eyes","channel_id":"C_OPS","timestamp":"1735002000.000100"}},
+  {"kind":"slack_reaction","title":"React msg 2","payload":{"emoji":"eyes","channel_id":"C_OPS","timestamp":"1735002060.000200"}},
+  {"kind":"slack_reaction","title":"Dup react msg 1","payload":{"emoji":"eyes","channel_id":"C_OPS","timestamp":"1735002000.000100"}}
+]}
+EOF
+`
+	if wErr := os.WriteFile(fakeScript, []byte(scriptBody), 0o755); wErr != nil {
+		t.Fatalf("write fake codex: %v", wErr)
+	}
+	runner := agents.NewRunner()
+	runner.DisableHostPath = true
+	runner.BinaryPaths = map[string]string{agents.HarnessCodex: fakeScript}
+
+	eng := NewEngine(EngineConfig{
+		Workspace:   wsMgr,
+		Store:       bs,
+		AgentRunner: runner,
+	})
+
+	flow := workspace.FlowSpec{
+		ID:      "dedupe-trace-test",
+		Name:    "Dedupe Trace Test",
+		Enabled: true,
+		Nodes: []workspace.NodeSpec{
+			{ID: "n_tr", Type: workspace.NodeTypeTrigger, Config: map[string]any{}},
+			{ID: "n_ag", Type: workspace.NodeTypeAgent, Config: map[string]any{"agent_id": "slack-twin"}},
+			{ID: "n_out", Type: workspace.NodeTypeOutbox, Config: map[string]any{"default_policy": "oversee"}},
+		},
+		Edges: []workspace.EdgeSpec{
+			{ID: "e1", From: "n_tr", To: "n_ag"},
+			{ID: "e2", From: "n_ag", To: "n_out"},
+		},
+	}
+
+	res, err := eng.ExecuteFlow(ctx, RunInput{
+		Flow:          flow,
+		Thread:        *up.Thread,
+		Messages:      up.Messages,
+		Mode:          brainstore.FlowRunModeDryRun,
+		TriggerSource: "simulate",
+		RunAgents:     true,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteFlow dry_run: %v", err)
+	}
+
+	// Expect 1 surviving slack_reply ("Better draft") + 2 distinct-timestamp slack_reaction = 3 total!
+	if len(res.ProposedActions) != 3 {
+		t.Fatalf("expected 3 deduplicated proposed actions (1 reply + 2 distinct-ts reactions), got %d: %+v", len(res.ProposedActions), res.ProposedActions)
+	}
+	var replyCount, reactionCount int
+	for _, a := range res.ProposedActions {
+		switch a.Kind {
+		case brainstore.ActionKindSlackReply:
+			replyCount++
+			if a.Payload["text"] != "Better draft" {
+				t.Fatalf("expected highest-confidence reply to survive, got %v", a.Payload["text"])
+			}
+		case brainstore.ActionKindSlackReaction:
+			reactionCount++
+		}
+	}
+	if replyCount != 1 || reactionCount != 2 {
+		t.Fatalf("expected 1 reply and 2 reactions, got replies=%d reactions=%d", replyCount, reactionCount)
+	}
+
+	// Verify saved outbox trace dispatched_actions matches surviving drafts (3, NOT 5)!
+	var outboxTrace *brainstore.NodeTrace
+	for i := range res.Run.NodeTraces {
+		if res.Run.NodeTraces[i].NodeID == "n_out" {
+			outboxTrace = &res.Run.NodeTraces[i]
+			break
+		}
+	}
+	if outboxTrace == nil {
+		t.Fatalf("missing n_out trace")
+	}
+	dispatched, ok := outboxTrace.Output["dispatched_actions"].([]any)
+	if !ok {
+		t.Fatalf("expected []any dispatched_actions, got %T", outboxTrace.Output["dispatched_actions"])
+	}
+	if len(dispatched) != len(res.ProposedActions) {
+		t.Fatalf("expected outbox dispatched_actions (%d) to match surviving ProposedActions (%d)", len(dispatched), len(res.ProposedActions))
+	}
+}

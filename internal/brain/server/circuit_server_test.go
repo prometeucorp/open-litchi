@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -1102,5 +1104,94 @@ func TestDismissOnlyRejectDoesNotPolluteCalibrationRules(t *testing.T) {
 	afterDoc, _ := mod.Workspace().GetContextDoc("calibration_rules.md")
 	if beforeDoc != nil && afterDoc != nil && beforeDoc.Content != afterDoc.Content {
 		t.Fatalf("expected calibration_rules.md unchanged on dismiss_only, got diff:\n%s", afterDoc.Content)
+	}
+}
+
+func TestRejectActionRuleAppendFailureDoesNotMarkRuleSaved(t *testing.T) {
+	tmpDir := t.TempDir()
+	st, err := l1store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open memory store: %v", err)
+	}
+	defer st.Close()
+
+	h := hub.New(hub.Config{
+		Store:             st,
+		DataDir:           tmpDir,
+		BrainEnabled:      true,
+		IdleSweepInterval: -1,
+	})
+	defer h.Close()
+
+	brainDir := filepath.Join(tmpDir, "brain")
+	mod, err := brainserver.Attach(h, brainserver.Config{
+		BrainDir:    brainDir,
+		AgentRunner: &agents.Runner{DisableHostPath: true},
+	})
+	if err != nil {
+		t.Fatalf("attach brain server: %v", err)
+	}
+
+	ctx := context.Background()
+	up, err := mod.Store().UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:     "T_ERR",
+		ChannelID:   "C_OPS",
+		ChannelName: "ops",
+		ChannelKind: "public_channel",
+		ThreadTS:    "1735009900.000100",
+		Messages: []brainstore.ThreadMessage{
+			{MessageTS: "1735009900.000100", AuthorName: "Mariana", RenderedText: "Oi"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("seed thread: %v", err)
+	}
+
+	item, err := mod.Store().InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID: up.Thread.ID,
+		Kind:     brainstore.ActionKindSlackReply,
+		Policy:   brainstore.ActionPolicyOversee,
+		Status:   brainstore.ActionStatusPendingOversee,
+		Title:    "Draft with failing rule write",
+		Payload:  map[string]any{"text": "Oi"},
+	})
+	if err != nil {
+		t.Fatalf("insert action item: %v", err)
+	}
+
+	// Replace calibration_rules.md with a directory so AppendMarkdownBullet fails deterministically.
+	rulesPath := filepath.Join(brainDir, "context", "calibration_rules.md")
+	if err := os.Remove(rulesPath); err != nil {
+		t.Fatalf("remove calibration_rules.md: %v", err)
+	}
+	if err := os.Mkdir(rulesPath, 0o755); err != nil {
+		t.Fatalf("mkdir at calibration_rules.md: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/brain/actions/"+item.ID+"/reject", bytes.NewReader([]byte(`{"reason":"Never reply automatically","append_rule":true}`)))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when calibration_rules.md append fails, got status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	reloaded, err := mod.Store().GetActionItem(ctx, item.ID)
+	if err != nil {
+		t.Fatalf("reload action: %v", err)
+	}
+	if reloaded.Status != brainstore.ActionStatusRejected {
+		t.Fatalf("expected rejected status, got %s", reloaded.Status)
+	}
+	if reloaded.Result["rule_saved"] == true {
+		t.Fatalf("expected rule_saved NOT to be true when AppendMarkdownBullet failed, got %+v", reloaded.Result)
+	}
+
+	cases, err := mod.Store().ListCalibrationCases(ctx, 10)
+	if err != nil || len(cases) == 0 {
+		t.Fatalf("expected calibration case recorded, got err=%v len=%d", err, len(cases))
+	}
+	if cases[0].RuleAdded != "" {
+		t.Fatalf("expected RuleAdded empty when append failed, got %q", cases[0].RuleAdded)
 	}
 }

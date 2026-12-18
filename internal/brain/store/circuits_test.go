@@ -1181,4 +1181,135 @@ func TestSupersedePendingActionsAndDismissOptions(t *testing.T) {
 	}
 }
 
+func TestReplacePendingActionsAtomicityAndConcurrentSelfReply(t *testing.T) {
+	ctx := context.Background()
+	base, err := l1store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open base store: %v", err)
+	}
+	t.Cleanup(func() { _ = base.Close() })
+	bs, err := brainstore.New(base)
+	if err != nil {
+		t.Fatalf("brainstore.New: %v", err)
+	}
+
+	up, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:     "T_ATOM",
+		ChannelID:   "C_OPS",
+		ChannelName: "ops",
+		ChannelKind: "public_channel",
+		ThreadTS:    "1735001000.000100",
+		Messages: []brainstore.ThreadMessage{
+			{MessageTS: "1735001000.000100", AuthorName: "Mariana", IsSelf: false, RenderedText: "Pode ver?"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("seed thread: %v", err)
+	}
+	tid := up.Thread.ID
+
+	orig, err := bs.InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID:  tid,
+		FlowRunID: "fr_orig",
+		Kind:      brainstore.ActionKindSlackReply,
+		Status:    brainstore.ActionStatusPendingOversee,
+		Title:     "Original pending reply",
+		Payload:   map[string]any{"text": "Olhando"},
+	})
+	if err != nil {
+		t.Fatalf("insert orig: %v", err)
+	}
+
+	// 1. Atomic rollback: if inserting any replacement item fails (empty Kind),
+	//    the transaction MUST roll back so orig stays pending_oversee (never lost).
+	_, _, rErr := bs.ReplacePendingActionsForThread(ctx, brainstore.ReplacePendingActionsOptions{
+		ThreadID:          tid,
+		FlowRunID:         "fr_fail",
+		SupersedePrior:    true,
+		SupersedeReason:   "Newer run",
+		AnalyzedMessageTS: "1735001000.000100",
+	}, []brainstore.ActionItem{
+		{
+			ThreadID:  tid,
+			FlowRunID: "fr_fail",
+			Kind:      brainstore.ActionKindSlackReply,
+			Status:    brainstore.ActionStatusPendingOversee,
+			Title:     "Valid first item",
+		},
+		{
+			ThreadID:  tid,
+			FlowRunID: "fr_fail",
+			Kind:      "", // invalid -> forces tx error after first insert
+			Status:    brainstore.ActionStatusPendingOversee,
+			Title:     "Broken second item",
+		},
+	})
+	if rErr == nil {
+		t.Fatalf("expected error from invalid replacement item")
+	}
+	reloadedOrig, _ := bs.GetActionItem(ctx, orig.ID)
+	if reloadedOrig.Status != brainstore.ActionStatusPendingOversee {
+		t.Fatalf("expected orig to remain pending_oversee after rolled-back replacement, got %s", reloadedOrig.Status)
+	}
+	if pending, _ := bs.PendingOverseeCount(ctx); pending != 1 {
+		t.Fatalf("expected exactly 1 pending item after rollback, got %d", pending)
+	}
+
+	// 2. Concurrent operator reply race: operator sends is_self=true AFTER analyzedTS ("1735001000.000100").
+	//    ReplacePendingActionsForThread MUST supersede orig and refuse to insert stale slack_reply/slack_reaction,
+	//    while still persisting non-reply items (e.g. followup_watch).
+	_, err = bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:     "T_ATOM",
+		ChannelID:   "C_OPS",
+		ChannelName: "ops",
+		ChannelKind: "public_channel",
+		ThreadTS:    "1735001000.000100",
+		Messages: []brainstore.ThreadMessage{
+			{MessageTS: "1735001050.000200", ThreadTS: "1735001000.000100", AuthorName: "Gustavo", IsSelf: true, RenderedText: "Já respondi aqui"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("upsert self reply: %v", err)
+	}
+
+	persisted, superseded, err := bs.ReplacePendingActionsForThread(ctx, brainstore.ReplacePendingActionsOptions{
+		ThreadID:          tid,
+		FlowRunID:         "fr_stale",
+		SupersedePrior:    true,
+		SupersedeReason:   "Newer run",
+		AnalyzedMessageTS: "1735001000.000100",
+	}, []brainstore.ActionItem{
+		{
+			ThreadID:  tid,
+			FlowRunID: "fr_stale",
+			Kind:      brainstore.ActionKindSlackReply,
+			Status:    brainstore.ActionStatusPendingOversee,
+			Title:     "Stale reply",
+		},
+		{
+			ThreadID:  tid,
+			FlowRunID: "fr_stale",
+			Kind:      brainstore.ActionKindSlackReaction,
+			Status:    brainstore.ActionStatusPendingOversee,
+			Title:     "Stale reaction",
+		},
+		{
+			ThreadID:  tid,
+			FlowRunID: "fr_stale",
+			Kind:      brainstore.ActionKindFollowupWatch,
+			Status:    brainstore.ActionStatusPendingOversee,
+			Title:     "Keep watch",
+		},
+	})
+	if err != nil {
+		t.Fatalf("ReplacePendingActionsForThread concurrent self reply: %v", err)
+	}
+	if len(superseded) != 1 || superseded[0].ID != orig.ID {
+		t.Fatalf("expected orig superseded, got %+v", superseded)
+	}
+	if len(persisted) != 1 || persisted[0].Kind != brainstore.ActionKindFollowupWatch {
+		t.Fatalf("expected stale slack_reply/slack_reaction omitted and only followup_watch persisted, got %+v", persisted)
+	}
+}
+
 

@@ -1056,7 +1056,9 @@ export function BrainInboxView({
         onKeyDown={(e) => {
           if (e.key === 'Enter') {
             e.preventDefault();
-            void handleRejectAndCalibrate(act, pairedReactionAct);
+            if (calibrationReason.trim()) {
+              void handleRejectAndCalibrate(act, pairedReactionAct);
+            }
           } else if (e.key === 'Escape') {
             e.preventDefault();
             setCalibratingActionId(null);
