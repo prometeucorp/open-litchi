@@ -123,6 +123,20 @@ function isRecord(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
 }
 
+function isNotFoundError(err: unknown): boolean {
+  if (
+    err &&
+    typeof err === 'object' &&
+    'status' in err &&
+    (err as { status?: unknown }).status === 404
+  ) {
+    return true;
+  }
+  const msg =
+    err instanceof Error ? err.message.toLowerCase() : String(err ?? '').toLowerCase();
+  return msg.includes('not found') || msg.includes('404');
+}
+
 function canonicalizeToolName(raw?: string): string {
   const clean = (raw || '').trim();
   if (!clean) return 'tool';
@@ -593,6 +607,8 @@ export interface WorkflowCopilotDrawerProps {
   harnesses: HarnessStatus[];
   focusNonce: number;
   startFreshNonce: number;
+  canUndoDraft?: boolean;
+  onUndoDraft?: () => void;
   onClose: () => void;
   onClearPinnedRun: () => void;
   onClearSelectedNode: () => void;
@@ -615,6 +631,8 @@ export function WorkflowCopilotDrawer({
   harnesses,
   focusNonce,
   startFreshNonce,
+  canUndoDraft = false,
+  onUndoDraft,
   onClose,
   onClearPinnedRun,
   onClearSelectedNode,
@@ -652,10 +670,14 @@ export function WorkflowCopilotDrawer({
   const feedRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
   const activeSessionIdRef = useRef<string | null>(null);
+  const openFlowIdRef = useRef<string>(openFlow.id);
+  openFlowIdRef.current = openFlow.id;
   const loadedForFlowIdRef = useRef<string | null>(null);
   const lastFreshNonceRef = useRef<number>(0);
-  const loadSeqRef = useRef<number>(0);
+  const listSeqRef = useRef<number>(0);
+  const threadSeqRef = useRef<number>(0);
   const lastStreamActivityRef = useRef<number>(0);
+  const loadSessionByIdRef = useRef<(id: string) => Promise<void>>(async () => {});
 
   const onDraftUpdatedRef = useRef(onDraftUpdated);
   onDraftUpdatedRef.current = onDraftUpdated;
@@ -771,7 +793,7 @@ export function WorkflowCopilotDrawer({
   };
 
   const resetToFreshConversation = useCallback(() => {
-    loadSeqRef.current += 1;
+    threadSeqRef.current += 1;
     activeSessionIdRef.current = null;
     setActiveSession(null);
     setMessages([]);
@@ -781,10 +803,32 @@ export function WorkflowCopilotDrawer({
     stickToBottomRef.current = true;
   }, []);
 
+  const pruneSessionLocally = useCallback(
+    (sessionId: string) => {
+      setSessions((prev) => {
+        const remaining = prev.filter((s) => s.id !== sessionId);
+        if (activeSessionIdRef.current === sessionId) {
+          const nextId = remaining[0]?.id;
+          queueMicrotask(() => {
+            if (activeSessionIdRef.current !== sessionId) return;
+            if (nextId) {
+              void loadSessionByIdRef.current(nextId);
+            } else {
+              resetToFreshConversation();
+            }
+          });
+        }
+        return remaining;
+      });
+    },
+    [resetToFreshConversation],
+  );
+
   // Reset state when openFlow.id changes
   useEffect(() => {
     loadedForFlowIdRef.current = null;
-    loadSeqRef.current += 1;
+    listSeqRef.current += 1;
+    threadSeqRef.current += 1;
     activeSessionIdRef.current = null;
     setSessions([]);
     setActiveSession(null);
@@ -796,36 +840,69 @@ export function WorkflowCopilotDrawer({
     setAgentMenuOpen(false);
   }, [openFlow.id]);
 
-  const loadSessionById = useCallback(async (sessionId: string) => {
-    const seq = ++loadSeqRef.current;
-    setLoadingThread(true);
-    setStreamError(null);
-    setSessionMenuOpen(false);
-    activeSessionIdRef.current = sessionId;
-    try {
-      const detail = await brainApi.getChatSession(sessionId);
-      if (seq !== loadSeqRef.current) return;
-      activeSessionIdRef.current = detail.session.id;
-      setActiveSession(detail.session);
-      setMessages(detail.messages);
-      setIsRunning(detail.session.status === 'running');
-      if (detail.session.harness) {
-        setSelectedHarness(detail.session.harness);
+  const loadSessionById = useCallback(
+    async (sessionId: string) => {
+      const seq = ++threadSeqRef.current;
+      setLoadingThread(true);
+      setStreamError(null);
+      setSessionMenuOpen(false);
+      activeSessionIdRef.current = sessionId;
+      try {
+        const detail = await brainApi.getChatSession(sessionId);
+        if (seq !== threadSeqRef.current) return;
+        activeSessionIdRef.current = detail.session.id;
+        setActiveSession(detail.session);
+        setMessages(detail.messages);
+        setIsRunning(detail.session.status === 'running');
+        if (detail.session.harness) {
+          setSelectedHarness(detail.session.harness);
+        }
+        setSelectedModel(detail.session.model || '');
+        stickToBottomRef.current = true;
+      } catch (err) {
+        if (seq !== threadSeqRef.current) return;
+        if (isNotFoundError(err)) {
+          pruneSessionLocally(sessionId);
+          return;
+        }
+        onNoticeRef.current?.(
+          err instanceof Error ? err.message : 'Falha ao carregar conversa.',
+          'danger',
+        );
+      } finally {
+        if (seq === threadSeqRef.current) {
+          setLoadingThread(false);
+        }
       }
-      setSelectedModel(detail.session.model || '');
-      stickToBottomRef.current = true;
-    } catch (err) {
-      if (seq !== loadSeqRef.current) return;
-      onNoticeRef.current?.(
-        err instanceof Error ? err.message : 'Falha ao carregar conversa.',
-        'danger',
-      );
-    } finally {
-      if (seq === loadSeqRef.current) {
-        setLoadingThread(false);
+    },
+    [pruneSessionLocally],
+  );
+  loadSessionByIdRef.current = loadSessionById;
+
+  const refreshSessionsList = useCallback(
+    async (opts?: { autoLoadFirst?: boolean; showSpinner?: boolean }) => {
+      const flowId = openFlowIdRef.current;
+      const seq = ++listSeqRef.current;
+      if (opts?.showSpinner) {
+        setLoadingSessions(true);
       }
-    }
-  }, []);
+      try {
+        const res = await brainApi.listChatSessions({ flow_id: flowId, limit: 30 });
+        if (seq !== listSeqRef.current || openFlowIdRef.current !== flowId) return;
+        setSessions(res.sessions);
+        if (opts?.autoLoadFirst && !activeSessionIdRef.current && res.sessions.length > 0) {
+          void loadSessionById(res.sessions[0].id);
+        }
+      } catch {
+        // Non-fatal on list refresh
+      } finally {
+        if (seq === listSeqRef.current) {
+          setLoadingSessions(false);
+        }
+      }
+    },
+    [loadSessionById],
+  );
 
   // Load sessions for current flow when drawer opens
   useEffect(() => {
@@ -841,27 +918,8 @@ export function WorkflowCopilotDrawer({
       return;
     }
     loadedForFlowIdRef.current = openFlow.id;
-    const seq = ++loadSeqRef.current;
-    setLoadingSessions(true);
-
-    void brainApi
-      .listChatSessions({ flow_id: openFlow.id, limit: 30 })
-      .then((res) => {
-        if (seq !== loadSeqRef.current) return;
-        setSessions(res.sessions);
-        if (!wantsFresh && !activeSessionIdRef.current && res.sessions.length > 0) {
-          void loadSessionById(res.sessions[0].id);
-        }
-      })
-      .catch(() => {
-        // Non-fatal on initial list
-      })
-      .finally(() => {
-        if (seq === loadSeqRef.current) {
-          setLoadingSessions(false);
-        }
-      });
-  }, [open, openFlow.id, startFreshNonce, resetToFreshConversation, loadSessionById]);
+    void refreshSessionsList({ autoLoadFirst: !wantsFresh, showSpinner: true });
+  }, [open, openFlow.id, startFreshNonce, resetToFreshConversation, refreshSessionsList]);
 
   // Ref-based lossless WebSocket chat_event subscription
   useEffect(() => {
@@ -914,14 +972,21 @@ export function WorkflowCopilotDrawer({
       const ev = normalizeChatStreamEvent(rawEv) ?? rawEv;
       if (!ev || !ev.session_id) return;
 
+      if (ev.type === 'session_deleted') {
+        pruneSessionLocally(ev.session_id);
+        return;
+      }
+
       if (ev.session) {
         const incomingSess = ev.session;
-        setSessions((prev) => {
-          const exists = prev.some((s) => s.id === incomingSess.id);
-          return exists
-            ? prev.map((s) => (s.id === incomingSess.id ? { ...s, ...incomingSess } : s))
-            : [incomingSess, ...prev];
-        });
+        if (!incomingSess.flow_id || incomingSess.flow_id === openFlowIdRef.current) {
+          setSessions((prev) => {
+            const exists = prev.some((s) => s.id === incomingSess.id);
+            return exists
+              ? prev.map((s) => (s.id === incomingSess.id ? { ...s, ...incomingSess } : s))
+              : [incomingSess, ...prev];
+          });
+        }
       }
 
       const curSid = activeSessionIdRef.current;
@@ -1167,11 +1232,16 @@ export function WorkflowCopilotDrawer({
               .then((detail) => {
                 if (activeSessionIdRef.current !== curSid) return;
                 setActiveSession(detail.session);
-                setSessions((prev) =>
-                  prev.some((s) => s.id === detail.session.id)
-                    ? prev.map((s) => (s.id === detail.session.id ? detail.session : s))
-                    : [detail.session, ...prev],
-                );
+                if (
+                  !detail.session.flow_id ||
+                  detail.session.flow_id === openFlowIdRef.current
+                ) {
+                  setSessions((prev) =>
+                    prev.some((s) => s.id === detail.session.id)
+                      ? prev.map((s) => (s.id === detail.session.id ? detail.session : s))
+                      : [detail.session, ...prev],
+                  );
+                }
                 if (detail.messages.length > 0) {
                   setMessages(detail.messages);
                 }
@@ -1212,7 +1282,7 @@ export function WorkflowCopilotDrawer({
     });
 
     return unsubscribe;
-  }, [subscribeChatEvents]);
+  }, [subscribeChatEvents, pruneSessionLocally]);
 
   // Reconnect / missed turn_complete safety net: never overwrites active streaming deltas
   useEffect(() => {
@@ -1229,11 +1299,16 @@ export function WorkflowCopilotDrawer({
             setIsRunning(false);
             setStopping(false);
             setActiveSession(detail.session);
-            setSessions((prev) =>
-              prev.some((s) => s.id === detail.session.id)
-                ? prev.map((s) => (s.id === detail.session.id ? detail.session : s))
-                : [detail.session, ...prev],
-            );
+            if (
+              !detail.session.flow_id ||
+              detail.session.flow_id === openFlowIdRef.current
+            ) {
+              setSessions((prev) =>
+                prev.some((s) => s.id === detail.session.id)
+                  ? prev.map((s) => (s.id === detail.session.id ? detail.session : s))
+                  : [detail.session, ...prev],
+              );
+            }
             if (detail.messages.length > 0) {
               setMessages(detail.messages);
             }
@@ -1242,17 +1317,21 @@ export function WorkflowCopilotDrawer({
             }
           }
         })
-        .catch(() => {});
+        .catch((err) => {
+          if (isNotFoundError(err) && activeSessionIdRef.current === sid) {
+            pruneSessionLocally(sid);
+          }
+        });
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [isRunning]);
+  }, [isRunning, pruneSessionLocally]);
 
   const handleSendMessage = useCallback(
     async (overridePrompt?: string) => {
       const content = (overridePrompt ?? inputValue).trim();
       if (!content || isRunning) return;
 
-      loadSeqRef.current += 1;
+      threadSeqRef.current += 1;
       lastStreamActivityRef.current = Date.now();
       if (overridePrompt === undefined) {
         setInputValue('');
@@ -1267,26 +1346,32 @@ export function WorkflowCopilotDrawer({
       const modelToUse = selectedModel.trim() || undefined;
 
       let sessionId = activeSessionIdRef.current;
+      const wasExistingSession = Boolean(sessionId);
       let tempUserId = '';
       setIsRunning(true);
 
+      const createAndBindFreshSession = async (): Promise<string> => {
+        const created = await brainApi.createChatSession({
+          flow_id: openFlow.id,
+          flow_run_id: pinnedRun?.id || undefined,
+          title: content.slice(0, 64),
+          harness: harnessToUse,
+          model: modelToUse,
+          draft_flow: cleanDraft,
+        });
+        const newId = created.session.id;
+        activeSessionIdRef.current = newId;
+        setActiveSession(created.session);
+        setSessions((prev) => [
+          created.session,
+          ...prev.filter((s) => s.id !== created.session.id),
+        ]);
+        return newId;
+      };
+
       try {
         if (!sessionId) {
-          const created = await brainApi.createChatSession({
-            flow_id: openFlow.id,
-            flow_run_id: pinnedRun?.id || undefined,
-            title: content.slice(0, 64),
-            harness: harnessToUse,
-            model: modelToUse,
-            draft_flow: cleanDraft,
-          });
-          sessionId = created.session.id;
-          activeSessionIdRef.current = sessionId;
-          setActiveSession(created.session);
-          setSessions((prev) => [
-            created.session,
-            ...prev.filter((s) => s.id !== created.session.id),
-          ]);
+          sessionId = await createAndBindFreshSession();
         }
 
         tempUserId = `temp_user_${Date.now()}`;
@@ -1300,15 +1385,36 @@ export function WorkflowCopilotDrawer({
 
         setMessages((prev) => [...prev, optimisticUserMsg]);
 
-        const sent = await brainApi.sendChatMessage(sessionId, {
-          content,
-          harness: harnessToUse,
-          model: modelToUse,
-          draft_flow: cleanDraft,
-          draft_rev: draftRev,
-          active_run_id: pinnedRun?.id || undefined,
-          selected_node_id: selectedNode?.id || undefined,
-        });
+        let sent: Awaited<ReturnType<typeof brainApi.sendChatMessage>>;
+        try {
+          sent = await brainApi.sendChatMessage(sessionId, {
+            content,
+            harness: harnessToUse,
+            model: modelToUse,
+            draft_flow: cleanDraft,
+            draft_rev: draftRev,
+            active_run_id: pinnedRun?.id || undefined,
+            selected_node_id: selectedNode?.id || undefined,
+          });
+        } catch (sendErr) {
+          if (wasExistingSession && isNotFoundError(sendErr)) {
+            const staleId = sessionId;
+            setSessions((prev) => prev.filter((s) => s.id !== staleId));
+            sessionId = await createAndBindFreshSession();
+            setMessages([{ ...optimisticUserMsg, session_id: sessionId }]);
+            sent = await brainApi.sendChatMessage(sessionId, {
+              content,
+              harness: harnessToUse,
+              model: modelToUse,
+              draft_flow: cleanDraft,
+              draft_rev: draftRev,
+              active_run_id: pinnedRun?.id || undefined,
+              selected_node_id: selectedNode?.id || undefined,
+            });
+          } else {
+            throw sendErr;
+          }
+        }
 
         if (sent.session?.id) {
           setActiveSession(sent.session);
@@ -1376,16 +1482,12 @@ export function WorkflowCopilotDrawer({
     setDeletingSessionId(sessionId);
     try {
       await brainApi.deleteChatSession(sessionId);
-      const remaining = sessions.filter((s) => s.id !== sessionId);
-      setSessions(remaining);
-      if (activeSessionIdRef.current === sessionId) {
-        if (remaining.length > 0) {
-          void loadSessionById(remaining[0].id);
-        } else {
-          resetToFreshConversation();
-        }
-      }
+      pruneSessionLocally(sessionId);
     } catch (err) {
+      if (isNotFoundError(err)) {
+        pruneSessionLocally(sessionId);
+        return;
+      }
       onNoticeRef.current?.(
         err instanceof Error ? err.message : 'Falha ao excluir conversa.',
         'danger',
@@ -1456,6 +1558,29 @@ export function WorkflowCopilotDrawer({
     }
   };
 
+  const dropdownSessions = useMemo(() => {
+    const filtered = sessions.filter(
+      (s) => !s.flow_id || s.flow_id === openFlow.id,
+    );
+    if (
+      activeSession &&
+      (!activeSession.flow_id || activeSession.flow_id === openFlow.id) &&
+      !filtered.some((s) => s.id === activeSession.id)
+    ) {
+      return [activeSession, ...filtered];
+    }
+    return filtered;
+  }, [sessions, activeSession, openFlow.id]);
+
+  const latestDraftDiffMsgIdx = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role !== 'user' && messages[i].draft_diff) {
+        return i;
+      }
+    }
+    return -1;
+  }, [messages]);
+
   const harnessTooltip = useMemo(() => {
     const statusText = currentHarnessMeta.ready
       ? 'Pronto'
@@ -1492,7 +1617,13 @@ export function WorkflowCopilotDrawer({
             type="button"
             onClick={() => {
               setAgentMenuOpen(false);
-              setSessionMenuOpen((v) => !v);
+              setSessionMenuOpen((prev) => {
+                const next = !prev;
+                if (next) {
+                  void refreshSessionsList();
+                }
+                return next;
+              });
             }}
             title="Alternar conversa deste fluxo"
             className="inline-flex max-w-[235px] min-w-0 items-center gap-1 rounded-md px-1.5 py-1 text-left text-[12.5px] font-semibold text-ink transition-colors hover:bg-elevated cursor-pointer"
@@ -1520,17 +1651,17 @@ export function WorkflowCopilotDrawer({
               </div>
 
               <div className="max-h-64 divide-y divide-line-subtle overflow-y-auto overscroll-contain">
-                {loadingSessions && sessions.length === 0 ? (
+                {loadingSessions && dropdownSessions.length === 0 ? (
                   <div className="flex items-center justify-center gap-2 py-6 text-[11.5px] text-ink-muted">
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     <span>Carregando conversas…</span>
                   </div>
-                ) : sessions.length === 0 ? (
+                ) : dropdownSessions.length === 0 ? (
                   <div className="px-3 py-5 text-center text-[11.5px] text-ink-muted">
                     Nenhuma conversa anterior para este fluxo.
                   </div>
                 ) : (
-                  sessions.map((sess) => {
+                  dropdownSessions.map((sess) => {
                     const isCurrent = activeSession?.id === sess.id;
                     const isDeleting = deletingSessionId === sess.id;
                     return (
@@ -1568,7 +1699,9 @@ export function WorkflowCopilotDrawer({
                             e.stopPropagation();
                             void handleDeleteSession(sess.id);
                           }}
-                          className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-muted opacity-0 transition-all group-hover:opacity-100 hover:bg-status-danger-soft hover:text-status-danger disabled:opacity-40 cursor-pointer"
+                          className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-muted transition-all hover:bg-status-danger-soft hover:text-status-danger disabled:opacity-40 cursor-pointer ${
+                            isDeleting ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                          }`}
                         >
                           {isDeleting ? (
                             <Loader2 className="h-3 w-3 animate-spin" />
@@ -1897,14 +2030,41 @@ export function WorkflowCopilotDrawer({
                     </div>
                   ) : null}
 
-                  {/* Inline Canvas Diff Summary Badge */}
+                  {/* Inline Canvas Diff Summary Card with 1-Click Desfazer */}
                   {msg.draft_diff && (
-                    <div className="inline-flex items-center gap-1.5 self-start rounded-lg border border-status-success/35 bg-status-success-soft px-2.5 py-1 text-[11px] font-medium text-status-success">
-                      <Sparkles className="h-3 w-3 shrink-0" />
-                      <span>
-                        Canvas atualizado
-                        {msg.draft_diff.summary ? ` · ${msg.draft_diff.summary}` : ''}
-                      </span>
+                    <div className="flex items-center justify-between gap-2 rounded-xl border border-status-success/35 bg-status-success-soft/45 px-2.5 py-2 text-[11.5px]">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-status-success-soft text-status-success">
+                          <Sparkles className="h-3.5 w-3.5" />
+                        </span>
+                        <div className="min-w-0">
+                          <div className="truncate text-[11.5px] font-semibold text-ink">
+                            Canvas atualizado
+                          </div>
+                          {msg.draft_diff.summary && (
+                            <div className="truncate text-[11px] text-ink-secondary">
+                              {msg.draft_diff.summary}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {msgIdx === latestDraftDiffMsgIdx && canUndoDraft && onUndoDraft && (
+                        <button
+                          type="button"
+                          disabled={isRunning}
+                          title={
+                            isRunning
+                              ? 'Aguarde o fim do turno para desfazer'
+                              : 'Desfazer última atualização da IA no canvas'
+                          }
+                          onClick={onUndoDraft}
+                          className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-line bg-surface px-2 text-[11px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-elevated hover:text-ink disabled:opacity-45 cursor-pointer"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          <span>Desfazer</span>
+                        </button>
+                      )}
                     </div>
                   )}
 

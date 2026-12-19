@@ -1390,10 +1390,14 @@ export function BrainCircuitsView({
       const snapshot = cloneFlowSnapshot(current);
       setAiUndoStack((prev) => [...prev, snapshot]);
 
-      const nextFlow = normalizeFlowSpec({
+      const normalized = normalizeFlowSpec({
         ...(incomingDraft as unknown as Record<string, unknown>),
         id: current.id,
       });
+      const nextFlow: FlowSpec =
+        incomingDraft.id && incomingDraft.id !== current.id
+          ? { ...normalized, id: current.id, raw_yaml: undefined }
+          : normalized;
       const diffInfo = buildAiCanvasDiff(snapshot, nextFlow, incomingDiff);
 
       openFlowRef.current = nextFlow;
@@ -1421,6 +1425,12 @@ export function BrainCircuitsView({
     },
     [clearReplayHighlights, scheduleFit],
   );
+
+  useEffect(() => {
+    if (aiUndoStack.length === 0) {
+      setAiNodeDiff(null);
+    }
+  }, [aiUndoStack.length]);
 
   const handleUndoAiDraft = useCallback(() => {
     setAiUndoStack((prevStack) => {
@@ -1500,7 +1510,11 @@ export function BrainCircuitsView({
   const handleApplyYamlModal = () => {
     if (!openFlow) return;
     try {
-      const parsed = parseFlowYamlPreview(yamlDraft, openFlow);
+      const parsedRaw = parseFlowYamlPreview(yamlDraft, openFlow);
+      const parsed: FlowSpec =
+        parsedRaw.id === openFlow.id
+          ? parsedRaw
+          : { ...parsedRaw, id: openFlow.id, raw_yaml: undefined };
       openFlowRef.current = parsed;
       setFlows((prev) => prev.map((f) => (f.id === openFlow.id ? parsed : f)));
       setDirty(true);
@@ -2336,6 +2350,18 @@ export function BrainCircuitsView({
               </Button>
             )}
 
+            {!copilotOpen && aiUndoStack.length > 0 && (
+              <Button
+                variant="ghost"
+                size="xs"
+                icon={<RotateCcw className="h-3 w-3" />}
+                onClick={handleUndoAiDraft}
+                title="Desfazer última alteração da IA no canvas"
+              >
+                Desfazer IA
+              </Button>
+            )}
+
             <button
               type="button"
               title="Chat IA (⌘J / Ctrl+J)"
@@ -2870,7 +2896,7 @@ export function BrainCircuitsView({
             data-no-wheel="1"
             onPointerDown={(e) => e.stopPropagation()}
             onWheel={(e) => e.stopPropagation()}
-            className="absolute top-3.5 left-1/2 z-20 inline-flex max-w-[calc(100%-6rem)] -translate-x-1/2 items-center gap-2 rounded-full border border-line bg-surface/95 px-3 py-1 text-[11.5px] shadow-popover backdrop-blur-sm"
+            className="absolute top-3.5 left-1/2 z-20 inline-flex max-w-[calc(100%-6rem)] -translate-x-1/2 items-center gap-2 rounded-full border border-line bg-surface/95 px-3 py-1 text-[11.5px] whitespace-nowrap shadow-popover backdrop-blur-sm"
           >
             <span
               className={`h-2 w-2 shrink-0 rounded-full ${
@@ -2881,65 +2907,27 @@ export function BrainCircuitsView({
                     : 'bg-status-success'
               }`}
             />
-            <span className="font-mono text-[11px] font-semibold text-ink tabular-nums">
+            <span className="shrink-0 font-mono text-[11px] font-semibold whitespace-nowrap text-ink tabular-nums">
               {lastSimRun.mode === 'live' ? 'Live' : 'Teste'} · {lastSimRun.duration_ms}ms
             </span>
             <span className="hidden truncate text-ink-secondary lg:inline">
               · Clique em um nó para ver Entrada e Saída
             </span>
-            <button
-              type="button"
-              onClick={() => handleInspectRunWithCopilot(lastSimRun)}
-              className="inline-flex h-5 shrink-0 items-center gap-1 rounded-full border border-accent/35 bg-accent-soft px-2 text-[10.8px] font-semibold text-accent transition-colors hover:border-accent hover:bg-accent hover:text-accent-fg cursor-pointer"
-            >
-              <Sparkles className="h-2.5 w-2.5" />
-              <span>Conversar com IA</span>
-            </button>
+            {!(copilotOpen && pinnedRun?.id === lastSimRun.id) && (
+              <button
+                type="button"
+                onClick={() => handleInspectRunWithCopilot(lastSimRun)}
+                className="inline-flex h-5 shrink-0 items-center gap-1 rounded-full border border-accent/35 bg-accent-soft px-2 text-[10.8px] font-semibold whitespace-nowrap text-accent transition-colors hover:border-accent hover:bg-accent hover:text-accent-fg cursor-pointer"
+              >
+                <Sparkles className="h-2.5 w-2.5" />
+                <span>Conversar com IA</span>
+              </button>
+            )}
             <button
               type="button"
               title="Limpar trace"
               aria-label="Limpar trace"
               onClick={clearActiveRun}
-              className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-ink-muted transition-colors hover:bg-elevated hover:text-ink cursor-pointer"
-            >
-              <X className="h-3 w-3" />
-            </button>
-          </div>
-        )}
-
-        {/* Compact AI Canvas Update Banner with 1-Click Undo */}
-        {aiNodeDiff && (
-          <div
-            data-no-drag="1"
-            data-no-wheel="1"
-            onPointerDown={(e) => e.stopPropagation()}
-            onWheel={(e) => e.stopPropagation()}
-            className={`absolute left-1/2 z-20 inline-flex max-w-[calc(100%-6rem)] -translate-x-1/2 items-center gap-2 rounded-full border border-status-success/40 bg-surface/95 px-3 py-1 text-[11.5px] shadow-popover backdrop-blur-sm ${
-              lastSimRun ? 'top-[52px]' : 'top-3.5'
-            }`}
-          >
-            <Sparkles className="h-3.5 w-3.5 shrink-0 text-status-success" />
-            <span className="truncate text-ink">
-              <span className="font-semibold">IA atualizou o canvas</span>
-              {aiNodeDiff.summary ? (
-                <span className="text-ink-secondary"> · {aiNodeDiff.summary}</span>
-              ) : null}
-            </span>
-            {aiUndoStack.length > 0 && (
-              <button
-                type="button"
-                onClick={handleUndoAiDraft}
-                className="inline-flex h-5 shrink-0 items-center gap-1 rounded-full border border-line bg-elevated px-2 text-[10.8px] font-semibold text-ink transition-colors hover:border-line-strong hover:bg-canvas cursor-pointer"
-              >
-                <RotateCcw className="h-2.5 w-2.5" />
-                <span>Desfazer</span>
-              </button>
-            )}
-            <button
-              type="button"
-              title="Ocultar destaques de alteração"
-              aria-label="Ocultar destaques de alteração"
-              onClick={() => setAiNodeDiff(null)}
               className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-ink-muted transition-colors hover:bg-elevated hover:text-ink cursor-pointer"
             >
               <X className="h-3 w-3" />
@@ -3429,6 +3417,8 @@ export function BrainCircuitsView({
           harnesses={harnesses}
           focusNonce={copilotFocusNonce}
           startFreshNonce={copilotFreshNonce}
+          canUndoDraft={aiUndoStack.length > 0}
+          onUndoDraft={handleUndoAiDraft}
           onClose={() => setCopilotOpen(false)}
           onClearPinnedRun={() => setPinnedRun(null)}
           onClearSelectedNode={() => setSelectedNodeId(null)}

@@ -573,6 +573,7 @@ export type BrainChatStreamEventType =
   | 'draft_updated'
   | 'workspace_mutated'
   | 'simulation_completed'
+  | 'session_deleted'
   | 'turn_complete'
   | 'error';
 

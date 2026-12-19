@@ -116,6 +116,41 @@ edges:
 	if _, _, _, cErr := chat.ValidateAndLayoutDraft(ws, "10-incidents", prev, nil, cyclicYAML); cErr == nil {
 		t.Fatalf("expected DAG cycle validation error")
 	}
+
+	// Canonical flow ID must NEVER be overwritten when AI passes a different id in raw_yaml or flowObj.
+	renamedRawYAML := `
+id: ai-invented-other-id
+name: "Incidents"
+enabled: true
+priority: 10
+nodes:
+  - { id: n_trig, type: trigger, label: "Trigger" }
+edges: []
+`
+	preservedFromYAML, _, _, err := chat.ValidateAndLayoutDraft(ws, "10-incidents", prev, nil, renamedRawYAML)
+	if err != nil {
+		t.Fatalf("ValidateAndLayoutDraft renamedRawYAML: %v", err)
+	}
+	if preservedFromYAML.ID != "10-incidents" || !strings.Contains(preservedFromYAML.RawYAML, "id: 10-incidents") {
+		t.Fatalf("expected canonical flow id 10-incidents preserved from raw_yaml, got id=%q yaml=%s",
+			preservedFromYAML.ID, preservedFromYAML.RawYAML)
+	}
+
+	preservedFromObj, _, _, err := chat.ValidateAndLayoutDraft(ws, "10-incidents", prev, &workspace.FlowSpec{
+		ID:       "different-flow-obj-id",
+		Name:     "Incidents",
+		Enabled:  true,
+		Priority: 10,
+		Nodes: []workspace.NodeSpec{
+			{ID: "n_trig", Type: workspace.NodeTypeTrigger, Label: "Trigger"},
+		},
+	}, "")
+	if err != nil {
+		t.Fatalf("ValidateAndLayoutDraft flowObj: %v", err)
+	}
+	if preservedFromObj.ID != "10-incidents" {
+		t.Fatalf("expected canonical flow id 10-incidents preserved from flowObj, got %q", preservedFromObj.ID)
+	}
 }
 
 func TestRunnerFallbackProviderToolLoopAndDetect(t *testing.T) {

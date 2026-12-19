@@ -473,8 +473,36 @@ func TestBrainWorkflowCopilotEndToEndMCPStreamingSimulateMutationsAndSwitch(t *t
 		t.Fatalf("expected 1 session for flow_id=10-incidents, got %+v", listFiltered.Sessions)
 	}
 
-	serveJSON(http.MethodDelete, "/api/v1/brain/chat/sessions/"+createResp2.Session.ID, nil, http.StatusOK, nil)
+	var delResp1, delResp2 struct {
+		OK bool `json:"ok"`
+	}
+	serveJSON(http.MethodDelete, "/api/v1/brain/chat/sessions/"+createResp2.Session.ID, nil, http.StatusOK, &delResp1)
+	if !delResp1.OK {
+		t.Fatalf("expected ok=true on first delete of session %s", createResp2.Session.ID)
+	}
+	// Verify DELETE is idempotent: deleting the same session ID a second time returns 200 OK {"ok": true}!
+	serveJSON(http.MethodDelete, "/api/v1/brain/chat/sessions/"+createResp2.Session.ID, nil, http.StatusOK, &delResp2)
+	if !delResp2.OK {
+		t.Fatalf("expected ok=true on idempotent second delete of session %s", createResp2.Session.ID)
+	}
 	serveJSON(http.MethodGet, "/api/v1/brain/chat/sessions/"+createResp2.Session.ID, nil, http.StatusNotFound, nil)
+
+	// Verify WebSocket received "session_deleted" broadcast for createResp2.Session.ID.
+	sawSessionDeleted := false
+	delDeadline := time.After(2 * time.Second)
+	for !sawSessionDeleted {
+		select {
+		case ev := <-chatEventsCh:
+			if ev.Type == "session_deleted" && ev.SessionID == createResp2.Session.ID {
+				if ev.FlowID != "90-default-triage" {
+					t.Fatalf("expected session_deleted flow_id=90-default-triage, got %q", ev.FlowID)
+				}
+				sawSessionDeleted = true
+			}
+		case <-delDeadline:
+			t.Fatalf("timed out waiting for session_deleted WS event for %s", createResp2.Session.ID)
+		}
+	}
 
 	// 3. Turn 1 (on claude): Full Loopback HTTP MCP JSON-RPC roundtrip exercising all 8 MCP tools!
 	provider.onTurn = func(tCtx context.Context, sess *scriptedHarnessSession, prompt string) error {
@@ -560,9 +588,10 @@ edges:
 			return fmt.Errorf("expected cycle diagnostic with isError=true, got isErr=%v text=%s", isCyclicErr, errText)
 		}
 
-		// Now apply valid updated draft (preserving n_trig at (80, 200), editing n_gate, adding n_outbox at (0,0) -> auto-layout!).
+		// Now apply valid updated draft (passing a DIFFERENT top-level id to verify canonical flow_id 10-incidents is preserved,
+		// preserving n_trig at (80, 200), editing n_gate, adding n_outbox at (0,0) -> auto-layout!).
 		validYAML := `
-id: 10-incidents
+id: ai-invented-renamed-id
 name: "Incidents & Engineering Escalation"
 enabled: true
 priority: 10
@@ -758,6 +787,10 @@ edges:
 	// Verify draft_updated layout coordinates & diff, and verify production disk flow was NOT overwritten!
 	if draftEvent == nil || draftEvent.DraftFlow == nil || draftEvent.DraftDiff == nil {
 		t.Fatalf("missing draft_flow or draft_diff on draft_updated event: %+v", draftEvent)
+	}
+	if draftEvent.DraftFlow.ID != "10-incidents" || draftEvent.FlowID != "10-incidents" {
+		t.Fatalf("expected canonical flow_id 10-incidents preserved on draft_updated, got draft_flow.id=%q flow_id=%q",
+			draftEvent.DraftFlow.ID, draftEvent.FlowID)
 	}
 	var newOutboxNode *workspace.NodeSpec
 	var trigNode *workspace.NodeSpec
@@ -1206,9 +1239,10 @@ func TestBrainWorkflowCopilotFallbackProviderStructuredFlowTestInputAndErrorReco
 		}
 	}
 
-	// Validation & 404 checks.
+	// Validation & 404 / idempotent DELETE checks.
 	serveJSON(http.MethodGet, "/api/v1/brain/chat/sessions/cs_nonexistent", nil, http.StatusNotFound, nil)
 	serveJSON(http.MethodPost, "/api/v1/brain/chat/sessions/cs_nonexistent/stop", nil, http.StatusNotFound, nil)
+	serveJSON(http.MethodDelete, "/api/v1/brain/chat/sessions/cs_nonexistent", nil, http.StatusOK, nil)
 
 	var created struct {
 		Session brainstore.ChatSession `json:"session"`

@@ -315,12 +315,19 @@ func (m *Manager) GetSession(ctx context.Context, id string) (*brainstore.ChatSe
 	return sess, msgs, nil
 }
 
-// DeleteSession tears down any live harness process for id and deletes the session from SQLite.
+// DeleteSession tears down any live harness process for id, deletes the session from SQLite
+// idempotently (returning nil if already deleted), and emits a "session_deleted" stream event.
 func (m *Manager) DeleteSession(ctx context.Context, id string) error {
 	id = strings.TrimSpace(id)
 	if id == "" {
-		return l1store.ErrNotFound
+		return nil
 	}
+
+	var flowID string
+	if existing, err := m.store.GetChatSession(ctx, id); err == nil && existing != nil {
+		flowID = existing.FlowID
+	}
+
 	m.mu.Lock()
 	rt := m.runtimes[id]
 	delete(m.runtimes, id)
@@ -329,7 +336,17 @@ func (m *Manager) DeleteSession(ctx context.Context, id string) error {
 	if rt != nil {
 		m.teardownRuntime(ctx, rt)
 	}
-	return m.store.DeleteChatSession(ctx, id)
+
+	if err := m.store.DeleteChatSession(ctx, id); err != nil && !errors.Is(err, l1store.ErrNotFound) {
+		return err
+	}
+
+	m.emitStream(StreamEvent{
+		SessionID: id,
+		FlowID:    flowID,
+		Type:      "session_deleted",
+	})
+	return nil
 }
 
 // StopSession interrupts an active assistant turn on sessionID and resets status to "idle".
@@ -2121,7 +2138,7 @@ func buildAgentTurnPrompt(userText, canvasUpdateNote, activeRunID, selectedNodeI
 }
 
 func normalizeIncomingDraft(spec workspace.FlowSpec, fallbackID string) workspace.FlowSpec {
-	if strings.TrimSpace(spec.ID) == "" && strings.TrimSpace(fallbackID) != "" {
+	if strings.TrimSpace(fallbackID) != "" {
 		spec.ID = strings.TrimSpace(fallbackID)
 	}
 	if strings.TrimSpace(spec.Name) == "" && strings.TrimSpace(spec.ID) != "" {

@@ -114,7 +114,7 @@ func (m *Module) handleGetChatSession(w http.ResponseWriter, r *http.Request) {
 
 func (m *Module) handleDeleteChatSession(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
-	if err := m.chatMgr.DeleteSession(r.Context(), id); err != nil {
+	if err := m.chatMgr.DeleteSession(r.Context(), id); err != nil && !errors.Is(err, l1store.ErrNotFound) {
 		writeChatError(w, err)
 		return
 	}

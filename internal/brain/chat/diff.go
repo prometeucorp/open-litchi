@@ -12,9 +12,10 @@ import (
 )
 
 // ValidateAndLayoutDraft parses either rawYAML or flowObj, validates the flow schema
-// and DAG acyclicity, assigns topological coordinates (80 + wave*280, 180 + idx*150)
-// ONLY to nodes at (0, 0) while preserving existing non-zero node positions, and
-// computes a DraftDiff against prevDraft.
+// and DAG acyclicity, preserves the canonical existing flow ID when editing an existing
+// flow, assigns topological coordinates (80 + wave*280, 180 + idx*150) ONLY to nodes at
+// (0, 0) while preserving existing non-zero node positions, and computes a DraftDiff
+// against prevDraft.
 func ValidateAndLayoutDraft(
 	ws *workspace.Manager,
 	fallbackID string,
@@ -22,10 +23,12 @@ func ValidateAndLayoutDraft(
 	flowObj *workspace.FlowSpec,
 	rawYAML string,
 ) (*workspace.FlowSpec, brainstore.DraftDiff, []string, error) {
-	idHint := strings.TrimSpace(fallbackID)
-	if idHint == "" && prevDraft != nil {
-		idHint = strings.TrimSpace(prevDraft.ID)
+	canonicalID := strings.TrimSpace(fallbackID)
+	if canonicalID == "" && prevDraft != nil {
+		canonicalID = strings.TrimSpace(prevDraft.ID)
 	}
+
+	idHint := canonicalID
 	if idHint == "" && flowObj != nil {
 		idHint = strings.TrimSpace(flowObj.ID)
 	}
@@ -36,9 +39,13 @@ func ValidateAndLayoutDraft(
 	var parsed *workspace.FlowSpec
 	switch {
 	case strings.TrimSpace(rawYAML) != "":
+		effectiveYAML := rawYAML
+		if canonicalID != "" {
+			effectiveYAML = enforceTopLevelYAMLID(rawYAML, canonicalID)
+		}
 		var err error
-		parsed, err = workspace.ParseFlowYAML(rawYAML)
-		if err != nil && idHint != "" {
+		parsed, err = workspace.ParseFlowYAML(effectiveYAML)
+		if err != nil && idHint != "" && canonicalID == "" {
 			withID := fmt.Sprintf("id: %s\n%s", idHint, rawYAML)
 			if retry, rErr := workspace.ParseFlowYAML(withID); rErr == nil {
 				parsed = retry
@@ -48,10 +55,15 @@ func ValidateAndLayoutDraft(
 		if err != nil {
 			return nil, brainstore.DraftDiff{}, nil, err
 		}
+		if canonicalID != "" {
+			parsed.ID = canonicalID
+		}
 
 	case flowObj != nil:
 		cp := *flowObj
-		if strings.TrimSpace(cp.ID) == "" {
+		if canonicalID != "" {
+			cp.ID = canonicalID
+		} else if strings.TrimSpace(cp.ID) == "" {
 			cp.ID = idHint
 		}
 		if strings.TrimSpace(cp.Name) == "" {
@@ -69,6 +81,9 @@ func ValidateAndLayoutDraft(
 		parsed, pErr = workspace.ParseFlowYAML(yamlStr)
 		if pErr != nil {
 			return nil, brainstore.DraftDiff{}, nil, pErr
+		}
+		if canonicalID != "" {
+			parsed.ID = canonicalID
 		}
 
 	default:
@@ -462,4 +477,63 @@ func anyToFloat64(v any) (float64, bool) {
 	default:
 		return 0, false
 	}
+}
+
+func isTopLevelIDLine(line string) bool {
+	if len(line) == 0 || line[0] == ' ' || line[0] == '\t' {
+		return false
+	}
+	colon := strings.IndexByte(line, ':')
+	if colon <= 0 {
+		return false
+	}
+	key := strings.TrimSpace(line[:colon])
+	key = strings.Trim(key, `"'`)
+	if key != "id" {
+		return false
+	}
+	if colon+1 < len(line) && line[colon+1] != ' ' && line[colon+1] != '\t' {
+		return false
+	}
+	return true
+}
+
+func enforceTopLevelYAMLID(rawYAML, canonicalID string) string {
+	canonicalID = strings.TrimSpace(canonicalID)
+	if canonicalID == "" {
+		return rawYAML
+	}
+	lines := strings.Split(rawYAML, "\n")
+	out := make([]string, 0, len(lines)+1)
+	replaced := false
+	for _, line := range lines {
+		clean := strings.TrimRight(line, "\r")
+		if isTopLevelIDLine(clean) {
+			if !replaced {
+				out = append(out, "id: "+canonicalID)
+				replaced = true
+			}
+			continue
+		}
+		out = append(out, clean)
+	}
+	if !replaced {
+		insertAt := 0
+		for i, l := range out {
+			t := strings.TrimSpace(l)
+			if t == "" || strings.HasPrefix(t, "#") {
+				continue
+			}
+			if t == "---" {
+				insertAt = i + 1
+			}
+			break
+		}
+		withID := make([]string, 0, len(out)+1)
+		withID = append(withID, out[:insertAt]...)
+		withID = append(withID, "id: "+canonicalID)
+		withID = append(withID, out[insertAt:]...)
+		out = withID
+	}
+	return strings.Join(out, "\n")
 }
