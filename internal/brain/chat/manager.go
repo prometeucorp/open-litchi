@@ -115,9 +115,11 @@ type sessionRuntime struct {
 	liveSession           Session
 	liveHarness           string
 	liveModel             string
+	lastExtID             string
 	activeRunID           string
 	selectedNodeID        string
 	lastInspectedThreadID string
+	startingTurn          bool
 	activeTurn            *activeTurnState
 }
 
@@ -373,8 +375,7 @@ func (m *Manager) StopSession(ctx context.Context, sessionID string) (*brainstor
 		return nil, err
 	}
 	if refreshed.Status == brainstore.ChatSessionStatusRunning {
-		refreshed.Status = brainstore.ChatSessionStatusIdle
-		refreshed, err = m.store.UpdateChatSession(ctx, *refreshed)
+		refreshed, err = m.store.UpdateChatSessionStatus(ctx, sess.ID, brainstore.ChatSessionStatusIdle)
 		if err != nil {
 			return nil, err
 		}
@@ -461,7 +462,34 @@ func (m *Manager) SendMessage(
 		return nil, nil, fmt.Errorf("%w: message content is required", workspace.ErrInvalidSpec)
 	}
 
-	sess, err := m.store.GetChatSession(ctx, sessionID)
+	sessCheck, err := m.store.GetChatSession(ctx, sessionID)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	rt, err := m.ensureRuntime(sessCheck.ID, sessCheck.FlowRunID)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	rt.mu.Lock()
+	if rt.activeTurn != nil || rt.startingTurn {
+		rt.mu.Unlock()
+		return nil, nil, ErrSessionBusy
+	}
+	rt.startingTurn = true
+	rt.mu.Unlock()
+
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			rt.mu.Lock()
+			rt.startingTurn = false
+			rt.mu.Unlock()
+		}
+	}()
+
+	sess, err := m.store.GetChatSession(ctx, sessCheck.ID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -470,16 +498,7 @@ func (m *Manager) SendMessage(
 		return nil, nil, err
 	}
 
-	rt, err := m.ensureRuntime(sess.ID, sess.FlowRunID)
-	if err != nil {
-		return nil, nil, err
-	}
-
 	rt.mu.Lock()
-	if rt.activeTurn != nil {
-		rt.mu.Unlock()
-		return nil, nil, ErrSessionBusy
-	}
 	if activeRun := strings.TrimSpace(req.ActiveRunID); activeRun != "" {
 		rt.activeRunID = activeRun
 		sess.FlowRunID = activeRun
@@ -542,6 +561,9 @@ func (m *Manager) SendMessage(
 		sess.Harness = targetHarness
 		sess.Model = targetModel
 		sess.ExternalSessionID = ""
+		rt.mu.Lock()
+		rt.lastExtID = ""
+		rt.mu.Unlock()
 	}
 
 	// Auto-title untitled/starter sessions from the first user prompt.
@@ -593,7 +615,9 @@ func (m *Manager) SendMessage(
 		rt.liveHarness = ""
 		rt.liveModel = ""
 	}
+	rt.startingTurn = false
 	rt.activeTurn = turnState
+	handedOff = true
 	activeRunSnap := rt.activeRunID
 	selectedNodeSnap := rt.selectedNodeID
 	rt.mu.Unlock()
@@ -656,13 +680,30 @@ func (m *Manager) runTurnAsync(
 	}
 
 	if extID := strings.TrimSpace(liveSess.ExternalID()); extID != "" && extID != sessSnap.ExternalSessionID {
-		m.persistExternalSessionID(sessSnap.ID, extID)
+		m.persistExternalSessionID(rt, sessSnap.ID, extID)
 	}
 
 	sendErr := liveSess.SendTurn(turnCtx, prompt)
 
 	if extID := strings.TrimSpace(liveSess.ExternalID()); extID != "" {
-		m.persistExternalSessionID(sessSnap.ID, extID)
+		m.persistExternalSessionID(rt, sessSnap.ID, extID)
+	}
+
+	turnState.mu.Lock()
+	wasStopped := turnState.stopped
+	turnState.mu.Unlock()
+
+	if wasStopped || errors.Is(sendErr, context.Canceled) {
+		rt.mu.Lock()
+		if rt.liveSession == liveSess {
+			rt.liveSession = nil
+			rt.liveHarness = ""
+			rt.liveModel = ""
+		}
+		rt.mu.Unlock()
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = liveSess.Close(closeCtx)
+		cancel()
 	}
 
 	m.finalizeTurn(rt, turnState, sessSnap.ID, sendErr)
@@ -755,7 +796,7 @@ func (m *Manager) getOrStartLiveSession(
 
 func (m *Manager) handleLiveSessionEvent(rt *sessionRuntime, sessionID string, ev Event) {
 	if ref := strings.TrimSpace(ev.SessionRef); ref != "" {
-		m.persistExternalSessionID(sessionID, ref)
+		m.persistExternalSessionID(rt, sessionID, ref)
 	}
 
 	rt.mu.Lock()
@@ -986,19 +1027,13 @@ func (m *Manager) finalizeTurn(
 		savedMsg = &cp
 	}
 
-	curSess, sErr := m.store.GetChatSession(persistCtx, sessionID)
-	var savedSess *brainstore.ChatSession
-	if sErr == nil && curSess != nil {
-		if errText != "" && !wasStopped {
-			curSess.Status = brainstore.ChatSessionStatusError
-		} else {
-			curSess.Status = brainstore.ChatSessionStatusIdle
-		}
-		if updated, uErr := m.store.UpdateChatSession(persistCtx, *curSess); uErr == nil {
-			savedSess = updated
-		} else {
-			savedSess = curSess
-		}
+	nextStatus := brainstore.ChatSessionStatusIdle
+	if errText != "" && !wasStopped {
+		nextStatus = brainstore.ChatSessionStatusError
+	}
+	savedSess, sErr := m.store.UpdateChatSessionStatus(persistCtx, sessionID, nextStatus)
+	if sErr != nil {
+		savedSess, _ = m.store.GetChatSession(persistCtx, sessionID)
 	}
 
 	flowID := ""
@@ -1029,19 +1064,23 @@ func (m *Manager) finalizeTurn(
 	})
 }
 
-func (m *Manager) persistExternalSessionID(sessionID, extID string) {
+func (m *Manager) persistExternalSessionID(rt *sessionRuntime, sessionID, extID string) {
 	extID = strings.TrimSpace(extID)
 	if extID == "" {
 		return
 	}
+	if rt != nil {
+		rt.mu.Lock()
+		if rt.lastExtID == extID {
+			rt.mu.Unlock()
+			return
+		}
+		rt.lastExtID = extID
+		rt.mu.Unlock()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	sess, err := m.store.GetChatSession(ctx, sessionID)
-	if err != nil || sess == nil || sess.ExternalSessionID == extID {
-		return
-	}
-	sess.ExternalSessionID = extID
-	_, _ = m.store.UpdateChatSession(ctx, *sess)
+	_, _ = m.store.UpdateChatSessionExternalID(ctx, sessionID, extID)
 }
 
 func (m *Manager) currentSessionFlowID(sessionID string) string {
@@ -1397,12 +1436,7 @@ func (m *Manager) toolApplyDraft(
 		}, true, nil
 	}
 
-	sess.DraftFlow = updatedFlow
-	sess.DraftRev++
-	if sess.FlowID == "" && updatedFlow.ID != "" {
-		sess.FlowID = updatedFlow.ID
-	}
-	savedSess, uErr := m.store.UpdateChatSession(ctx, *sess)
+	savedSess, uErr := m.store.UpdateChatSessionDraft(ctx, sess.ID, updatedFlow.ID, updatedFlow)
 	if uErr != nil {
 		return map[string]any{"error": uErr.Error()}, true, nil
 	}

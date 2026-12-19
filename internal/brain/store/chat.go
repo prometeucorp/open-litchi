@@ -483,6 +483,122 @@ func (s *Store) UpdateChatSession(ctx context.Context, sess ChatSession) (*ChatS
 	return s.GetChatSession(ctx, sess.ID)
 }
 
+// UpdateChatSessionExternalID atomically updates only external_session_id (and updated_at)
+// on id without overwriting concurrent draft_flow_json, draft_rev, or status changes.
+func (s *Store) UpdateChatSessionExternalID(ctx context.Context, id, externalID string) (*ChatSession, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, l1store.ErrNotFound
+	}
+	externalID = strings.TrimSpace(externalID)
+	now := time.Now().UTC()
+
+	var affected int64
+	err := s.base.WithWriteLock(func() error {
+		res, execErr := s.base.DB().ExecContext(
+			ctx,
+			`UPDATE brain_chat_sessions SET external_session_id = ?, updated_at = ? WHERE id = ?`,
+			externalID,
+			now,
+			id,
+		)
+		if execErr != nil {
+			return execErr
+		}
+		affected, _ = res.RowsAffected()
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if affected == 0 {
+		return nil, l1store.ErrNotFound
+	}
+	return s.GetChatSession(ctx, id)
+}
+
+// UpdateChatSessionStatus atomically updates only status (and updated_at) on id
+// without overwriting concurrent draft_flow_json, draft_rev, or external_session_id changes.
+func (s *Store) UpdateChatSessionStatus(ctx context.Context, id, status string) (*ChatSession, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, l1store.ErrNotFound
+	}
+	status = strings.TrimSpace(status)
+	if status == "" {
+		status = ChatSessionStatusIdle
+	}
+	now := time.Now().UTC()
+
+	var affected int64
+	err := s.base.WithWriteLock(func() error {
+		res, execErr := s.base.DB().ExecContext(
+			ctx,
+			`UPDATE brain_chat_sessions SET status = ?, updated_at = ? WHERE id = ?`,
+			status,
+			now,
+			id,
+		)
+		if execErr != nil {
+			return execErr
+		}
+		affected, _ = res.RowsAffected()
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if affected == 0 {
+		return nil, l1store.ErrNotFound
+	}
+	return s.GetChatSession(ctx, id)
+}
+
+// UpdateChatSessionDraft atomically updates draft_flow_json (incrementing draft_rev by 1
+// and populating flow_id if previously empty) without clobbering status or external_session_id.
+func (s *Store) UpdateChatSessionDraft(ctx context.Context, id, flowID string, draftFlow *workspace.FlowSpec) (*ChatSession, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, l1store.ErrNotFound
+	}
+	flowID = strings.TrimSpace(flowID)
+	draftJSON, err := marshalDraftFlowJSON(draftFlow)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+
+	var affected int64
+	err = s.base.WithWriteLock(func() error {
+		res, execErr := s.base.DB().ExecContext(ctx, `
+			UPDATE brain_chat_sessions
+			SET flow_id = CASE WHEN flow_id = '' AND ? != '' THEN ? ELSE flow_id END,
+				draft_flow_json = ?,
+				draft_rev = draft_rev + 1,
+				updated_at = ?
+			WHERE id = ?
+		`,
+			flowID,
+			flowID,
+			draftJSON,
+			now,
+			id,
+		)
+		if execErr != nil {
+			return execErr
+		}
+		affected, _ = res.RowsAffected()
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if affected == 0 {
+		return nil, l1store.ErrNotFound
+	}
+	return s.GetChatSession(ctx, id)
+}
+
 // DeleteChatSession deletes a ChatSession (and its messages via ON DELETE CASCADE),
 // returning store.ErrNotFound when absent.
 func (s *Store) DeleteChatSession(ctx context.Context, id string) error {

@@ -238,4 +238,51 @@ func TestChatStoreConcurrentReadWriteSafety(t *testing.T) {
 	if len(msgs) != 12 {
 		t.Fatalf("expected 12 persisted messages, got %d", len(msgs))
 	}
+
+	// Verify targeted column updaters never clobber concurrent draft/status/external_session_id fields.
+	draftFlow := &workspace.FlowSpec{
+		ID:       "10-incidents",
+		Name:     "Updated Concurrent Draft",
+		Enabled:  true,
+		Priority: 10,
+		Nodes: []workspace.NodeSpec{
+			{ID: "n1", Type: workspace.NodeTypeTrigger, Label: "T"},
+		},
+		Edges: []workspace.EdgeSpec{},
+	}
+	var colWG sync.WaitGroup
+	colWG.Add(3)
+	go func() {
+		defer colWG.Done()
+		if _, uErr := bs.UpdateChatSessionDraft(ctx, sess.ID, "10-incidents", draftFlow); uErr != nil {
+			t.Errorf("UpdateChatSessionDraft: %v", uErr)
+		}
+	}()
+	go func() {
+		defer colWG.Done()
+		if _, uErr := bs.UpdateChatSessionExternalID(ctx, sess.ID, "ext_concurrent_99"); uErr != nil {
+			t.Errorf("UpdateChatSessionExternalID: %v", uErr)
+		}
+	}()
+	go func() {
+		defer colWG.Done()
+		if _, uErr := bs.UpdateChatSessionStatus(ctx, sess.ID, brainstore.ChatSessionStatusRunning); uErr != nil {
+			t.Errorf("UpdateChatSessionStatus: %v", uErr)
+		}
+	}()
+	colWG.Wait()
+
+	finalSess, err := bs.GetChatSession(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("GetChatSession after concurrent column updates: %v", err)
+	}
+	if finalSess.DraftFlow == nil || finalSess.DraftFlow.Name != "Updated Concurrent Draft" || finalSess.DraftRev != 1 {
+		t.Fatalf("expected concurrent draft update preserved, got %+v", finalSess)
+	}
+	if finalSess.ExternalSessionID != "ext_concurrent_99" {
+		t.Fatalf("expected external_session_id preserved, got %q", finalSess.ExternalSessionID)
+	}
+	if finalSess.Status != brainstore.ChatSessionStatusRunning {
+		t.Fatalf("expected status=running preserved, got %q", finalSess.Status)
+	}
 }

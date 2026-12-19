@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -259,7 +260,27 @@ func TestLoopbackMCPServerStreamableHTTPRoundtrips(t *testing.T) {
 		t.Fatalf("unexpected initialize result: %+v", initRes)
 	}
 
-	_ = postRPC(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+	// JSON-RPC notifications without "id" must return 202 Accepted with empty body per MCP Streamable HTTP spec.
+	notifResp, err := http.Post(url, "application/json", bytes.NewBufferString(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
+	if err != nil {
+		t.Fatalf("POST notifications/initialized: %v", err)
+	}
+	notifBody, _ := io.ReadAll(notifResp.Body)
+	_ = notifResp.Body.Close()
+	if notifResp.StatusCode != http.StatusAccepted || len(bytes.TrimSpace(notifBody)) != 0 {
+		t.Fatalf("expected 202 Accepted with empty body on notification, got status=%d body=%q", notifResp.StatusCode, string(notifBody))
+	}
+
+	batchNotifResp, err := http.Post(url, "application/json", bytes.NewBufferString(`[{"jsonrpc":"2.0","method":"notifications/initialized"}]`))
+	if err != nil {
+		t.Fatalf("POST batch notification: %v", err)
+	}
+	batchNotifBody, _ := io.ReadAll(batchNotifResp.Body)
+	_ = batchNotifResp.Body.Close()
+	if batchNotifResp.StatusCode != http.StatusAccepted || len(bytes.TrimSpace(batchNotifBody)) != 0 {
+		t.Fatalf("expected 202 Accepted with empty body on notification batch, got status=%d body=%q", batchNotifResp.StatusCode, string(batchNotifBody))
+	}
+
 	_ = postRPC(`{"jsonrpc":"2.0","id":2,"method":"ping"}`)
 
 	listRes := postRPC(`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`)

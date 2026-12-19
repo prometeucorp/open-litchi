@@ -254,12 +254,12 @@ func (m *MCPServer) handleMCP(w http.ResponseWriter, r *http.Request) {
 				responses = append(responses, resp)
 			}
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
 		if len(responses) == 0 {
-			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","result":{}}`))
+			w.WriteHeader(http.StatusAccepted)
 			return
 		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(responses)
 		return
 	}
@@ -273,7 +273,11 @@ func (m *MCPServer) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	resp, _ := m.dispatchSingleRPC(r.Context(), handler, req)
+	resp, include := m.dispatchSingleRPC(r.Context(), handler, req)
+	if !include {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
 	writeJSONRPC(w, http.StatusOK, resp)
 }
 

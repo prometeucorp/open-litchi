@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -186,6 +187,13 @@ func mcpPostJSONRPC(t *testing.T, mcpURL string, method string, id any, params a
 		t.Fatalf("POST %s (%s): %v", mcpURL, method, err)
 	}
 	defer resp.Body.Close()
+	if id == nil {
+		notifBody, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusAccepted || len(bytes.TrimSpace(notifBody)) != 0 {
+			t.Fatalf("MCP notification %s HTTP status=%d body=%q, want 202 with empty body", method, resp.StatusCode, string(notifBody))
+		}
+		return map[string]any{}
+	}
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("MCP %s HTTP status=%d, want 200", method, resp.StatusCode)
 	}
@@ -992,8 +1000,94 @@ edges:
 	if !stopResp.OK || stopResp.Session.Status != brainstore.ChatSessionStatusIdle {
 		t.Fatalf("expected ok=true and status=idle after stop, got %+v", stopResp)
 	}
-	if !secondLive.WasInterrupted() {
-		t.Fatalf("expected active live Session.Interrupt() to be called on POST /stop")
+	if !secondLive.WasInterrupted() || !secondLive.WasClosed() {
+		t.Fatalf("expected stopped persistent live Session to be interrupted AND closed (interrupted=%v closed=%v)", secondLive.WasInterrupted(), secondLive.WasClosed())
+	}
+
+	// Drain Turn 3's turn_complete event after stop, then verify concurrent POST /messages burst
+	// reserves startingTurn atomically (exactly 1 wins 202 Accepted, all contenders get 409 Conflict)
+	// and launches a fresh clean live Session (#3) without leftover frames from stopped Session #2!
+	turn3Drained := false
+	drainDeadline := time.After(3 * time.Second)
+	for !turn3Drained {
+		select {
+		case ev := <-chatEventsCh:
+			if ev.SessionID == createResp1.Session.ID && ev.Type == "turn_complete" {
+				turn3Drained = true
+			}
+		case <-drainDeadline:
+			t.Fatalf("timed out waiting for stopped Turn 3 turn_complete")
+		}
+	}
+
+	provider.onTurn = func(_ context.Context, sess *scriptedHarnessSession, _ string) error {
+		sess.cfg.OnEvent(chat.Event{
+			Kind:       chat.EventAssistantDelta,
+			Text:       "Nova sessão limpa após stop!",
+			SessionRef: sess.extID,
+		})
+		sess.cfg.OnEvent(chat.Event{
+			Kind:       chat.EventTurnComplete,
+			SessionRef: sess.extID,
+			StopReason: "end_turn",
+		})
+		return nil
+	}
+
+	const burstN = 5
+	codes := make([]int, burstN)
+	var burstWG sync.WaitGroup
+	startGate := make(chan struct{})
+	for i := 0; i < burstN; i++ {
+		i := i
+		burstWG.Add(1)
+		go func() {
+			defer burstWG.Done()
+			<-startGate
+			b, _ := json.Marshal(map[string]any{"content": fmt.Sprintf("Burst message %d", i)})
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/brain/chat/sessions/"+createResp1.Session.ID+"/messages", bytes.NewReader(b))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.Handler().ServeHTTP(rec, req)
+			codes[i] = rec.Code
+		}()
+	}
+	close(startGate)
+	burstWG.Wait()
+
+	acceptedCount, conflictCount := 0, 0
+	for _, code := range codes {
+		switch code {
+		case http.StatusAccepted:
+			acceptedCount++
+		case http.StatusConflict:
+			conflictCount++
+		default:
+			t.Fatalf("unexpected HTTP status in concurrent POST /messages burst: %d (all=%v)", code, codes)
+		}
+	}
+	if acceptedCount != 1 || conflictCount != burstN-1 {
+		t.Fatalf("expected 1x 202 and %dx 409 in concurrent burst, got codes=%v", burstN-1, codes)
+	}
+
+	turn4Done := false
+	deadline4 := time.After(4 * time.Second)
+	for !turn4Done {
+		select {
+		case ev := <-chatEventsCh:
+			if ev.SessionID == createResp1.Session.ID && ev.Type == "turn_complete" {
+				turn4Done = true
+			}
+		case <-deadline4:
+			t.Fatalf("timed out waiting for Turn 4 turn_complete")
+		}
+	}
+
+	provider.mu.Lock()
+	totalLiveSessions := len(provider.startedSessions)
+	provider.mu.Unlock()
+	if totalLiveSessions != 3 {
+		t.Fatalf("expected 3rd clean live Session started after stopped Turn 3 closed Session #2, got %d", totalLiveSessions)
 	}
 
 	_ = wsConn.Close(websocket.StatusNormalClosure, "")
