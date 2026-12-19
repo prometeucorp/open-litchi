@@ -182,3 +182,52 @@ test('threeWayMergeFlows preserves both user node move and AI layout move when n
     'preserved AI layout move on untouched node',
   );
 });
+
+test('threeWayMergeFlows preserves parallel edges with distinct IDs and labels during concurrent node moves and edits', () => {
+  const base = makeBaseFlow();
+  base.edges = [
+    { id: 'e1', from: 'n_trigger', to: 'n_gate' },
+    { id: 'e2_urgent', from: 'n_gate', to: 'n_outbox', label: 'urgent' },
+    { id: 'e2_digest', from: 'n_gate', to: 'n_outbox', label: 'digest' },
+  ];
+
+  const local = JSON.parse(JSON.stringify(base)) as FlowSpec;
+  local.nodes[0].position = { x: 140, y: 240 };
+
+  const remote = JSON.parse(JSON.stringify(base)) as FlowSpec;
+  remote.nodes[2].position = { x: 780, y: 260 };
+
+  const res = threeWayMergeFlows(base, local, remote);
+  assert.equal(res.status, 'clean');
+  if (res.status !== 'clean') return;
+
+  const parallel = res.merged.edges.filter(
+    (e) => e.from === 'n_gate' && e.to === 'n_outbox',
+  );
+  assert.equal(parallel.length, 2, 'both parallel edges preserved');
+  assert.deepEqual(
+    parallel.map((e) => ({ id: e.id, label: e.label })),
+    [
+      { id: 'e2_urgent', label: 'urgent' },
+      { id: 'e2_digest', label: 'digest' },
+    ],
+  );
+});
+
+test('threeWayMergeFlows flags conflict when both user and AI modify parallel edges differently', () => {
+  const base = makeBaseFlow();
+  base.edges = [
+    { id: 'e1', from: 'n_trigger', to: 'n_gate' },
+    { id: 'e2_a', from: 'n_gate', to: 'n_outbox', label: 'urgent' },
+    { id: 'e2_b', from: 'n_gate', to: 'n_outbox', label: 'digest' },
+  ];
+
+  const local = JSON.parse(JSON.stringify(base)) as FlowSpec;
+  local.edges[2].label = 'weekly-digest';
+
+  const remote = JSON.parse(JSON.stringify(base)) as FlowSpec;
+  remote.edges = remote.edges.filter((e) => e.id !== 'e2_b');
+
+  const res = threeWayMergeFlows(base, local, remote);
+  assert.equal(res.status, 'conflict');
+});

@@ -91,18 +91,10 @@ export function flowsMeaningfullyDiffer(a: FlowSpec, b: FlowSpec): boolean {
     }
   }
 
-  const aEdges = new Map<string, string>();
-  for (const e of a.edges) {
-    aEdges.set(edgePairKey(e), edgeSemanticSignature(e));
-  }
-  if (aEdges.size !== b.edges.length) {
-    // Fallback when duplicate directed pairs exist
-    const sigsA = a.edges.map(edgeSemanticSignature).sort();
-    const sigsB = b.edges.map(edgeSemanticSignature).sort();
-    return sigsA.join('|') !== sigsB.join('|');
-  }
-  for (const e of b.edges) {
-    if (aEdges.get(edgePairKey(e)) !== edgeSemanticSignature(e)) {
+  const sigsA = a.edges.map(edgeSemanticSignature).sort();
+  const sigsB = b.edges.map(edgeSemanticSignature).sort();
+  for (let i = 0; i < sigsA.length; i++) {
+    if (sigsA[i] !== sigsB[i]) {
       return true;
     }
   }
@@ -364,9 +356,23 @@ export function threeWayMergeFlows(
 
   const mergedNodeIdSet = new Set(mergedNodes.map((n) => n.id));
 
-  const baseEdges = new Map(base.edges.map((e) => [edgePairKey(e), e]));
-  const localEdges = new Map(local.edges.map((e) => [edgePairKey(e), e]));
-  const remoteEdges = new Map(remote.edges.map((e) => [edgePairKey(e), e]));
+  const groupEdgesByPair = (edges: EdgeSpec[]): Map<string, EdgeSpec[]> => {
+    const map = new Map<string, EdgeSpec[]>();
+    for (const e of edges) {
+      const key = edgePairKey(e);
+      const bucket = map.get(key);
+      if (bucket) {
+        bucket.push(e);
+      } else {
+        map.set(key, [e]);
+      }
+    }
+    return map;
+  };
+
+  const baseEdgesByPair = groupEdgesByPair(base.edges);
+  const localEdgesByPair = groupEdgesByPair(local.edges);
+  const remoteEdgesByPair = groupEdgesByPair(remote.edges);
 
   const orderedEdgeKeys: string[] = [];
   const seenEdgeKeys = new Set<string>();
@@ -395,10 +401,54 @@ export function threeWayMergeFlows(
     mergedEdges.push(copy);
   };
 
+  const exactEdgeListSig = (list: EdgeSpec[]): string =>
+    JSON.stringify(list.map((e) => `${e.id}\u0000${(e.label || '').trim()}`).sort());
+
+  const semanticEdgeLabelSig = (list: EdgeSpec[]): string =>
+    JSON.stringify(list.map((e) => (e.label || '').trim()).sort());
+
   for (const key of orderedEdgeKeys) {
-    const b = baseEdges.get(key);
-    const l = localEdges.get(key);
-    const r = remoteEdges.get(key);
+    const bList = baseEdgesByPair.get(key) ?? [];
+    const lList = localEdgesByPair.get(key) ?? [];
+    const rList = remoteEdgesByPair.get(key) ?? [];
+
+    // Multi-edge / parallel-edge pair handling: preserves every distinct parallel edge ID & label.
+    if (bList.length > 1 || lList.length > 1 || rList.length > 1) {
+      const localPairChanged = exactEdgeListSig(lList) !== exactEdgeListSig(bList);
+      const remotePairChanged =
+        exactEdgeListSig(rList) !== exactEdgeListSig(bList) &&
+        semanticEdgeLabelSig(rList) !== semanticEdgeLabelSig(bList);
+
+      const sampleEdge = lList[0] ?? rList[0] ?? bList[0];
+      const pairDisplay = sampleEdge
+        ? `${sampleEdge.from} → ${sampleEdge.to}`
+        : key;
+
+      if (localPairChanged && remotePairChanged) {
+        if (semanticEdgeLabelSig(lList) !== semanticEdgeLabelSig(rList)) {
+          conflicts.push(`conexões "${pairDisplay}" editadas simultaneamente`);
+          continue;
+        }
+      }
+
+      const chosenList = remotePairChanged && !localPairChanged ? rList : lList;
+      for (const edge of chosenList) {
+        if (!mergedNodeIdSet.has(edge.from) || !mergedNodeIdSet.has(edge.to)) {
+          conflicts.push(
+            remotePairChanged && !localPairChanged
+              ? `conexão "${edge.from} → ${edge.to}" da IA ligada a nó removido no canvas`
+              : `conexão "${edge.from} → ${edge.to}" ligada a nó removido pela IA`,
+          );
+        } else {
+          pushMergedEdge(edge);
+        }
+      }
+      continue;
+    }
+
+    const b = bList[0];
+    const l = lList[0];
+    const r = rList[0];
 
     if (!b) {
       if (l && !r) {
