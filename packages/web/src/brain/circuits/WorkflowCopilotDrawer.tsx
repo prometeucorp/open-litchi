@@ -598,8 +598,33 @@ function ToolCallCard({ tc }: { tc: BrainChatToolCall }) {
   );
 }
 
+export interface DraftUpdateMeta {
+  mode?: 'live_ai' | 'session_load';
+  sessionUpdatedAt?: string;
+  sessionTitle?: string;
+  serverDraftRev?: number;
+}
+
+export interface PendingCanvasDraftBanner {
+  kind: 'merge_conflict' | 'session_restore';
+  incomingFlow: FlowSpec;
+  incomingDiff?: BrainDraftDiff;
+  conflicts?: string[];
+  sessionTitle?: string;
+}
+
+function extractLatestDraftDiff(msgs: BrainChatMessage[]): BrainDraftDiff | undefined {
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    if (msgs[i].role !== 'user' && msgs[i].draft_diff) {
+      return msgs[i].draft_diff;
+    }
+  }
+  return undefined;
+}
+
 export interface WorkflowCopilotDrawerProps {
   open: boolean;
+  wsConnected?: boolean;
   openFlow: FlowSpec;
   draftRev: number;
   selectedNode: NodeSpec | null;
@@ -608,13 +633,22 @@ export interface WorkflowCopilotDrawerProps {
   focusNonce: number;
   startFreshNonce: number;
   canUndoDraft?: boolean;
+  pendingDraftConflict?: PendingCanvasDraftBanner | null;
   onUndoDraft?: () => void;
+  onAcceptDraftConflict?: () => void;
+  onDismissDraftConflict?: () => void;
+  onTurnDispatched?: (sentDraftFlow: FlowSpec) => void;
+  onRestorePinnedRun?: (run: FlowRun | null) => void;
   onClose: () => void;
   onClearPinnedRun: () => void;
   onClearSelectedNode: () => void;
   onRefreshBrainConfig?: () => void | Promise<void>;
   subscribeChatEvents?: (cb: (ev: BrainChatStreamEvent) => void) => () => void;
-  onDraftUpdated: (draftFlow: FlowSpec, draftDiff?: BrainDraftDiff) => void;
+  onDraftUpdated: (
+    draftFlow: FlowSpec,
+    draftDiff?: BrainDraftDiff,
+    meta?: DraftUpdateMeta,
+  ) => void;
   onSimulationCompleted: (run: FlowRun, proposedActions: ActionItem[]) => void;
   onWorkspaceMutated: (mutation: BrainWorkspaceMutation) => void;
   onWorkspaceReverted: (kind: 'agent' | 'context', targetId: string) => void;
@@ -624,6 +658,7 @@ export interface WorkflowCopilotDrawerProps {
 
 export function WorkflowCopilotDrawer({
   open,
+  wsConnected = true,
   openFlow,
   draftRev,
   selectedNode,
@@ -632,7 +667,12 @@ export function WorkflowCopilotDrawer({
   focusNonce,
   startFreshNonce,
   canUndoDraft = false,
+  pendingDraftConflict = null,
   onUndoDraft,
+  onAcceptDraftConflict,
+  onDismissDraftConflict,
+  onTurnDispatched,
+  onRestorePinnedRun,
   onClose,
   onClearPinnedRun,
   onClearSelectedNode,
@@ -677,10 +717,22 @@ export function WorkflowCopilotDrawer({
   const listSeqRef = useRef<number>(0);
   const threadSeqRef = useRef<number>(0);
   const lastStreamActivityRef = useRef<number>(0);
-  const loadSessionByIdRef = useRef<(id: string) => Promise<void>>(async () => {});
+  const prevWsConnectedRef = useRef<boolean>(wsConnected);
+  const lastSyncedDraftRevBySessionRef = useRef<Map<string, number>>(new Map());
+  const pinnedRunRef = useRef<FlowRun | null>(pinnedRun);
+  pinnedRunRef.current = pinnedRun;
+  const loadSessionByIdRef = useRef<
+    (id: string, opts?: { preserveExistingPinnedRun?: boolean }) => Promise<void>
+  >(async () => {});
 
   const onDraftUpdatedRef = useRef(onDraftUpdated);
   onDraftUpdatedRef.current = onDraftUpdated;
+  const onTurnDispatchedRef = useRef(onTurnDispatched);
+  onTurnDispatchedRef.current = onTurnDispatched;
+  const onRestorePinnedRunRef = useRef(onRestorePinnedRun);
+  onRestorePinnedRunRef.current = onRestorePinnedRun;
+  const onDismissDraftConflictRef = useRef(onDismissDraftConflict);
+  onDismissDraftConflictRef.current = onDismissDraftConflict;
   const onSimulationCompletedRef = useRef(onSimulationCompleted);
   onSimulationCompletedRef.current = onSimulationCompleted;
   const onWorkspaceMutatedRef = useRef(onWorkspaceMutated);
@@ -801,6 +853,7 @@ export function WorkflowCopilotDrawer({
     setStreamError(null);
     setSessionMenuOpen(false);
     stickToBottomRef.current = true;
+    onDismissDraftConflictRef.current?.();
   }, []);
 
   const pruneSessionLocally = useCallback(
@@ -830,6 +883,7 @@ export function WorkflowCopilotDrawer({
     listSeqRef.current += 1;
     threadSeqRef.current += 1;
     activeSessionIdRef.current = null;
+    lastSyncedDraftRevBySessionRef.current.clear();
     setSessions([]);
     setActiveSession(null);
     setMessages([]);
@@ -840,8 +894,40 @@ export function WorkflowCopilotDrawer({
     setAgentMenuOpen(false);
   }, [openFlow.id]);
 
+  const syncRecoveredDraftIfNewer = useCallback(
+    (detail: { session: BrainChatSession; messages: BrainChatMessage[] }) => {
+      const sid = detail.session.id;
+      if (!sid || !detail.session.draft_flow) return;
+      if (
+        detail.session.flow_id &&
+        detail.session.flow_id !== openFlowIdRef.current
+      ) {
+        return;
+      }
+      const prevRev = lastSyncedDraftRevBySessionRef.current.get(sid) ?? 0;
+      const nextRev = detail.session.draft_rev ?? 0;
+      if (nextRev > prevRev) {
+        lastSyncedDraftRevBySessionRef.current.set(sid, nextRev);
+        onDraftUpdatedRef.current(
+          detail.session.draft_flow,
+          extractLatestDraftDiff(detail.messages),
+          {
+            mode: 'live_ai',
+            sessionUpdatedAt: detail.session.updated_at,
+            sessionTitle: detail.session.title,
+            serverDraftRev: nextRev,
+          },
+        );
+      }
+    },
+    [],
+  );
+
   const loadSessionById = useCallback(
-    async (sessionId: string) => {
+    async (
+      sessionId: string,
+      opts?: { preserveExistingPinnedRun?: boolean },
+    ) => {
       const seq = ++threadSeqRef.current;
       setLoadingThread(true);
       setStreamError(null);
@@ -850,6 +936,12 @@ export function WorkflowCopilotDrawer({
       try {
         const detail = await brainApi.getChatSession(sessionId);
         if (seq !== threadSeqRef.current) return;
+        if (
+          detail.session.flow_id &&
+          detail.session.flow_id !== openFlowIdRef.current
+        ) {
+          return;
+        }
         activeSessionIdRef.current = detail.session.id;
         setActiveSession(detail.session);
         setMessages(detail.messages);
@@ -859,6 +951,52 @@ export function WorkflowCopilotDrawer({
         }
         setSelectedModel(detail.session.model || '');
         stickToBottomRef.current = true;
+
+        const savedRev = detail.session.draft_rev ?? 0;
+        lastSyncedDraftRevBySessionRef.current.set(detail.session.id, savedRev);
+        if (detail.session.draft_flow && savedRev > 0) {
+          onDraftUpdatedRef.current(
+            detail.session.draft_flow,
+            extractLatestDraftDiff(detail.messages),
+            {
+              mode: 'session_load',
+              sessionUpdatedAt: detail.session.updated_at,
+              sessionTitle: detail.session.title,
+              serverDraftRev: savedRev,
+            },
+          );
+        } else {
+          onDismissDraftConflictRef.current?.();
+        }
+
+        const savedRunId = (detail.session.flow_run_id || '').trim();
+        if (savedRunId) {
+          if (!opts?.preserveExistingPinnedRun || !pinnedRunRef.current) {
+            if (!pinnedRunRef.current || pinnedRunRef.current.id !== savedRunId) {
+              onRestorePinnedRunRef.current?.({
+                id: savedRunId,
+                thread_id: '',
+                flow_id: detail.session.flow_id || openFlowIdRef.current,
+                flow_name: '',
+                mode: 'dry_run',
+                status: 'completed',
+                node_traces: [],
+                duration_ms: 0,
+                created_at: detail.session.created_at,
+              });
+            }
+            void brainApi
+              .getRun(savedRunId)
+              .then((runDetail) => {
+                if (activeSessionIdRef.current === detail.session.id) {
+                  onRestorePinnedRunRef.current?.(runDetail.run);
+                }
+              })
+              .catch(() => {});
+          }
+        } else if (!opts?.preserveExistingPinnedRun && pinnedRunRef.current) {
+          onRestorePinnedRunRef.current?.(null);
+        }
       } catch (err) {
         if (seq !== threadSeqRef.current) return;
         if (isNotFoundError(err)) {
@@ -891,7 +1029,7 @@ export function WorkflowCopilotDrawer({
         if (seq !== listSeqRef.current || openFlowIdRef.current !== flowId) return;
         setSessions(res.sessions);
         if (opts?.autoLoadFirst && !activeSessionIdRef.current && res.sessions.length > 0) {
-          void loadSessionById(res.sessions[0].id);
+          void loadSessionById(res.sessions[0].id, { preserveExistingPinnedRun: true });
         }
       } catch {
         // Non-fatal on list refresh
@@ -904,10 +1042,9 @@ export function WorkflowCopilotDrawer({
     [loadSessionById],
   );
 
-  // Load sessions for current flow when drawer opens
+  // Load sessions for current flow when flow opens (even before drawer opens so saved AI drafts
+  // and still-running background turns restore immediately upon returning to Circuits)
   useEffect(() => {
-    if (!open) return;
-
     const wantsFresh = startFreshNonce > lastFreshNonceRef.current;
     if (wantsFresh) {
       lastFreshNonceRef.current = startFreshNonce;
@@ -918,7 +1055,7 @@ export function WorkflowCopilotDrawer({
       return;
     }
     loadedForFlowIdRef.current = openFlow.id;
-    void refreshSessionsList({ autoLoadFirst: !wantsFresh, showSpinner: true });
+    void refreshSessionsList({ autoLoadFirst: !wantsFresh, showSpinner: open });
   }, [open, openFlow.id, startFreshNonce, resetToFreshConversation, refreshSessionsList]);
 
   // Ref-based lossless WebSocket chat_event subscription
@@ -1123,8 +1260,21 @@ export function WorkflowCopilotDrawer({
         }
 
         case 'draft_updated': {
+          if (ev.flow_id && ev.flow_id !== openFlowIdRef.current) {
+            break;
+          }
+          const nextSrvRev =
+            typeof ev.session?.draft_rev === 'number'
+              ? ev.session.draft_rev
+              : (lastSyncedDraftRevBySessionRef.current.get(curSid) ?? 0) + 1;
+          lastSyncedDraftRevBySessionRef.current.set(curSid, nextSrvRev);
           if (ev.draft_flow) {
-            onDraftUpdatedRef.current(ev.draft_flow, ev.draft_diff);
+            onDraftUpdatedRef.current(ev.draft_flow, ev.draft_diff, {
+              mode: 'live_ai',
+              sessionUpdatedAt: ev.session?.updated_at,
+              sessionTitle: ev.session?.title,
+              serverDraftRev: nextSrvRev,
+            });
           }
           if (ev.draft_diff) {
             setMessages((prev) => {
@@ -1245,6 +1395,7 @@ export function WorkflowCopilotDrawer({
                 if (detail.messages.length > 0) {
                   setMessages(detail.messages);
                 }
+                syncRecoveredDraftIfNewer(detail);
               })
               .catch(() => {});
           }
@@ -1284,7 +1435,32 @@ export function WorkflowCopilotDrawer({
     return unsubscribe;
   }, [subscribeChatEvents, pruneSessionLocally]);
 
-  // Reconnect / missed turn_complete safety net: never overwrites active streaming deltas
+  // Recover missed messages & saved drafts immediately when WebSocket reconnects
+  useEffect(() => {
+    const wasConnected = prevWsConnectedRef.current;
+    prevWsConnectedRef.current = wsConnected;
+    if (!wasConnected && wsConnected) {
+      const sid = activeSessionIdRef.current;
+      if (!sid) return;
+      void brainApi
+        .getChatSession(sid)
+        .then((detail) => {
+          if (activeSessionIdRef.current !== sid) return;
+          setActiveSession(detail.session);
+          setIsRunning(detail.session.status === 'running');
+          if (detail.session.status !== 'running') {
+            setStopping(false);
+          }
+          if (detail.messages.length > 0) {
+            setMessages(detail.messages);
+          }
+          syncRecoveredDraftIfNewer(detail);
+        })
+        .catch(() => {});
+    }
+  }, [wsConnected, syncRecoveredDraftIfNewer]);
+
+  // Reconnect / missed turn_complete & missed draft_updated safety net
   useEffect(() => {
     if (!isRunning) return;
     const timer = window.setInterval(() => {
@@ -1295,6 +1471,7 @@ export function WorkflowCopilotDrawer({
         .getChatSession(sid)
         .then((detail) => {
           if (activeSessionIdRef.current !== sid) return;
+          syncRecoveredDraftIfNewer(detail);
           if (detail.session.status !== 'running') {
             setIsRunning(false);
             setStopping(false);
@@ -1324,7 +1501,7 @@ export function WorkflowCopilotDrawer({
         });
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [isRunning, pruneSessionLocally]);
+  }, [isRunning, pruneSessionLocally, syncRecoveredDraftIfNewer]);
 
   const handleSendMessage = useCallback(
     async (overridePrompt?: string) => {
@@ -1343,7 +1520,8 @@ export function WorkflowCopilotDrawer({
 
       const cleanDraft: FlowSpec = { ...openFlow, raw_yaml: undefined };
       const harnessToUse = selectedHarness || currentHarnessMeta.id || 'claude';
-      const modelToUse = selectedModel.trim() || undefined;
+      const trimmedModel = selectedModel.trim();
+      const activeRunIdToSend = pinnedRun?.id ?? '';
 
       let sessionId = activeSessionIdRef.current;
       const wasExistingSession = Boolean(sessionId);
@@ -1353,14 +1531,18 @@ export function WorkflowCopilotDrawer({
       const createAndBindFreshSession = async (): Promise<string> => {
         const created = await brainApi.createChatSession({
           flow_id: openFlow.id,
-          flow_run_id: pinnedRun?.id || undefined,
+          flow_run_id: activeRunIdToSend || undefined,
           title: content.slice(0, 64),
           harness: harnessToUse,
-          model: modelToUse,
+          model: trimmedModel || undefined,
           draft_flow: cleanDraft,
         });
         const newId = created.session.id;
         activeSessionIdRef.current = newId;
+        lastSyncedDraftRevBySessionRef.current.set(
+          newId,
+          created.session.draft_rev ?? 0,
+        );
         setActiveSession(created.session);
         setSessions((prev) => [
           created.session,
@@ -1384,16 +1566,17 @@ export function WorkflowCopilotDrawer({
         };
 
         setMessages((prev) => [...prev, optimisticUserMsg]);
+        onTurnDispatchedRef.current?.(cleanDraft);
 
         let sent: Awaited<ReturnType<typeof brainApi.sendChatMessage>>;
         try {
           sent = await brainApi.sendChatMessage(sessionId, {
             content,
             harness: harnessToUse,
-            model: modelToUse,
+            model: trimmedModel,
             draft_flow: cleanDraft,
             draft_rev: draftRev,
-            active_run_id: pinnedRun?.id || undefined,
+            active_run_id: activeRunIdToSend,
             selected_node_id: selectedNode?.id || undefined,
           });
         } catch (sendErr) {
@@ -1405,10 +1588,10 @@ export function WorkflowCopilotDrawer({
             sent = await brainApi.sendChatMessage(sessionId, {
               content,
               harness: harnessToUse,
-              model: modelToUse,
+              model: trimmedModel,
               draft_flow: cleanDraft,
               draft_rev: draftRev,
-              active_run_id: pinnedRun?.id || undefined,
+              active_run_id: activeRunIdToSend,
               selected_node_id: selectedNode?.id || undefined,
             });
           } else {
@@ -1417,6 +1600,12 @@ export function WorkflowCopilotDrawer({
         }
 
         if (sent.session?.id) {
+          if (typeof sent.session.draft_rev === 'number') {
+            lastSyncedDraftRevBySessionRef.current.set(
+              sent.session.id,
+              sent.session.draft_rev,
+            );
+          }
           setActiveSession(sent.session);
           setSessions((prev) =>
             prev.some((s) => s.id === sent.session.id)
@@ -1579,6 +1768,19 @@ export function WorkflowCopilotDrawer({
       }
     }
     return -1;
+  }, [messages]);
+
+  const latestActiveMutationMsgIdxByTarget = useMemo(() => {
+    const map = new Map<string, number>();
+    messages.forEach((m, idx) => {
+      if (m.role === 'user' || !m.workspace_mutations) return;
+      for (const mut of m.workspace_mutations) {
+        if (!mut.reverted) {
+          map.set(`${mut.kind}:${mut.target_id}`, idx);
+        }
+      }
+    });
+    return map;
   }, [messages]);
 
   const harnessTooltip = useMemo(() => {
@@ -2084,8 +2286,17 @@ export function WorkflowCopilotDrawer({
                             : mut.action === 'deleted'
                               ? 'Removido'
                               : 'Atualizado';
+                        const latestTargetMsgIdx =
+                          latestActiveMutationMsgIdxByTarget.get(
+                            `${mut.kind}:${mut.target_id}`,
+                          );
+                        const isSupersededByNewerEdit =
+                          !mut.reverted &&
+                          latestTargetMsgIdx !== undefined &&
+                          latestTargetMsgIdx > msgIdx;
                         const canRevert =
                           !mut.reverted &&
+                          !isSupersededByNewerEdit &&
                           Boolean(msg.id) &&
                           msg.id !== '__streaming__' &&
                           !isRunning;
@@ -2133,7 +2344,9 @@ export function WorkflowCopilotDrawer({
                                 title={
                                   msg.id === '__streaming__' || isRunning
                                     ? 'Aguarde o fim do turno para reverter'
-                                    : 'Reverter alteração neste arquivo'
+                                    : isSupersededByNewerEdit
+                                      ? 'Arquivo alterado novamente em mensagem posterior — reverta a alteração mais recente primeiro'
+                                      : 'Reverter alteração neste arquivo'
                                 }
                                 onClick={() => void handleRevertMutation(msg.id, mut)}
                                 className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-line bg-surface px-2 text-[11px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-elevated hover:text-ink disabled:opacity-45 cursor-pointer"
@@ -2171,6 +2384,57 @@ export function WorkflowCopilotDrawer({
           </div>
         )}
       </div>
+
+      {/* Pending Draft Conflict / Saved Session Draft Offer Banner */}
+      {pendingDraftConflict && (
+        <div className="shrink-0 border-t border-status-attention/35 bg-status-attention-soft/55 px-3 py-2.5 text-[11.5px]">
+          <div className="flex items-start gap-2">
+            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-status-attention" />
+            <div className="min-w-0 flex-1">
+              <div className="font-semibold text-ink">
+                {pendingDraftConflict.kind === 'merge_conflict'
+                  ? 'Conflito entre edição manual e atualização da IA'
+                  : 'Rascunho salvo encontrado nesta conversa'}
+              </div>
+              <div className="mt-0.5 text-[11px] leading-snug text-ink-secondary">
+                {pendingDraftConflict.kind === 'merge_conflict'
+                  ? `O canvas foi alterado durante o turno da IA${
+                      pendingDraftConflict.conflicts &&
+                      pendingDraftConflict.conflicts.length > 0
+                        ? ` (${pendingDraftConflict.conflicts.join(', ')})`
+                        : ''
+                    }.`
+                  : 'Esta conversa possui alterações salvas que diferem do canvas atual.'}
+              </div>
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                {onAcceptDraftConflict && (
+                  <button
+                    type="button"
+                    onClick={onAcceptDraftConflict}
+                    className="inline-flex h-6 items-center gap-1 rounded-md border border-accent/45 bg-accent-soft px-2 text-[11px] font-semibold text-accent transition-colors hover:bg-accent/20 cursor-pointer"
+                  >
+                    <Sparkles className="h-3 w-3" />
+                    <span>
+                      {pendingDraftConflict.kind === 'merge_conflict'
+                        ? 'Aplicar versão da IA'
+                        : 'Restaurar rascunho'}
+                    </span>
+                  </button>
+                )}
+                {onDismissDraftConflict && (
+                  <button
+                    type="button"
+                    onClick={onDismissDraftConflict}
+                    className="inline-flex h-6 items-center rounded-md border border-line bg-surface px-2 text-[11px] font-medium text-ink-secondary transition-colors hover:border-line-strong hover:bg-elevated hover:text-ink cursor-pointer"
+                  >
+                    Manter meu canvas
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Run-aware Quick Prompts Strip (even when thread already has messages!) */}
       {messages.length > 0 && pinnedRun && !isRunning && (

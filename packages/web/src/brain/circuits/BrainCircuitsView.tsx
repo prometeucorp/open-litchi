@@ -9,6 +9,7 @@ import {
   type WheelEvent as ReactWheelEvent,
 } from 'react';
 import {
+  AlertCircle,
   ArrowDown,
   ArrowLeft,
   ArrowUp,
@@ -62,7 +63,16 @@ import type {
   SlackChannelKind,
 } from '../types';
 import { parseFlowYamlPreview, serializeFlowToYaml } from '../yaml';
-import { WorkflowCopilotDrawer } from './WorkflowCopilotDrawer';
+import {
+  flowsDifferIncludingPositions,
+  flowsMeaningfullyDiffer,
+  threeWayMergeFlows,
+} from './flowDraftMerge';
+import {
+  WorkflowCopilotDrawer,
+  type DraftUpdateMeta,
+  type PendingCanvasDraftBanner,
+} from './WorkflowCopilotDrawer';
 
 const NODE_WIDTH = 228;
 const PORT_Y_OFFSET = 44;
@@ -771,6 +781,14 @@ export function BrainCircuitsView({
   const [draftRev, setDraftRev] = useState(0);
   const [aiUndoStack, setAiUndoStack] = useState<FlowSpec[]>([]);
   const [aiNodeDiff, setAiNodeDiff] = useState<AiNodeDiffState | null>(null);
+  const [pendingDraftConflict, setPendingDraftConflict] =
+    useState<PendingCanvasDraftBanner | null>(null);
+
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+  const manualEditRevRef = useRef(0);
+  const sentBaseManualRevRef = useRef(0);
+  const sentBaseFlowRef = useRef<FlowSpec | null>(null);
 
   const [toast, setToast] = useState<{
     message: string;
@@ -931,11 +949,17 @@ export function BrainCircuitsView({
 
         if (selectedFlowId && fl.some((f) => f.id === selectedFlowId)) {
           const target = fl.find((f) => f.id === selectedFlowId)!;
+          sentBaseFlowRef.current = cloneFlowSnapshot(target);
+          manualEditRevRef.current = 0;
+          sentBaseManualRevRef.current = 0;
           setOpenFlowId(target.id);
           scheduleFit(target);
         } else if (simulateThreadId || simulateCaseId) {
           const target = fl.find((f) => f.enabled) ?? fl[0] ?? null;
           if (target) {
+            sentBaseFlowRef.current = cloneFlowSnapshot(target);
+            manualEditRevRef.current = 0;
+            sentBaseManualRevRef.current = 0;
             setOpenFlowId(target.id);
             scheduleFit(target);
           }
@@ -975,8 +999,13 @@ export function BrainCircuitsView({
     if (selectedFlowId !== openFlowId && flows.some((f) => f.id === selectedFlowId)) {
       const target = flows.find((f) => f.id === selectedFlowId)!;
       setOpenFlowId(target.id);
+      dirtyRef.current = false;
       setDirty(false);
       setDraftRev(0);
+      manualEditRevRef.current = 0;
+      sentBaseManualRevRef.current = 0;
+      sentBaseFlowRef.current = cloneFlowSnapshot(target);
+      setPendingDraftConflict(null);
       setAiUndoStack([]);
       setAiNodeDiff(null);
       setEditingNodeId(null);
@@ -1032,6 +1061,8 @@ export function BrainCircuitsView({
         }),
       );
       if (markDirty) {
+        manualEditRevRef.current += 1;
+        dirtyRef.current = true;
         setDirty(true);
         setDraftRev((r) => r + 1);
       }
@@ -1269,8 +1300,13 @@ export function BrainCircuitsView({
     setTestPopoverOpen(false);
     setCanvasViewMode('editor');
     setFlowRuns([]);
+    dirtyRef.current = false;
     setDirty(false);
     setDraftRev(0);
+    manualEditRevRef.current = 0;
+    sentBaseManualRevRef.current = 0;
+    sentBaseFlowRef.current = cloneFlowSnapshot(flow);
+    setPendingDraftConflict(null);
     setAiUndoStack([]);
     setAiNodeDiff(null);
     clearActiveRun();
@@ -1292,8 +1328,13 @@ export function BrainCircuitsView({
     setTestPopoverOpen(false);
     setCanvasViewMode('editor');
     setFlowRuns([]);
+    dirtyRef.current = false;
     setDirty(false);
     setDraftRev(0);
+    manualEditRevRef.current = 0;
+    sentBaseManualRevRef.current = 0;
+    sentBaseFlowRef.current = null;
+    setPendingDraftConflict(null);
     setAiUndoStack([]);
     setAiNodeDiff(null);
     setCopilotOpen(false);
@@ -1382,28 +1423,22 @@ export function BrainCircuitsView({
     }
   }, []);
 
-  const handleAiDraftUpdated = useCallback(
-    (incomingDraft: FlowSpec, incomingDiff?: BrainDraftDiff) => {
-      const current = openFlowRef.current;
-      if (!current) return;
-
+  const applyFlowReplacementToCanvas = useCallback(
+    (
+      current: FlowSpec,
+      targetFlow: FlowSpec,
+      incomingDiff?: BrainDraftDiff,
+      serverDraftRev?: number,
+    ) => {
       const snapshot = cloneFlowSnapshot(current);
       setAiUndoStack((prev) => [...prev, snapshot]);
+      const diffInfo = buildAiCanvasDiff(snapshot, targetFlow, incomingDiff);
 
-      const normalized = normalizeFlowSpec({
-        ...(incomingDraft as unknown as Record<string, unknown>),
-        id: current.id,
-      });
-      const nextFlow: FlowSpec =
-        incomingDraft.id && incomingDraft.id !== current.id
-          ? { ...normalized, id: current.id, raw_yaml: undefined }
-          : normalized;
-      const diffInfo = buildAiCanvasDiff(snapshot, nextFlow, incomingDiff);
-
-      openFlowRef.current = nextFlow;
-      setFlows((prev) => prev.map((f) => (f.id === current.id ? nextFlow : f)));
+      openFlowRef.current = targetFlow;
+      setFlows((prev) => prev.map((f) => (f.id === current.id ? targetFlow : f)));
+      dirtyRef.current = true;
       setDirty(true);
-      setDraftRev((r) => r + 1);
+      setDraftRev((r) => Math.max(r + 1, serverDraftRev ?? 0));
       setAiNodeDiff(diffInfo);
       clearReplayHighlights();
 
@@ -1411,20 +1446,159 @@ export function BrainCircuitsView({
         const vp = viewportRef.current;
         if (vp) {
           const rect = vp.getBoundingClientRect();
-          const hasOutOfViewNode = nextFlow.nodes.some((n) => {
+          const hasOutOfViewNode = targetFlow.nodes.some((n) => {
             if (!diffInfo.addedNodeIds.has(n.id)) return false;
             const sx = panRef.current.x + n.position.x * zoomRef.current;
             const sy = panRef.current.y + n.position.y * zoomRef.current;
             return sx < 12 || sy < 12 || sx > rect.width - 110 || sy > rect.height - 80;
           });
           if (hasOutOfViewNode) {
-            scheduleFit(nextFlow);
+            scheduleFit(targetFlow);
           }
         }
       }
     },
     [clearReplayHighlights, scheduleFit],
   );
+
+  const handleCopilotTurnDispatched = useCallback((sentDraftFlow: FlowSpec) => {
+    sentBaseFlowRef.current = cloneFlowSnapshot(sentDraftFlow);
+    sentBaseManualRevRef.current = manualEditRevRef.current;
+    setPendingDraftConflict(null);
+  }, []);
+
+  const handleAiDraftUpdated = useCallback(
+    (
+      incomingDraft: FlowSpec,
+      incomingDiff?: BrainDraftDiff,
+      meta?: DraftUpdateMeta,
+    ) => {
+      const current = openFlowRef.current;
+      if (!current) return;
+
+      const normalized = normalizeFlowSpec({
+        ...(incomingDraft as unknown as Record<string, unknown>),
+        id: current.id,
+      });
+      const nextFlow: FlowSpec = {
+        ...normalized,
+        id: current.id,
+        raw_yaml: undefined,
+        updated_at: current.updated_at,
+      };
+
+      if (meta?.mode === 'session_load') {
+        if (!flowsMeaningfullyDiffer(current, nextFlow)) {
+          if (typeof meta.serverDraftRev === 'number') {
+            setDraftRev((r) => Math.max(r, meta.serverDraftRev!));
+          }
+          sentBaseFlowRef.current = cloneFlowSnapshot(current);
+          sentBaseManualRevRef.current = manualEditRevRef.current;
+          setPendingDraftConflict(null);
+          return;
+        }
+
+        const diskTs = current.updated_at ? Date.parse(current.updated_at) : NaN;
+        const sessTs = meta.sessionUpdatedAt ? Date.parse(meta.sessionUpdatedAt) : NaN;
+        const isDiskNewerThanSession =
+          !Number.isNaN(diskTs) && !Number.isNaN(sessTs) && diskTs > sessTs + 1000;
+
+        if (!dirtyRef.current && !isDiskNewerThanSession) {
+          applyFlowReplacementToCanvas(
+            current,
+            nextFlow,
+            incomingDiff,
+            meta.serverDraftRev,
+          );
+          sentBaseFlowRef.current = cloneFlowSnapshot(nextFlow);
+          sentBaseManualRevRef.current = manualEditRevRef.current;
+          setPendingDraftConflict(null);
+          showNotice('Rascunho salvo da conversa restaurado no canvas.', 'info');
+          return;
+        }
+
+        setPendingDraftConflict({
+          kind: 'session_restore',
+          incomingFlow: nextFlow,
+          incomingDiff,
+          sessionTitle: meta.sessionTitle,
+        });
+        return;
+      }
+
+      const hasUnpushedManualEdits =
+        manualEditRevRef.current > sentBaseManualRevRef.current;
+      const baseFlow = sentBaseFlowRef.current ?? current;
+
+      if (
+        !hasUnpushedManualEdits ||
+        !flowsDifferIncludingPositions(baseFlow, current)
+      ) {
+        applyFlowReplacementToCanvas(
+          current,
+          nextFlow,
+          incomingDiff,
+          meta?.serverDraftRev,
+        );
+        sentBaseFlowRef.current = cloneFlowSnapshot(nextFlow);
+        sentBaseManualRevRef.current = manualEditRevRef.current;
+        setPendingDraftConflict(null);
+        return;
+      }
+
+      const mergeResult = threeWayMergeFlows(baseFlow, current, nextFlow);
+      if (mergeResult.status === 'clean') {
+        applyFlowReplacementToCanvas(
+          current,
+          mergeResult.merged,
+          incomingDiff,
+          meta?.serverDraftRev,
+        );
+        // Rebase sentBaseFlowRef onto the server's latest AI draft while keeping
+        // manualEditRevRef > sentBaseManualRevRef so later AI updates in the same turn
+        // still preserve the user's unpushed manual edits!
+        sentBaseFlowRef.current = cloneFlowSnapshot(nextFlow);
+        setPendingDraftConflict(null);
+        showNotice('Atualização da IA mesclada com suas edições no canvas.', 'info');
+        return;
+      }
+
+      setPendingDraftConflict({
+        kind: 'merge_conflict',
+        incomingFlow: nextFlow,
+        incomingDiff,
+        conflicts: mergeResult.conflicts,
+      });
+      showNotice(
+        'Conflito detectado entre suas edições no canvas e a atualização da IA.',
+        'info',
+      );
+    },
+    [applyFlowReplacementToCanvas, showNotice],
+  );
+
+  const handleAcceptDraftConflict = useCallback(() => {
+    const conflict = pendingDraftConflict;
+    const current = openFlowRef.current;
+    if (!conflict || !current) {
+      setPendingDraftConflict(null);
+      return;
+    }
+    applyFlowReplacementToCanvas(current, conflict.incomingFlow, conflict.incomingDiff);
+    sentBaseFlowRef.current = cloneFlowSnapshot(conflict.incomingFlow);
+    sentBaseManualRevRef.current = manualEditRevRef.current;
+    setPendingDraftConflict(null);
+    showNotice(
+      conflict.kind === 'merge_conflict'
+        ? 'Versão da IA aplicada ao canvas.'
+        : 'Rascunho salvo restaurado no canvas.',
+      'info',
+    );
+  }, [applyFlowReplacementToCanvas, pendingDraftConflict, showNotice]);
+
+  const handleDismissDraftConflict = useCallback(() => {
+    setPendingDraftConflict(null);
+  }, []);
 
   useEffect(() => {
     if (aiUndoStack.length === 0) {
@@ -1438,11 +1612,14 @@ export function BrainCircuitsView({
       const restored = prevStack[prevStack.length - 1];
       openFlowRef.current = restored;
       setFlows((list) => list.map((f) => (f.id === restored.id ? restored : f)));
+      manualEditRevRef.current += 1;
+      dirtyRef.current = true;
       setDirty(true);
       setDraftRev((r) => r + 1);
       return prevStack.slice(0, -1);
     });
     setAiNodeDiff(null);
+    setPendingDraftConflict(null);
     clearReplayHighlights();
     showNotice('Alteração da IA desfeita no canvas.', 'info');
   }, [clearReplayHighlights, showNotice]);
@@ -1490,7 +1667,11 @@ export function BrainCircuitsView({
           .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id)),
       );
       setOpenFlowId(saved.id);
+      dirtyRef.current = false;
       setDirty(false);
+      sentBaseFlowRef.current = cloneFlowSnapshot(saved);
+      sentBaseManualRevRef.current = manualEditRevRef.current;
+      setPendingDraftConflict(null);
       setAiNodeDiff(null);
       setAiUndoStack([]);
       if (rawYamlOverride !== undefined) {
@@ -1517,6 +1698,8 @@ export function BrainCircuitsView({
           : { ...parsedRaw, id: openFlow.id, raw_yaml: undefined };
       openFlowRef.current = parsed;
       setFlows((prev) => prev.map((f) => (f.id === openFlow.id ? parsed : f)));
+      manualEditRevRef.current += 1;
+      dirtyRef.current = true;
       setDirty(true);
       setDraftRev((r) => r + 1);
       setYamlModalOpen(false);
@@ -2348,6 +2531,25 @@ export function BrainCircuitsView({
               >
                 Limpar trace
               </Button>
+            )}
+
+            {!copilotOpen && pendingDraftConflict && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCopilotOpen(true);
+                  setCopilotFocusNonce((n) => n + 1);
+                }}
+                title="Revisar rascunho ou conflito pendente da IA"
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-status-attention/45 bg-status-attention-soft px-2 text-[11.5px] font-medium text-status-attention transition-colors hover:bg-status-attention-soft/80 cursor-pointer"
+              >
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {pendingDraftConflict.kind === 'merge_conflict'
+                    ? 'Conflito IA'
+                    : 'Rascunho IA'}
+                </span>
+              </button>
             )}
 
             {!copilotOpen && aiUndoStack.length > 0 && (
@@ -3410,6 +3612,7 @@ export function BrainCircuitsView({
         {/* Right-Side Docked Workflow Copilot Drawer */}
         <WorkflowCopilotDrawer
           open={copilotOpen}
+          wsConnected={wsConnected}
           openFlow={openFlow}
           draftRev={draftRev}
           selectedNode={selectedNode}
@@ -3418,7 +3621,12 @@ export function BrainCircuitsView({
           focusNonce={copilotFocusNonce}
           startFreshNonce={copilotFreshNonce}
           canUndoDraft={aiUndoStack.length > 0}
+          pendingDraftConflict={pendingDraftConflict}
           onUndoDraft={handleUndoAiDraft}
+          onAcceptDraftConflict={handleAcceptDraftConflict}
+          onDismissDraftConflict={handleDismissDraftConflict}
+          onTurnDispatched={handleCopilotTurnDispatched}
+          onRestorePinnedRun={setPinnedRun}
           onClose={() => setCopilotOpen(false)}
           onClearPinnedRun={() => setPinnedRun(null)}
           onClearSelectedNode={() => setSelectedNodeId(null)}

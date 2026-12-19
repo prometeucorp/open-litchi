@@ -313,6 +313,7 @@ export interface FlowSpec {
   nodes: NodeSpec[];
   edges: EdgeSpec[];
   raw_yaml?: string;
+  updated_at?: string;
 }
 
 export interface NodeTrace {
@@ -512,6 +513,7 @@ export interface BrainWorkspaceMutation {
   action?: 'created' | 'updated' | 'deleted' | 'reverted' | string;
   summary?: string;
   previous_content?: string;
+  result_content?: string;
   reverted?: boolean;
   agent?: AgentSpec;
   context_doc?: ContextDoc;

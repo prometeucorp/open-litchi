@@ -216,6 +216,7 @@ type FlowSpec struct {
 	Nodes       []NodeSpec `json:"nodes" yaml:"nodes"`
 	Edges       []EdgeSpec `json:"edges" yaml:"edges"`
 	RawYAML     string     `json:"raw_yaml,omitempty" yaml:"-"`
+	UpdatedAt   time.Time  `json:"updated_at,omitempty" yaml:"-"`
 }
 
 // ExtractQuestions parses and normalizes classifier questions from a node config map.

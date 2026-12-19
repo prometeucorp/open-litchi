@@ -93,6 +93,7 @@ const (
 type Event struct {
 	Kind         EventKind `json:"kind"`
 	Text         string    `json:"text,omitempty"`
+	Snapshot     bool      `json:"snapshot,omitempty"`
 	CallID       string    `json:"call_id,omitempty"`
 	ToolName     string    `json:"tool_name,omitempty"`
 	Input        any       `json:"input,omitempty"`

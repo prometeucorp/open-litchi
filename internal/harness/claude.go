@@ -734,8 +734,9 @@ func (s *claudeSession) handleResultEnvelope(raw map[string]any) {
 
 	if !sawAssistant && strings.TrimSpace(resultText) != "" {
 		s.emit(Event{
-			Kind: EventAssistantMessage,
-			Text: resultText,
+			Kind:     EventAssistantMessage,
+			Text:     resultText,
+			Snapshot: true,
 		})
 	}
 

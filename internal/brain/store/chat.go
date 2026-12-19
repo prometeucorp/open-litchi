@@ -91,6 +91,7 @@ type WorkspaceMutation struct {
 	Action          string                `json:"action"` // "created" | "updated"
 	Summary         string                `json:"summary,omitempty"`
 	PreviousContent string                `json:"previous_content,omitempty"`
+	ResultContent   *string               `json:"result_content,omitempty"`
 	Reverted        bool                  `json:"reverted,omitempty"`
 	Agent           *workspace.AgentSpec  `json:"agent,omitempty"`
 	ContextDoc      *workspace.ContextDoc `json:"context_doc,omitempty"`

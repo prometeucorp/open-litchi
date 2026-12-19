@@ -103,6 +103,8 @@ export function normalizeFlowSpec(raw: Partial<FlowSpec> & Record<string, unknow
       }))
       .filter((e) => Boolean(e.from) && Boolean(e.to)),
     raw_yaml: typeof raw.raw_yaml === 'string' ? raw.raw_yaml : undefined,
+    updated_at:
+      typeof raw.updated_at === 'string' && raw.updated_at ? raw.updated_at : undefined,
   };
 }
 
@@ -216,6 +218,8 @@ export function normalizeWorkspaceMutation(raw: unknown): BrainWorkspaceMutation
     summary: typeof parsed.summary === 'string' ? parsed.summary : undefined,
     previous_content:
       typeof parsed.previous_content === 'string' ? parsed.previous_content : undefined,
+    result_content:
+      typeof parsed.result_content === 'string' ? parsed.result_content : undefined,
     reverted: typeof parsed.reverted === 'boolean' ? parsed.reverted : undefined,
     agent: isRecord(parsed.agent) ? (parsed.agent as unknown as AgentSpec) : undefined,
     context_doc: isRecord(parsed.context_doc)

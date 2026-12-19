@@ -23,6 +23,9 @@ import (
 // ErrSessionBusy indicates a ChatSession already has an in-flight assistant turn.
 var ErrSessionBusy = errors.New("chat session already has an active turn")
 
+// ErrMutationConflict indicates a workspace file was modified or reverted after the recorded edit.
+var ErrMutationConflict = errors.New("workspace file was modified after this mutation")
+
 // StreamSimulation carries the dry-run payload broadcast on "simulation_completed" events.
 type StreamSimulation struct {
 	Run             *brainstore.FlowRun     `json:"run"`
@@ -63,7 +66,7 @@ type SendMessageRequest struct {
 	Model          *string             `json:"model"`
 	DraftFlow      *workspace.FlowSpec `json:"draft_flow"`
 	DraftRev       *int                `json:"draft_rev"`
-	ActiveRunID    string              `json:"active_run_id"`
+	ActiveRunID    *string             `json:"active_run_id"`
 	SelectedNodeID string              `json:"selected_node_id"`
 }
 
@@ -127,6 +130,7 @@ type activeTurnState struct {
 	mu               sync.Mutex
 	msg              brainstore.ChatMessage
 	stepStreamedText string
+	stepHadDelta     bool
 	turnErrText      string
 	stopped          bool
 	cancel           context.CancelFunc
@@ -400,8 +404,9 @@ func (m *Manager) StopSession(ctx context.Context, sessionID string) (*brainstor
 	return refreshed, nil
 }
 
-// RevertMutation restores previous_content (or deletes newly created files when previous_content
-// was empty) for an agent or context doc mutated by message_id in sessionID.
+// RevertMutation restores previous_content (or deletes newly created files when action is
+// MutationActionCreated) for an agent or context doc mutated by message_id in sessionID,
+// rejecting conflicts when the file changed after the recorded mutation.
 func (m *Manager) RevertMutation(ctx context.Context, sessionID string, req RevertMutationRequest) error {
 	sess, err := m.store.GetChatSession(ctx, sessionID)
 	if err != nil {
@@ -438,9 +443,35 @@ func (m *Manager) RevertMutation(ctx context.Context, sessionID string, req Reve
 	}
 
 	mut := msg.WorkspaceMutations[mutIdx]
+	if mut.Reverted {
+		return fmt.Errorf("%w: mutation (%s, %s) on message %s was already reverted", ErrMutationConflict, kind, targetID, msgID)
+	}
+
 	switch kind {
 	case brainstore.MutationKindAgent:
-		if mut.PreviousContent == "" || mut.Action == brainstore.MutationActionCreated {
+		var expectedYAML string
+		hasExpected := false
+		if mut.ResultContent != nil {
+			expectedYAML = *mut.ResultContent
+			hasExpected = true
+		} else if mut.Agent != nil && mut.Agent.RawYAML != "" {
+			expectedYAML = mut.Agent.RawYAML
+			hasExpected = true
+		}
+		if hasExpected {
+			currAgent, gErr := m.workspace.GetAgent(targetID)
+			if errors.Is(gErr, workspace.ErrNotFound) {
+				return fmt.Errorf("%w: agent %q was deleted after this edit", ErrMutationConflict, targetID)
+			}
+			if gErr != nil {
+				return gErr
+			}
+			if currAgent.RawYAML != expectedYAML {
+				return fmt.Errorf("%w: agent %q was modified after this edit", ErrMutationConflict, targetID)
+			}
+		}
+
+		if mut.Action == brainstore.MutationActionCreated {
 			if dErr := m.workspace.DeleteAgent(targetID); dErr != nil && !errors.Is(dErr, workspace.ErrNotFound) {
 				return dErr
 			}
@@ -451,7 +482,29 @@ func (m *Manager) RevertMutation(ctx context.Context, sessionID string, req Reve
 		}
 
 	case brainstore.MutationKindContext:
-		if mut.PreviousContent == "" || mut.Action == brainstore.MutationActionCreated {
+		var expectedDoc string
+		hasExpected := false
+		if mut.ResultContent != nil {
+			expectedDoc = *mut.ResultContent
+			hasExpected = true
+		} else if mut.ContextDoc != nil {
+			expectedDoc = mut.ContextDoc.Content
+			hasExpected = true
+		}
+		if hasExpected {
+			currDoc, gErr := m.workspace.GetContextDoc(targetID)
+			if errors.Is(gErr, workspace.ErrNotFound) {
+				return fmt.Errorf("%w: context doc %q was deleted after this edit", ErrMutationConflict, targetID)
+			}
+			if gErr != nil {
+				return gErr
+			}
+			if currDoc.Content != expectedDoc {
+				return fmt.Errorf("%w: context doc %q was modified after this edit", ErrMutationConflict, targetID)
+			}
+		}
+
+		if mut.Action == brainstore.MutationActionCreated {
 			if dErr := m.workspace.DeleteContextDoc(targetID); dErr != nil && !errors.Is(dErr, workspace.ErrNotFound) {
 				return dErr
 			}
@@ -516,7 +569,11 @@ func (m *Manager) SendMessage(
 	}
 
 	rt.mu.Lock()
-	if activeRun := strings.TrimSpace(req.ActiveRunID); activeRun != "" {
+	if req.ActiveRunID != nil {
+		activeRun := strings.TrimSpace(*req.ActiveRunID)
+		if activeRun != rt.activeRunID || activeRun != sess.FlowRunID {
+			rt.lastInspectedThreadID = ""
+		}
 		rt.activeRunID = activeRun
 		sess.FlowRunID = activeRun
 	} else if rt.activeRunID == "" && sess.FlowRunID != "" {
@@ -547,7 +604,7 @@ func (m *Manager) SendMessage(
 					ToolWorkflowGetContext,
 				)
 			}
-		} else if req.DraftRev != nil && *req.DraftRev >= 0 {
+		} else if req.DraftRev != nil && *req.DraftRev > sess.DraftRev {
 			sess.DraftRev = *req.DraftRev
 		}
 		sess.DraftFlow = &normIncoming
@@ -841,6 +898,7 @@ func (m *Manager) handleLiveSessionEvent(rt *sessionRuntime, sessionID string, e
 		turn.mu.Lock()
 		turn.msg.Content += ev.Text
 		turn.stepStreamedText += ev.Text
+		turn.stepHadDelta = true
 		msgID := turn.msg.ID
 		turn.mu.Unlock()
 
@@ -861,14 +919,46 @@ func (m *Manager) handleLiveSessionEvent(rt *sessionRuntime, sessionID string, e
 		turn.mu.Lock()
 		msgID = turn.msg.ID
 		switch {
-		case turn.stepStreamedText == "":
-			delta = ev.Text
+		case ev.Snapshot:
+			// Complete turn/step snapshot: only emit unstreamed suffix (never overwrite or duplicate).
+			switch {
+			case turn.msg.Content == "":
+				delta = ev.Text
+				turn.msg.Content = ev.Text
+				turn.stepStreamedText = ev.Text
+			case strings.HasPrefix(ev.Text, turn.msg.Content) && len(ev.Text) > len(turn.msg.Content):
+				delta = ev.Text[len(turn.msg.Content):]
+				turn.msg.Content = ev.Text
+				turn.stepStreamedText = ev.Text
+			case turn.stepStreamedText != "" &&
+				strings.HasPrefix(ev.Text, turn.stepStreamedText) &&
+				len(ev.Text) > len(turn.stepStreamedText):
+				delta = ev.Text[len(turn.stepStreamedText):]
+				turn.msg.Content += delta
+				turn.stepStreamedText = ev.Text
+			}
+
+		case turn.stepHadDelta && strings.HasPrefix(ev.Text, turn.stepStreamedText):
+			// Completion frame matching deltas just streamed in the current step.
+			if len(ev.Text) > len(turn.stepStreamedText) {
+				delta = ev.Text[len(turn.stepStreamedText):]
+				turn.msg.Content += delta
+			}
+			turn.stepStreamedText = ""
+			turn.stepHadDelta = false
+
+		default:
+			// Separate discrete message or content block (e.g., Anthropic multi-block responses).
+			if turn.msg.Content != "" &&
+				!strings.HasSuffix(turn.msg.Content, "\n") &&
+				!strings.HasPrefix(ev.Text, "\n") {
+				delta = "\n\n" + ev.Text
+			} else {
+				delta = ev.Text
+			}
 			turn.msg.Content += delta
-			turn.stepStreamedText = ev.Text
-		case strings.HasPrefix(ev.Text, turn.stepStreamedText) && len(ev.Text) > len(turn.stepStreamedText):
-			delta = ev.Text[len(turn.stepStreamedText):]
-			turn.msg.Content += delta
-			turn.stepStreamedText = ev.Text
+			turn.stepStreamedText = ""
+			turn.stepHadDelta = false
 		}
 		turn.mu.Unlock()
 
@@ -920,6 +1010,7 @@ func (m *Manager) handleLiveSessionEvent(rt *sessionRuntime, sessionID string, e
 
 		turn.mu.Lock()
 		turn.stepStreamedText = ""
+		turn.stepHadDelta = false
 		msgID := turn.msg.ID
 		replaced := false
 		for i := range turn.msg.ToolCalls {
@@ -1392,9 +1483,7 @@ func (m *Manager) toolInspectRun(
 
 	rt.mu.Lock()
 	rt.activeRunID = run.ID
-	if strings.TrimSpace(run.ThreadID) != "" {
-		rt.lastInspectedThreadID = strings.TrimSpace(run.ThreadID)
-	}
+	rt.lastInspectedThreadID = strings.TrimSpace(run.ThreadID)
 	rt.mu.Unlock()
 
 	var thread *brainstore.IncomingThread
@@ -1704,6 +1793,7 @@ func (m *Manager) toolSimulate(
 	rt.mu.Lock()
 	if res.Run != nil {
 		rt.activeRunID = res.Run.ID
+		rt.lastInspectedThreadID = strings.TrimSpace(res.Run.ThreadID)
 	}
 	if rt.activeTurn != nil {
 		rt.activeTurn.mu.Lock()
@@ -1841,12 +1931,14 @@ func (m *Manager) toolUpsertAgent(
 	if action == brainstore.MutationActionUpdated {
 		actionLabel = "atualizado"
 	}
+	resAgentYAML := saved.RawYAML
 	mut := brainstore.WorkspaceMutation{
 		Kind:            brainstore.MutationKindAgent,
 		TargetID:        saved.ID,
 		Action:          action,
 		Summary:         fmt.Sprintf("Agente %s %s", saved.ID, actionLabel),
 		PreviousContent: prevContent,
+		ResultContent:   &resAgentYAML,
 		Agent:           saved,
 	}
 
@@ -1899,9 +1991,26 @@ func (m *Manager) toolUpsertContextDoc(
 		}, true, nil
 	}
 
-	content := stringArg(args, "content")
-	if content == "" && mode == "append_bullet" {
-		content = stringArg(args, "bullet")
+	rawContent, hasContent := args["content"]
+	var content string
+	if hasContent {
+		strContent, ok := rawContent.(string)
+		if !ok {
+			return map[string]any{"error": "'content' must be a string"}, true, nil
+		}
+		content = strContent
+	} else if mode == "append_bullet" {
+		if rawBullet, hasBullet := args["bullet"]; hasBullet {
+			strBullet, ok := rawBullet.(string)
+			if !ok {
+				return map[string]any{"error": "'bullet' must be a string"}, true, nil
+			}
+			content = strBullet
+			hasContent = true
+		}
+	}
+	if !hasContent {
+		return map[string]any{"error": "'content' is required and must be a string"}, true, nil
 	}
 	if mode == "append_bullet" && strings.TrimSpace(content) == "" {
 		return map[string]any{"error": "'content' is required for append_bullet mode"}, true, nil
@@ -1935,12 +2044,14 @@ func (m *Manager) toolUpsertContextDoc(
 	if action == brainstore.MutationActionUpdated {
 		actionLabel = "atualizado"
 	}
+	resDocContent := saved.Content
 	mut := brainstore.WorkspaceMutation{
 		Kind:            brainstore.MutationKindContext,
 		TargetID:        saved.Filename,
 		Action:          action,
 		Summary:         fmt.Sprintf("Contexto %s %s", saved.Filename, actionLabel),
 		PreviousContent: prevContent,
+		ResultContent:   &resDocContent,
 		ContextDoc:      saved,
 	}
 

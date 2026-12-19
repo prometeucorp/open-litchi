@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 var (
@@ -646,6 +647,11 @@ func (m *Manager) PutFlow(spec FlowSpec) (*FlowSpec, error) {
 		return nil, err
 	}
 	spec.RawYAML = yamlText
+	if info, sErr := os.Stat(target); sErr == nil {
+		spec.UpdatedAt = info.ModTime().UTC()
+	} else {
+		spec.UpdatedAt = time.Now().UTC()
+	}
 	return &spec, nil
 }
 
@@ -694,6 +700,11 @@ func (m *Manager) PutFlowYAML(id, rawYAML string) (*FlowSpec, error) {
 		return nil, err
 	}
 	spec.RawYAML = yamlToWrite
+	if info, sErr := os.Stat(target); sErr == nil {
+		spec.UpdatedAt = info.ModTime().UTC()
+	} else {
+		spec.UpdatedAt = time.Now().UTC()
+	}
 	return spec, nil
 }
 
@@ -734,6 +745,10 @@ func (m *Manager) DeleteFlow(id string) error {
 }
 
 func readFlowFromPath(path, fallbackID string) (*FlowSpec, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -744,6 +759,7 @@ func readFlowFromPath(path, fallbackID string) (*FlowSpec, error) {
 		return nil, err
 	}
 	spec.RawYAML = ensureTrailingNewline(raw)
+	spec.UpdatedAt = info.ModTime().UTC()
 	return spec, nil
 }
 

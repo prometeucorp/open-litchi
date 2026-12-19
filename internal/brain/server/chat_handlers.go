@@ -172,7 +172,7 @@ func (m *Module) handleRevertChatMutation(w http.ResponseWriter, r *http.Request
 
 func writeChatError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, chat.ErrSessionBusy):
+	case errors.Is(err, chat.ErrSessionBusy) || errors.Is(err, chat.ErrMutationConflict):
 		hub.WriteJSONError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, workspace.ErrNotFound) || errors.Is(err, l1store.ErrNotFound):
 		hub.WriteJSONError(w, http.StatusNotFound, err.Error())

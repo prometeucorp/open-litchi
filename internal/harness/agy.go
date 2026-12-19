@@ -878,8 +878,9 @@ func (s *agySession) handleResultEvent(raw map[string]any) {
 		respText := firstNonEmpty(stringField(resMap, "response"), stringField(raw, "response"))
 		if strings.TrimSpace(respText) != "" {
 			s.emit(Event{
-				Kind: EventAssistantMessage,
-				Text: respText,
+				Kind:     EventAssistantMessage,
+				Text:     respText,
+				Snapshot: true,
 			})
 		}
 	}

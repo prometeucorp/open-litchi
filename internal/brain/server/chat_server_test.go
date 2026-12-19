@@ -1356,3 +1356,469 @@ func TestBrainWorkflowCopilotFallbackProviderStructuredFlowTestInputAndErrorReco
 	}
 }
 
+func TestBrainChatRevertConflictsRequiredContentEmptyDocsModelRunResetAndMultiBlockMessages(t *testing.T) {
+	tmpDir := t.TempDir()
+	brainDir := tmpDir + "/brain-copilot-regressions"
+
+	st, err := l1store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open memory store: %v", err)
+	}
+	defer st.Close()
+
+	h := hub.New(hub.Config{
+		Store:             st,
+		DataDir:           tmpDir,
+		BrainEnabled:      true,
+		IdleSweepInterval: -1,
+	})
+	defer h.Close()
+
+	provider := &scriptedChatProvider{}
+	bridge := &fakeServerWorkspaceBridge{}
+	fakeSlackBin := writeFakeSlackCLI(t, tmpDir)
+	slackCli := brainslack.NewClient()
+	slackCli.BinaryPath = fakeSlackBin
+
+	mod, err := brainserver.Attach(h, brainserver.Config{
+		BrainDir:        brainDir,
+		WorkspaceBridge: bridge,
+		SlackClient:     slackCli,
+		AgentRunner:     &agents.Runner{DisableHostPath: true},
+		ChatProvider:    provider,
+	})
+	if err != nil {
+		t.Fatalf("attach brain server: %v", err)
+	}
+
+	httpSrv := httptest.NewServer(h.Handler())
+	defer httpSrv.Close()
+
+	serveJSON := func(method, path string, reqBody any, wantStatus int, dst any) {
+		t.Helper()
+		var body *bytes.Reader
+		if reqBody != nil {
+			b, mErr := json.Marshal(reqBody)
+			if mErr != nil {
+				t.Fatalf("marshal %s %s: %v", method, path, mErr)
+			}
+			body = bytes.NewReader(b)
+		} else {
+			body = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, body)
+		if reqBody != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		h.Handler().ServeHTTP(rec, req)
+		if rec.Code != wantStatus {
+			t.Fatalf("%s %s status=%d, want %d; body=%s", method, path, rec.Code, wantStatus, rec.Body.String())
+		}
+		if dst != nil {
+			if err := json.Unmarshal(rec.Body.Bytes(), dst); err != nil {
+				t.Fatalf("decode %s %s (%s): %v", method, path, rec.Body.String(), err)
+			}
+		}
+	}
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// Seed two distinct Slack threads + historical runs so we can verify active_run_id
+	// switching and clearing resets lastInspectedThreadID!
+	th1Res, err := mod.Store().UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:        "acme",
+		WorkspaceID:    "T_ACME",
+		WorkspaceName:  "Acme Eng",
+		ChannelID:      "C_INC",
+		ChannelName:    "incidents",
+		ChannelKind:    "public_channel",
+		ThreadTS:       "1734600001.000100",
+		IsActualThread: true,
+		CaptureReason:  "followed_channel",
+		MentionsSelf:   true,
+		Messages: []brainstore.ThreadMessage{{
+			MessageTS:    "1734600001.000100",
+			ThreadTS:     "1734600001.000100",
+			AuthorID:     "U_1",
+			AuthorName:   "Alice",
+			RawText:      "Thread 1 incident payload",
+			RenderedText: "Thread 1 incident payload",
+			Source:       "sync",
+			MessageTime:  now,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("UpsertThreadWithMessages th1: %v", err)
+	}
+	th2Res, err := mod.Store().UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Profile:        "acme",
+		WorkspaceID:    "T_ACME",
+		WorkspaceName:  "Acme Eng",
+		ChannelID:      "C_INC",
+		ChannelName:    "incidents",
+		ChannelKind:    "public_channel",
+		ThreadTS:       "1734600002.000200",
+		IsActualThread: true,
+		CaptureReason:  "followed_channel",
+		MentionsSelf:   true,
+		Messages: []brainstore.ThreadMessage{{
+			MessageTS:    "1734600002.000200",
+			ThreadTS:     "1734600002.000200",
+			AuthorID:     "U_2",
+			AuthorName:   "Bob",
+			RawText:      "Thread 2 release question",
+			RenderedText: "Thread 2 release question",
+			Source:       "sync",
+			MessageTime:  now,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("UpsertThreadWithMessages th2: %v", err)
+	}
+
+	run1, err := mod.Store().InsertFlowRun(ctx, brainstore.FlowRun{
+		ThreadID:  th1Res.Thread.ID,
+		MessageTS: "1734600001.000100",
+		FlowID:    "90-default-triage",
+		FlowName:  "Default Triage",
+		Mode:      brainstore.FlowRunModeLive,
+		Status:    "completed",
+	})
+	if err != nil {
+		t.Fatalf("InsertFlowRun run1: %v", err)
+	}
+	run2, err := mod.Store().InsertFlowRun(ctx, brainstore.FlowRun{
+		ThreadID:  th2Res.Thread.ID,
+		MessageTS: "1734600002.000200",
+		FlowID:    "90-default-triage",
+		FlowName:  "Default Triage",
+		Mode:      brainstore.FlowRunModeLive,
+		Status:    "completed",
+	})
+	if err != nil {
+		t.Fatalf("InsertFlowRun run2: %v", err)
+	}
+
+	// Seed an existing EMPTY context document on disk (`empty_notes.md`).
+	if _, err := mod.Workspace().PutContextDoc("empty_notes.md", ""); err != nil {
+		t.Fatalf("PutContextDoc empty_notes.md: %v", err)
+	}
+	origIdentity, err := mod.Workspace().GetContextDoc("identity.md")
+	if err != nil {
+		t.Fatalf("GetContextDoc identity.md: %v", err)
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(httpSrv.URL, "http") + "/ws/v1/brain/events"
+	wsCtx, wsCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer wsCancel()
+	wsConn, _, err := websocket.Dial(wsCtx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("websocket.Dial: %v", err)
+	}
+	defer wsConn.Close(websocket.StatusNormalClosure, "done")
+
+	eventsCh := make(chan brainserver.BrainStreamEnvelope, 128)
+	go func() {
+		for {
+			_, data, rErr := wsConn.Read(wsCtx)
+			if rErr != nil {
+				return
+			}
+			var env brainserver.BrainStreamEnvelope
+			if json.Unmarshal(data, &env) == nil {
+				eventsCh <- env
+			}
+		}
+	}()
+
+	waitForTurnComplete := func(sessionID string) (*brainstore.ChatMessage, string) {
+		t.Helper()
+		var streamed strings.Builder
+		deadline := time.After(8 * time.Second)
+		for {
+			select {
+			case env := <-eventsCh:
+				if env.Kind != "chat_event" || env.ChatEvent == nil || env.ChatEvent.SessionID != sessionID {
+					continue
+				}
+				switch env.ChatEvent.Type {
+				case "assistant_delta":
+					streamed.WriteString(env.ChatEvent.Delta)
+				case "error":
+					t.Fatalf("unexpected chat_event error: %s", env.ChatEvent.Error)
+				case "turn_complete":
+					return env.ChatEvent.Message, streamed.String()
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for turn_complete on %s", sessionID)
+			}
+		}
+	}
+
+	var created struct {
+		Session brainstore.ChatSession `json:"session"`
+	}
+	serveJSON(http.MethodPost, "/api/v1/brain/chat/sessions", map[string]any{
+		"flow_id":     "90-default-triage",
+		"flow_run_id": run1.ID,
+		"harness":     chat.HarnessClaude,
+		"model":       "claude-opus-4-5",
+	}, http.StatusCreated, &created)
+
+	// Turn 1:
+	// - Verify missing/non-string `content` on workflow_upsert_context_doc returns tool error without erasing identity.md
+	// - Create `shared_doc.md`, update empty `empty_notes.md`, inspect `run1` (caching th1)
+	// - Emit multiple discrete EventAssistantMessage blocks (including same-prefix block 2!)
+	provider.onTurn = func(_ context.Context, sess *scriptedHarnessSession, _ string) error {
+		var mcpURL string
+		for _, srv := range sess.cfg.MCPServers {
+			if srv.Name == chat.MCPServerName {
+				mcpURL = srv.HTTPURL
+			}
+		}
+
+		// Missing content must be rejected without touching identity.md.
+		errTxt1, isErr1 := mcpCallToolOverHTTP(t, mcpURL, chat.ToolWorkflowUpsertContextDoc, map[string]any{
+			"filename": "identity.md",
+		})
+		if !isErr1 || !strings.Contains(errTxt1, "content") {
+			return fmt.Errorf("expected missing content to fail, got isErr=%v text=%s", isErr1, errTxt1)
+		}
+		// Non-string content must also be rejected.
+		errTxt2, isErr2 := mcpCallToolOverHTTP(t, mcpURL, chat.ToolWorkflowUpsertContextDoc, map[string]any{
+			"filename": "identity.md",
+			"content":  12345,
+		})
+		if !isErr2 || !strings.Contains(errTxt2, "string") {
+			return fmt.Errorf("expected non-string content to fail, got isErr=%v text=%s", isErr2, errTxt2)
+		}
+
+		// Inspect run1 -> caches th1 in lastInspectedThreadID.
+		if txt, isErr := mcpCallToolOverHTTP(t, mcpURL, chat.ToolWorkflowInspectRun, map[string]any{}); isErr {
+			return fmt.Errorf("inspect run1 failed: %s", txt)
+		}
+
+		// Create shared_doc.md (v1).
+		if txt, isErr := mcpCallToolOverHTTP(t, mcpURL, chat.ToolWorkflowUpsertContextDoc, map[string]any{
+			"filename": "shared_doc.md",
+			"content":  "# Shared v1\nCreated in turn 1.\n",
+		}); isErr {
+			return fmt.Errorf("create shared_doc.md failed: %s", txt)
+		}
+
+		// Update pre-existing empty_notes.md.
+		if txt, isErr := mcpCallToolOverHTTP(t, mcpURL, chat.ToolWorkflowUpsertContextDoc, map[string]any{
+			"filename": "empty_notes.md",
+			"content":  "Filled during turn 1",
+		}); isErr {
+			return fmt.Errorf("update empty_notes.md failed: %s", txt)
+		}
+
+		// Emit three separate EventAssistantMessage blocks (including block 2 sharing prefix with block 1)
+		// plus a Snapshot=true duplicate at the end to verify multi-block preservation + snapshot dedup!
+		sess.cfg.OnEvent(chat.Event{Kind: chat.EventAssistantMessage, Text: "Bloco 1 concluído."})
+		sess.cfg.OnEvent(chat.Event{Kind: chat.EventAssistantMessage, Text: "Bloco 1 concluído. Agora segue o bloco 2."})
+		sess.cfg.OnEvent(chat.Event{Kind: chat.EventAssistantMessage, Text: "Bloco 3 final."})
+		expectedFull := "Bloco 1 concluído.\n\nBloco 1 concluído. Agora segue o bloco 2.\n\nBloco 3 final."
+		sess.cfg.OnEvent(chat.Event{Kind: chat.EventAssistantMessage, Text: expectedFull, Snapshot: true})
+		sess.cfg.OnEvent(chat.Event{Kind: chat.EventTurnComplete, SessionRef: sess.extID, StopReason: "end_turn"})
+		return nil
+	}
+
+	serveJSON(http.MethodPost, "/api/v1/brain/chat/sessions/"+created.Session.ID+"/messages", map[string]any{
+		"content":       "Execute turn 1 checks",
+		"harness":       chat.HarnessClaude,
+		"active_run_id": run1.ID,
+	}, http.StatusAccepted, nil)
+
+	turn1Msg, turn1Streamed := waitForTurnComplete(created.Session.ID)
+	wantMultiBlock := "Bloco 1 concluído.\n\nBloco 1 concluído. Agora segue o bloco 2.\n\nBloco 3 final."
+	if turn1Msg == nil || turn1Msg.Content != wantMultiBlock || turn1Streamed != wantMultiBlock {
+		t.Fatalf("multi-block EventAssistantMessage mismatch:\npersisted=%q\nstreamed =%q\nwant     =%q",
+			turn1Msg.Content, turn1Streamed, wantMultiBlock)
+	}
+
+	// Verify identity.md was untouched on disk!
+	afterIdentity, err := mod.Workspace().GetContextDoc("identity.md")
+	if err != nil || afterIdentity.Content != origIdentity.Content {
+		t.Fatalf("identity.md should be untouched after incomplete tool calls; err=%v got=%q", err, afterIdentity.Content)
+	}
+
+	// Reverting update to existing empty_notes.md MUST restore it as an empty file (NOT delete it!).
+	serveJSON(http.MethodPost, "/api/v1/brain/chat/sessions/"+created.Session.ID+"/revert-mutation", map[string]any{
+		"message_id": turn1Msg.ID,
+		"kind":       "context",
+		"target_id":  "empty_notes.md",
+	}, http.StatusOK, nil)
+	restoredEmpty, err := mod.Workspace().GetContextDoc("empty_notes.md")
+	if err != nil {
+		t.Fatalf("expected empty_notes.md to still exist after revert, got err=%v", err)
+	}
+	if restoredEmpty.Content != "" {
+		t.Fatalf("expected empty_notes.md content restored to empty string, got %q", restoredEmpty.Content)
+	}
+
+	// Turn 2:
+	// - Select default model (`"model": ""`) -> must clear saved model on same harness!
+	// - Switch `active_run_id` to `run2.ID` -> must reset cached `th1` so `workflow_simulate` runs on `th2`!
+	// - Update `shared_doc.md` to v2 (creating a newer mutation on `shared_doc.md`).
+	var simThreadInTurn2 string
+	var modelInTurn2 string
+	provider.onTurn = func(_ context.Context, sess *scriptedHarnessSession, _ string) error {
+		modelInTurn2 = sess.cfg.Model
+		var mcpURL string
+		for _, srv := range sess.cfg.MCPServers {
+			if srv.Name == chat.MCPServerName {
+				mcpURL = srv.HTTPURL
+			}
+		}
+
+		// Simulate WITHOUT calling workflow_inspect_run first: must simulate on run2's thread (th2), NOT stale th1!
+		simTxt, isErr := mcpCallToolOverHTTP(t, mcpURL, chat.ToolWorkflowSimulate, map[string]any{})
+		if isErr {
+			return fmt.Errorf("simulate on run2 failed: %s", simTxt)
+		}
+		var simPayload struct {
+			Run brainstore.FlowRun `json:"run"`
+		}
+		if err := json.Unmarshal([]byte(simTxt), &simPayload); err != nil {
+			return err
+		}
+		simThreadInTurn2 = simPayload.Run.ThreadID
+
+		// Update shared_doc.md to v2.
+		if txt, uErr := mcpCallToolOverHTTP(t, mcpURL, chat.ToolWorkflowUpsertContextDoc, map[string]any{
+			"filename": "shared_doc.md",
+			"content":  "# Shared v2\nUpdated in turn 2.\n",
+		}); uErr {
+			return fmt.Errorf("update shared_doc.md v2 failed: %s", txt)
+		}
+
+		sess.cfg.OnEvent(chat.Event{Kind: chat.EventAssistantDelta, Text: "Turn 2 ok"})
+		sess.cfg.OnEvent(chat.Event{Kind: chat.EventTurnComplete, SessionRef: sess.extID, StopReason: "end_turn"})
+		return nil
+	}
+
+	var send2Resp struct {
+		Session brainstore.ChatSession `json:"session"`
+	}
+	serveJSON(http.MethodPost, "/api/v1/brain/chat/sessions/"+created.Session.ID+"/messages", map[string]any{
+		"content":       "Switch to default model and run2",
+		"harness":       chat.HarnessClaude,
+		"model":         "",
+		"active_run_id": run2.ID,
+	}, http.StatusAccepted, &send2Resp)
+
+	if send2Resp.Session.Model != "" {
+		t.Fatalf("expected model=\"\" to clear saved session model, got %q", send2Resp.Session.Model)
+	}
+	if send2Resp.Session.FlowRunID != run2.ID {
+		t.Fatalf("expected session FlowRunID=%q, got %q", run2.ID, send2Resp.Session.FlowRunID)
+	}
+
+	turn2Msg, _ := waitForTurnComplete(created.Session.ID)
+	if modelInTurn2 != "" {
+		t.Fatalf("expected live session in turn 2 to run with cleared default model \"\", got %q", modelInTurn2)
+	}
+	if simThreadInTurn2 != th2Res.Thread.ID {
+		t.Fatalf("expected simulate after switching active_run_id to use th2 (%q), got %q (th1=%q)",
+			th2Res.Thread.ID, simThreadInTurn2, th1Res.Thread.ID)
+	}
+
+	// Attempting to revert Turn 1's older creation of shared_doc.md while v2 is on disk MUST return 409 Conflict
+	// and preserve v2 on disk!
+	serveJSON(http.MethodPost, "/api/v1/brain/chat/sessions/"+created.Session.ID+"/revert-mutation", map[string]any{
+		"message_id": turn1Msg.ID,
+		"kind":       "context",
+		"target_id":  "shared_doc.md",
+	}, http.StatusConflict, nil)
+
+	stillV2, err := mod.Workspace().GetContextDoc("shared_doc.md")
+	if err != nil || !strings.Contains(stillV2.Content, "Shared v2") {
+		t.Fatalf("expected shared_doc.md v2 preserved after conflicting old revert; err=%v content=%q", err, stillV2.Content)
+	}
+
+	// Reverting Turn 2's latest mutation first restores v1, and then reverting Turn 1's creation cleanly deletes it!
+	serveJSON(http.MethodPost, "/api/v1/brain/chat/sessions/"+created.Session.ID+"/revert-mutation", map[string]any{
+		"message_id": turn2Msg.ID,
+		"kind":       "context",
+		"target_id":  "shared_doc.md",
+	}, http.StatusOK, nil)
+	backToV1, err := mod.Workspace().GetContextDoc("shared_doc.md")
+	if err != nil || !strings.Contains(backToV1.Content, "Shared v1") {
+		t.Fatalf("expected shared_doc.md restored to v1 after reverting turn 2; err=%v content=%q", err, backToV1.Content)
+	}
+
+	serveJSON(http.MethodPost, "/api/v1/brain/chat/sessions/"+created.Session.ID+"/revert-mutation", map[string]any{
+		"message_id": turn1Msg.ID,
+		"kind":       "context",
+		"target_id":  "shared_doc.md",
+	}, http.StatusOK, nil)
+	if _, err := mod.Workspace().GetContextDoc("shared_doc.md"); !errors.Is(err, workspace.ErrNotFound) {
+		t.Fatalf("expected shared_doc.md deleted after reverting turn 1 creation in reverse order, got err=%v", err)
+	}
+
+	// Turn 3: Removing pinned run chip (`"active_run_id": ""`) must clear FlowRunID & active_run_id on server,
+	// and explicitly clearing a context doc via `"content": ""` in replace mode must still succeed!
+	var activeRunInTurn3 string
+	provider.onTurn = func(_ context.Context, sess *scriptedHarnessSession, _ string) error {
+		var mcpURL string
+		for _, srv := range sess.cfg.MCPServers {
+			if srv.Name == chat.MCPServerName {
+				mcpURL = srv.HTTPURL
+			}
+		}
+		ctxTxt, isErr := mcpCallToolOverHTTP(t, mcpURL, chat.ToolWorkflowGetContext, map[string]any{})
+		if isErr {
+			return fmt.Errorf("get_context failed: %s", ctxTxt)
+		}
+		var ctxPayload struct {
+			ActiveRunID string `json:"active_run_id"`
+		}
+		if err := json.Unmarshal([]byte(ctxTxt), &ctxPayload); err != nil {
+			return err
+		}
+		activeRunInTurn3 = ctxPayload.ActiveRunID
+
+		// Explicit empty string in replace mode intentionally clears the file.
+		if _, err := mod.Workspace().PutContextDoc("clearable.md", "Non-empty before clear"); err != nil {
+			return err
+		}
+		if txt, cErr := mcpCallToolOverHTTP(t, mcpURL, chat.ToolWorkflowUpsertContextDoc, map[string]any{
+			"filename": "clearable.md",
+			"mode":     "replace",
+			"content":  "",
+		}); cErr {
+			return fmt.Errorf("explicit empty content replace failed: %s", txt)
+		}
+
+		sess.cfg.OnEvent(chat.Event{Kind: chat.EventAssistantDelta, Text: "Turn 3 ok"})
+		sess.cfg.OnEvent(chat.Event{Kind: chat.EventTurnComplete, SessionRef: sess.extID, StopReason: "end_turn"})
+		return nil
+	}
+
+	var send3Resp struct {
+		Session brainstore.ChatSession `json:"session"`
+	}
+	serveJSON(http.MethodPost, "/api/v1/brain/chat/sessions/"+created.Session.ID+"/messages", map[string]any{
+		"content":       "Clear pinned run and clear scratch doc",
+		"harness":       chat.HarnessClaude,
+		"model":         "",
+		"active_run_id": "",
+	}, http.StatusAccepted, &send3Resp)
+
+	if send3Resp.Session.FlowRunID != "" {
+		t.Fatalf("expected active_run_id=\"\" to clear FlowRunID on session, got %q", send3Resp.Session.FlowRunID)
+	}
+	_, _ = waitForTurnComplete(created.Session.ID)
+	if activeRunInTurn3 != "" {
+		t.Fatalf("expected workflow_get_context active_run_id=\"\" after clearing pinned run, got %q", activeRunInTurn3)
+	}
+	clearedDoc, err := mod.Workspace().GetContextDoc("clearable.md")
+	if err != nil || clearedDoc.Content != "" {
+		t.Fatalf("expected explicit empty string to clear clearable.md; err=%v content=%q", err, clearedDoc.Content)
+	}
+}
+

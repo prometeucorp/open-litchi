@@ -67,6 +67,7 @@ func (p *HarnessProvider) StartSession(ctx context.Context, cfg SessionConfig) (
 			cfg.OnEvent(Event{
 				Kind:         EventKind(ev.Kind),
 				Text:         ev.Text,
+				Snapshot:     ev.Snapshot,
 				CallID:       ev.CallID,
 				ToolName:     ev.ToolName,
 				Input:        ev.Input,
