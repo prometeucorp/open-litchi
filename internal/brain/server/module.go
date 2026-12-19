@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/prometeucorp/open-litchi/internal/brain/agents"
+	"github.com/prometeucorp/open-litchi/internal/brain/chat"
 	"github.com/prometeucorp/open-litchi/internal/brain/circuit"
 	"github.com/prometeucorp/open-litchi/internal/brain/jev"
 	brainslack "github.com/prometeucorp/open-litchi/internal/brain/slack"
@@ -27,6 +28,7 @@ type Config struct {
 	SlackClient     *brainslack.Client
 	JevClient       *jev.Client
 	AgentRunner     *agents.Runner
+	ChatProvider    chat.Provider
 	DialWS          brainslack.WSDialFunc
 }
 
@@ -55,6 +57,7 @@ type Module struct {
 	workspace   *workspace.Manager
 	engine      *circuit.Engine
 	agentRunner *agents.Runner
+	chatMgr     *chat.Manager
 	broker      *BrainBroker
 	slackMgr    *brainslack.Manager
 
@@ -94,6 +97,9 @@ func Attach(h *hub.Hub, cfg Config) (*Module, error) {
 	}
 	if n, rErr := bs.RecoverInterruptedActions(h.Context(), "interrupted by server restart"); rErr == nil && n > 0 {
 		log.Printf("[brain] recovered %d interrupted action item(s) to failed state", n)
+	}
+	if n, rErr := bs.RecoverInterruptedChatSessions(h.Context()); rErr == nil && n > 0 {
+		log.Printf("[brain] recovered %d interrupted chat session(s) to idle state", n)
 	}
 
 	brainDir := strings.TrimSpace(cfg.BrainDir)
@@ -155,18 +161,37 @@ func Attach(h *hub.Hub, cfg Config) (*Module, error) {
 	})
 
 	m := &Module{
-		hub:            h,
-		cfg:            cfg,
-		brainDir:       wsMgr.Dir(),
-		store:          bs,
-		workspace:      wsMgr,
-		engine:         eng,
-		agentRunner:    runner,
-		broker:         NewBrainBroker(),
+		hub:             h,
+		cfg:             cfg,
+		brainDir:        wsMgr.Dir(),
+		store:           bs,
+		workspace:       wsMgr,
+		engine:          eng,
+		agentRunner:     runner,
+		broker:          NewBrainBroker(),
 		statusSignalCh:  make(chan struct{}, 1),
 		liveThreads:     make(map[string]*liveThreadJob),
 		threadFlowLocks: make(map[string]*sync.Mutex),
 	}
+
+	chatProv := cfg.ChatProvider
+	if chatProv == nil {
+		chatProv = chat.NewRunnerFallbackProvider(runner)
+	}
+	chatMgr, err := chat.NewManager(chat.ManagerConfig{
+		Store:           bs,
+		Workspace:       wsMgr,
+		Engine:          eng,
+		WorkspaceBridge: cfg.WorkspaceBridge,
+		Provider:        chatProv,
+		LookupSecret:    lookupSecretSync,
+		OnStreamEvent:   m.publishChatStreamEvent,
+	})
+	if err != nil {
+		return nil, err
+	}
+	m.chatMgr = chatMgr
+	h.RegisterCloseHook(m.chatMgr.Close)
 
 	mgr, err := brainslack.NewManager(h.Context(), brainslack.ManagerOptions{
 		Store:  bs,
@@ -285,6 +310,15 @@ func (m *Module) registerRoutes() {
 	h.RegisterProtectedRoute("POST /api/v1/brain/calibration-cases", http.HandlerFunc(m.handleCreateCalibrationCase))
 	h.RegisterProtectedRoute("DELETE /api/v1/brain/calibration-cases/{id}", http.HandlerFunc(m.handleDeleteCalibrationCase))
 
+	// Brain Workflow Copilot Chat Sessions.
+	h.RegisterProtectedRoute("GET /api/v1/brain/chat/sessions", http.HandlerFunc(m.handleListChatSessions))
+	h.RegisterProtectedRoute("POST /api/v1/brain/chat/sessions", http.HandlerFunc(m.handleCreateChatSession))
+	h.RegisterProtectedRoute("GET /api/v1/brain/chat/sessions/{id}", http.HandlerFunc(m.handleGetChatSession))
+	h.RegisterProtectedRoute("DELETE /api/v1/brain/chat/sessions/{id}", http.HandlerFunc(m.handleDeleteChatSession))
+	h.RegisterProtectedRoute("POST /api/v1/brain/chat/sessions/{id}/messages", http.HandlerFunc(m.handleSendChatMessage))
+	h.RegisterProtectedRoute("POST /api/v1/brain/chat/sessions/{id}/stop", http.HandlerFunc(m.handleStopChatSession))
+	h.RegisterProtectedRoute("POST /api/v1/brain/chat/sessions/{id}/revert-mutation", http.HandlerFunc(m.handleRevertChatMutation))
+
 	// Real-time Brain WebSocket stream.
 	h.RegisterProtectedRoute("GET /ws/v1/brain/events", http.HandlerFunc(m.handleBrainEventsWS))
 }
@@ -292,5 +326,6 @@ func (m *Module) registerRoutes() {
 func (m *Module) Store() *brainstore.Store          { return m.store }
 func (m *Module) Workspace() *workspace.Manager     { return m.workspace }
 func (m *Module) Engine() *circuit.Engine           { return m.engine }
+func (m *Module) ChatManager() *chat.Manager        { return m.chatMgr }
 func (m *Module) Broker() *BrainBroker              { return m.broker }
 func (m *Module) SlackManager() *brainslack.Manager { return m.slackMgr }
