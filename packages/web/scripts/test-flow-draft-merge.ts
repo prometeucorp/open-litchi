@@ -157,3 +157,28 @@ test('threeWayMergeFlows detects DAG cycle created by combining local and remote
     assert.ok(res.conflicts.some((c) => c.includes('ciclo')));
   }
 });
+
+test('threeWayMergeFlows preserves both user node move and AI layout move when node contents are unchanged', () => {
+  const base = makeBaseFlow();
+  const local = makeBaseFlow();
+  const remote = makeBaseFlow();
+
+  // User moves n_trigger; AI rearranges n_outbox without changing any node content
+  local.nodes[0].position = { x: 120, y: 260 };
+  remote.nodes[2].position = { x: 760, y: 300 };
+
+  const res = threeWayMergeFlows(base, local, remote);
+  assert.equal(res.status, 'clean');
+  if (res.status !== 'clean') return;
+
+  assert.deepEqual(
+    res.merged.nodes.find((n) => n.id === 'n_trigger')!.position,
+    { x: 120, y: 260 },
+    'preserved user node move',
+  );
+  assert.deepEqual(
+    res.merged.nodes.find((n) => n.id === 'n_outbox')!.position,
+    { x: 760, y: 300 },
+    'preserved AI layout move on untouched node',
+  );
+});

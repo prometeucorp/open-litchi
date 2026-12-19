@@ -973,7 +973,7 @@ export function WorkflowCopilotDrawer({
         if (savedRunId) {
           if (!opts?.preserveExistingPinnedRun || !pinnedRunRef.current) {
             if (!pinnedRunRef.current || pinnedRunRef.current.id !== savedRunId) {
-              onRestorePinnedRunRef.current?.({
+              const optimisticRun: FlowRun = {
                 id: savedRunId,
                 thread_id: '',
                 flow_id: detail.session.flow_id || openFlowIdRef.current,
@@ -983,18 +983,24 @@ export function WorkflowCopilotDrawer({
                 node_traces: [],
                 duration_ms: 0,
                 created_at: detail.session.created_at,
-              });
+              };
+              pinnedRunRef.current = optimisticRun;
+              onRestorePinnedRunRef.current?.(optimisticRun);
             }
             void brainApi
               .getRun(savedRunId)
               .then((runDetail) => {
-                if (activeSessionIdRef.current === detail.session.id) {
+                if (
+                  activeSessionIdRef.current === detail.session.id &&
+                  pinnedRunRef.current?.id === savedRunId
+                ) {
                   onRestorePinnedRunRef.current?.(runDetail.run);
                 }
               })
               .catch(() => {});
           }
         } else if (!opts?.preserveExistingPinnedRun && pinnedRunRef.current) {
+          pinnedRunRef.current = null;
           onRestorePinnedRunRef.current?.(null);
         }
       } catch (err) {
@@ -2466,7 +2472,10 @@ export function WorkflowCopilotDrawer({
                   type="button"
                   title="Remover run anexada"
                   aria-label="Remover run anexada"
-                  onClick={onClearPinnedRun}
+                  onClick={() => {
+                    pinnedRunRef.current = null;
+                    onClearPinnedRun();
+                  }}
                   className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full hover:bg-accent/20 cursor-pointer"
                 >
                   <X className="h-2.5 w-2.5" />

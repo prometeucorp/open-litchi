@@ -226,7 +226,7 @@ export function threeWayMergeFlows(
     };
   }
 
-  if (!flowsMeaningfullyDiffer(local, remote)) {
+  if (!flowsDifferIncludingPositions(local, remote)) {
     return {
       status: 'clean',
       merged: {
