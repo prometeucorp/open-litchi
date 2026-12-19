@@ -9,6 +9,7 @@ import { SlackSettingsTab } from './settings/SlackSettingsTab';
 import { BrainStudioView } from './studio/BrainStudioView';
 import type {
   ActionItem,
+  BrainChatStreamEvent,
   BrainConfig,
   BrainProjectOption,
   BrainStreamEnvelope,
@@ -340,6 +341,17 @@ export function BrainModule({
   const loadedPageCountRef = useRef(1);
   const fetchSeqRef = useRef(0);
   const inFlightOverlayRef = useRef<InFlightLiveOverlay | null>(null);
+  const chatEventListenersRef = useRef<Set<(ev: BrainChatStreamEvent) => void>>(new Set());
+
+  const subscribeChatEvents = useCallback(
+    (cb: (ev: BrainChatStreamEvent) => void) => {
+      chatEventListenersRef.current.add(cb);
+      return () => {
+        chatEventListenersRef.current.delete(cb);
+      };
+    },
+    [],
+  );
 
   const commitThreads = useCallback((next: IncomingThread[]) => {
     threadsRef.current = next;
@@ -992,6 +1004,16 @@ export function BrainModule({
         if (disposed) return;
         try {
           const env = JSON.parse(String(ev.data)) as BrainStreamEnvelope;
+          if (env.kind === 'chat_event' && env.chat_event) {
+            for (const listener of chatEventListenersRef.current) {
+              try {
+                listener(env.chat_event);
+              } catch {
+                // Isolate listener errors
+              }
+            }
+            return;
+          }
           if (typeof env.unread_total === 'number') {
             setUnreadTotal(env.unread_total);
             if (env.unread_total > 0) {
@@ -1315,6 +1337,9 @@ export function BrainModule({
         simulateCaseId={simulateCaseId}
         threads={threads}
         projects={projects}
+        harnesses={brainConfig?.harnesses ?? []}
+        onRefreshBrainConfig={() => fetchBrainConfig(true)}
+        subscribeChatEvents={subscribeChatEvents}
         onToggleLive={(next) => void handleToggleLive(next)}
         onSelectFlowId={(fid) =>
           onNavigateCircuits?.({ flowId: fid, threadId: null, calibrationCaseId: null })

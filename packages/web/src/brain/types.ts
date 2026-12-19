@@ -220,10 +220,13 @@ export interface ThreadMessage {
 
 export interface HarnessStatus {
   id: string;
+  label?: string;
+  protocol?: string;
   installed: boolean;
   binary_path?: string;
   auth_source?: string;
   ready: boolean;
+  models?: string[];
 }
 
 export interface BrainConfig {
@@ -494,6 +497,104 @@ export interface BrainProjectOption {
   name: string;
 }
 
+export interface BrainDraftDiff {
+  added_node_ids?: string[];
+  updated_node_ids?: string[];
+  removed_node_ids?: string[];
+  added_edge_ids?: string[];
+  removed_edge_ids?: string[];
+  summary?: string;
+}
+
+export interface BrainWorkspaceMutation {
+  kind: 'agent' | 'context';
+  target_id: string;
+  action?: 'created' | 'updated' | 'deleted' | 'reverted' | string;
+  summary?: string;
+  previous_content?: string;
+  reverted?: boolean;
+  agent?: AgentSpec;
+  context_doc?: ContextDoc;
+}
+
+export interface BrainChatToolCall {
+  id?: string;
+  call_id?: string;
+  name?: string;
+  tool_name?: string;
+  status?: 'running' | 'completed' | 'error' | string;
+  input?: unknown;
+  output?: unknown;
+  content?: unknown;
+  is_error?: boolean;
+  error?: string;
+}
+
+export type BrainChatSessionStatus = 'idle' | 'running' | 'stopped' | 'error' | string;
+
+export interface BrainChatSession {
+  id: string;
+  flow_id?: string;
+  flow_run_id?: string;
+  title: string;
+  harness: string;
+  model?: string;
+  status: BrainChatSessionStatus;
+  external_session_id?: string;
+  draft_flow?: FlowSpec;
+  draft_rev?: number;
+  last_error?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export type BrainChatRole = 'user' | 'assistant' | 'system' | string;
+
+export interface BrainChatMessage {
+  id: string;
+  session_id: string;
+  role: BrainChatRole;
+  content: string;
+  thought?: string;
+  tool_calls?: BrainChatToolCall[];
+  draft_diff?: BrainDraftDiff;
+  workspace_mutations?: BrainWorkspaceMutation[];
+  status?: string;
+  error?: string;
+  created_at: string;
+}
+
+export type BrainChatStreamEventType =
+  | 'turn_started'
+  | 'assistant_delta'
+  | 'thought_delta'
+  | 'tool_call'
+  | 'tool_result'
+  | 'draft_updated'
+  | 'workspace_mutated'
+  | 'simulation_completed'
+  | 'turn_complete'
+  | 'error';
+
+export interface BrainChatStreamEvent {
+  session_id: string;
+  flow_id?: string;
+  message_id?: string;
+  type: BrainChatStreamEventType;
+  delta?: string;
+  tool_call?: BrainChatToolCall;
+  draft_flow?: FlowSpec;
+  draft_diff?: BrainDraftDiff;
+  workspace_mutation?: BrainWorkspaceMutation;
+  simulation?: {
+    run: FlowRun;
+    proposed_actions: ActionItem[];
+  };
+  message?: BrainChatMessage;
+  session?: BrainChatSession;
+  error?: string;
+}
+
 export interface BrainStreamEnvelope {
   kind:
     | 'subscribed'
@@ -503,7 +604,8 @@ export interface BrainStreamEnvelope {
     | 'threads_cleared'
     | 'flow_run'
     | 'action_item_upsert'
-    | 'brain_config';
+    | 'brain_config'
+    | 'chat_event';
   profile?: string;
   status?: SlackStatusResponse;
   thread?: IncomingThread;
@@ -515,4 +617,5 @@ export interface BrainStreamEnvelope {
   flow_run?: FlowRun;
   action_item?: ActionItem;
   brain_config?: BrainConfig;
+  chat_event?: BrainChatStreamEvent;
 }
