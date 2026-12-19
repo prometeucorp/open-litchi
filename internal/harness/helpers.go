@@ -611,7 +611,11 @@ func isProtectedHarnessConfigFile(workdir, targetPath string) bool {
 	}
 	relSlash := filepath.ToSlash(rel)
 	switch relSlash {
-	case "mcp.json", "opencode.json", ".agents/mcp_config.json":
+	case "mcp.json",
+		"opencode.json",
+		".agents/mcp_config.json",
+		".agents/plugins/litchi-workflow/mcp_config.json",
+		".agents/plugins/litchi-workflow/plugin.json":
 		return true
 	}
 	return false

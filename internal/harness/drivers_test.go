@@ -352,13 +352,27 @@ func TestAgyDriverProjectLocalFilesLiveDeltasAuthAndGeminiFallback(t *testing.T)
 		t.Fatalf("StartSession(agy): %v", err)
 	}
 
-	// Verify project-local <workdir>/.agents/mcp_config.json and <workdir>/AGENTS.md exist!
+	// Verify project-local <workdir>/.agents/mcp_config.json, plugin bundle, and <workdir>/AGENTS.md exist!
 	localMCP, err := os.ReadFile(filepath.Join(workdir, ".agents", "mcp_config.json"))
 	if err != nil {
 		t.Fatalf("read <workdir>/.agents/mcp_config.json: %v", err)
 	}
 	if !strings.Contains(string(localMCP), "http://127.0.0.1:51111/mcp/agy_tok") {
 		t.Fatalf("unexpected .agents/mcp_config.json: %s", string(localMCP))
+	}
+	pluginManifest, err := os.ReadFile(filepath.Join(workdir, ".agents", "plugins", "litchi-workflow", "plugin.json"))
+	if err != nil {
+		t.Fatalf("read <workdir>/.agents/plugins/litchi-workflow/plugin.json: %v", err)
+	}
+	if !strings.Contains(string(pluginManifest), `"litchi-workflow"`) {
+		t.Fatalf("unexpected plugin.json: %s", string(pluginManifest))
+	}
+	pluginMCP, err := os.ReadFile(filepath.Join(workdir, ".agents", "plugins", "litchi-workflow", "mcp_config.json"))
+	if err != nil {
+		t.Fatalf("read <workdir>/.agents/plugins/litchi-workflow/mcp_config.json: %v", err)
+	}
+	if string(pluginMCP) != string(localMCP) {
+		t.Fatalf("expected plugin mcp_config.json to match .agents/mcp_config.json:\ngot:\n%s\nwant:\n%s", string(pluginMCP), string(localMCP))
 	}
 	localAgentsMD, err := os.ReadFile(filepath.Join(workdir, "AGENTS.md"))
 	if err != nil {

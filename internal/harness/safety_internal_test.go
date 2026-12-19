@@ -46,7 +46,13 @@ func TestEvaluateToolPermissionSymlinkEscapeAndProtectedFiles(t *testing.T) {
 	}
 
 	// 4. Protected harness config files inside workdir -> rejected!
-	for _, protected := range []string{"mcp.json", "opencode.json", ".agents/mcp_config.json"} {
+	for _, protected := range []string{
+		"mcp.json",
+		"opencode.json",
+		".agents/mcp_config.json",
+		".agents/plugins/litchi-workflow/mcp_config.json",
+		".agents/plugins/litchi-workflow/plugin.json",
+	} {
 		if evaluateToolPermission(workdir, mcps, nil, "", "write_file", "edit", map[string]any{
 			"path": filepath.Join(workdir, protected),
 		}, nil) {

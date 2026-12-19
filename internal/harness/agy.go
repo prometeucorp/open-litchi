@@ -316,6 +316,20 @@ func writeAgyProjectFiles(workdir, systemPrompt string, servers []MCPServerConfi
 		return fmt.Errorf("write .agents/mcp_config.json: %w", err)
 	}
 
+	if len(mcpMap) > 0 {
+		pluginDir := filepath.Join(agentsDir, "plugins", "litchi-workflow")
+		if err := os.MkdirAll(pluginDir, 0o700); err != nil {
+			return fmt.Errorf("create .agents/plugins/litchi-workflow dir: %w", err)
+		}
+		pluginManifest := []byte("{\n  \"name\": \"litchi-workflow\"\n}\n")
+		if err := os.WriteFile(filepath.Join(pluginDir, "plugin.json"), pluginManifest, 0o600); err != nil {
+			return fmt.Errorf("write .agents/plugins/litchi-workflow/plugin.json: %w", err)
+		}
+		if err := os.WriteFile(filepath.Join(pluginDir, "mcp_config.json"), mcpBytes, 0o600); err != nil {
+			return fmt.Errorf("write .agents/plugins/litchi-workflow/mcp_config.json: %w", err)
+		}
+	}
+
 	agentsContent := strings.TrimSpace(systemPrompt)
 	if agentsContent != "" {
 		agentsContent += "\n"
