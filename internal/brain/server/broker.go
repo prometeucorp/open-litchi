@@ -4,6 +4,7 @@ import (
 	"sync"
 
 	brainstore "github.com/prometeucorp/open-litchi/internal/brain/store"
+	"github.com/prometeucorp/open-litchi/internal/brain/workspace"
 )
 
 // ThreadView enriches brainstore.IncomingThread with cognitive Oversee counters,
@@ -17,9 +18,32 @@ type ThreadView struct {
 	LinkedProjectSlug   string `json:"linked_project_slug,omitempty"`
 }
 
+// BrainChatSimulationPayload carries dry-run results on "simulation_completed" chat_event frames.
+type BrainChatSimulationPayload struct {
+	Run             *brainstore.FlowRun     `json:"run"`
+	ProposedActions []brainstore.ActionItem `json:"proposed_actions"`
+}
+
+// BrainChatStreamEvent is the real-time Workflow Copilot event carried inside BrainStreamEnvelope.
+type BrainChatStreamEvent struct {
+	SessionID         string                        `json:"session_id"`
+	FlowID            string                        `json:"flow_id,omitempty"`
+	MessageID         string                        `json:"message_id,omitempty"`
+	Type              string                        `json:"type"` // "turn_started" | "assistant_delta" | "thought_delta" | "tool_call" | "tool_result" | "draft_updated" | "workspace_mutated" | "simulation_completed" | "turn_complete" | "error"
+	Delta             string                        `json:"delta,omitempty"`
+	ToolCall          *brainstore.ChatToolCall      `json:"tool_call,omitempty"`
+	DraftFlow         *workspace.FlowSpec           `json:"draft_flow,omitempty"`
+	DraftDiff         *brainstore.DraftDiff         `json:"draft_diff,omitempty"`
+	WorkspaceMutation *brainstore.WorkspaceMutation `json:"workspace_mutation,omitempty"`
+	Simulation        *BrainChatSimulationPayload   `json:"simulation,omitempty"`
+	Message           *brainstore.ChatMessage       `json:"message,omitempty"`
+	Session           *brainstore.ChatSession       `json:"session,omitempty"`
+	Error             string                        `json:"error,omitempty"`
+}
+
 // BrainStreamEnvelope is the JSON payload pushed over GET /ws/v1/brain/events.
 type BrainStreamEnvelope struct {
-	Kind                string                     `json:"kind"` // "subscribed" | "slack_status" | "thread_upsert" | "threads_read" | "threads_cleared" | "flow_run" | "action_item_upsert" | "brain_config"
+	Kind                string                     `json:"kind"` // "subscribed" | "slack_status" | "thread_upsert" | "threads_read" | "threads_cleared" | "flow_run" | "action_item_upsert" | "brain_config" | "chat_event"
 	Profile             string                     `json:"profile,omitempty"`
 	Status              *SlackStatusResponse       `json:"status,omitempty"`
 	Thread              *ThreadView                `json:"thread,omitempty"`
@@ -31,6 +55,7 @@ type BrainStreamEnvelope struct {
 	FlowRun             *brainstore.FlowRun        `json:"flow_run,omitempty"`
 	ActionItem          *brainstore.ActionItem     `json:"action_item,omitempty"`
 	BrainConfig         *BrainConfigResponse       `json:"brain_config,omitempty"`
+	ChatEvent           *BrainChatStreamEvent      `json:"chat_event,omitempty"`
 }
 
 // BrainBroker provides non-blocking broadcast pub/sub for real-time Brain UI updates.
@@ -46,7 +71,7 @@ func NewBrainBroker() *BrainBroker {
 }
 
 func (b *BrainBroker) Subscribe() (<-chan BrainStreamEnvelope, func()) {
-	ch := make(chan BrainStreamEnvelope, 256)
+	ch := make(chan BrainStreamEnvelope, 1024)
 
 	b.mu.Lock()
 	b.subs[ch] = struct{}{}
