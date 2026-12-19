@@ -40,7 +40,9 @@ func NormalizeToolName(raw string) string {
 	name := strings.TrimSpace(raw)
 	for _, prefix := range []string{
 		"mcp__" + MCPServerName + "__",
+		"mcp_" + MCPServerName + "_",
 		MCPServerName + "__",
+		MCPServerName + "_",
 		MCPServerName + "/",
 		MCPServerName + ".",
 		MCPServerName + ":",

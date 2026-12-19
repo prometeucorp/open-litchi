@@ -165,8 +165,12 @@ func (r *Registry) detectAgyStatus(home string) Status {
 	}
 	ready := (installed && authSource != "") || geminiKeySource != ""
 	protocol := "stream-json"
+	models := []string{"gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-high"}
 	if !installed && geminiKeySource != "" {
 		protocol = "http-api"
+		models = []string{"gemini-2.5-pro", "gemini-2.5-flash"}
+	} else if authSource == geminiKeySource && geminiKeySource != "" {
+		models = []string{"gemini-2.5-pro", "gemini-2.5-flash"}
 	}
 	return Status{
 		ID:         HarnessAgy,
@@ -176,7 +180,7 @@ func (r *Registry) detectAgyStatus(home string) Status {
 		BinaryPath: bin,
 		AuthSource: authSource,
 		Ready:      ready,
-		Models:     []string{"gemini-2.5-pro", "gemini-2.5-flash"},
+		Models:     models,
 	}
 }
 

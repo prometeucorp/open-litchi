@@ -109,6 +109,7 @@ func prepareWorkdir(requested string) (absDir string, owned bool, err error) {
 		if absErr != nil {
 			abs = tmp
 		}
+		_ = ensureGitRepoBoundary(abs)
 		return abs, true, nil
 	}
 	if err := os.MkdirAll(trimmed, 0o700); err != nil {
@@ -119,6 +120,50 @@ func prepareWorkdir(requested string) (absDir string, owned bool, err error) {
 		return trimmed, false, nil
 	}
 	return abs, false, nil
+}
+
+// hasAncestorGitRepo reports whether dir or any ancestor directory already contains
+// a .git repository marker.
+func hasAncestorGitRepo(dir string) bool {
+	abs, err := filepath.Abs(strings.TrimSpace(dir))
+	if err != nil || abs == "" {
+		return false
+	}
+	cur := filepath.Clean(abs)
+	for {
+		if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
+			return true
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
+}
+
+// ensureGitRepoBoundary creates a minimal, inert .git directory inside workdir when
+// workdir is not already inside a Git repository, preventing CLI agents (agy, claude,
+// codex) from walking up parent directories outside the isolated session workdir.
+func ensureGitRepoBoundary(workdir string) error {
+	if strings.TrimSpace(workdir) == "" || hasAncestorGitRepo(workdir) {
+		return nil
+	}
+	gitDir := filepath.Join(workdir, ".git")
+	for _, sub := range []string{
+		gitDir,
+		filepath.Join(gitDir, "objects"),
+		filepath.Join(gitDir, "refs", "heads"),
+	} {
+		if err := os.MkdirAll(sub, 0o700); err != nil {
+			return err
+		}
+	}
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o600); err != nil {
+		return err
+	}
+	gitCfg := "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n"
+	return os.WriteFile(filepath.Join(gitDir, "config"), []byte(gitCfg), 0o600)
 }
 
 func writeSecretTempFile(dir, pattern, content string) (string, error) {
@@ -292,6 +337,9 @@ func isAuthRequiredMessage(text string) bool {
 		"auth required",
 		"not logged in",
 		"login required",
+		"sign in again",
+		"failed to refresh token",
+		"access token could not be refreshed",
 		"please run `claude login`",
 		"please run claude login",
 		"invalid api key",
@@ -329,7 +377,18 @@ func evaluateToolPermission(
 	lowerTool := strings.ToLower(cleanTool)
 	lowerKind := strings.ToLower(strings.TrimSpace(kind))
 
-	// Collect allconfigured MCP server names (+ always allow litchi_workflow).
+	if cleanServer == "" {
+		if m, ok := rawInput.(map[string]any); ok && m != nil {
+			cleanServer = strings.ToLower(firstNonEmpty(
+				stringField(m, "ServerName"),
+				stringField(m, "serverName"),
+				stringField(m, "server_name"),
+				stringField(m, "server"),
+			))
+		}
+	}
+
+	// Collect all configured MCP server names (+ always allow litchi_workflow).
 	mcpNames := map[string]struct{}{
 		"litchi_workflow": {},
 		"litchi-workflow": {},
@@ -349,6 +408,7 @@ func evaluateToolPermission(
 	for srvName := range mcpNames {
 		if lowerTool == srvName ||
 			strings.HasPrefix(lowerTool, "mcp__"+srvName+"__") ||
+			strings.HasPrefix(lowerTool, "mcp_"+srvName+"_") ||
 			strings.HasPrefix(lowerTool, srvName+".") ||
 			strings.HasPrefix(lowerTool, srvName+"/") ||
 			strings.HasPrefix(lowerTool, srvName+":") {
@@ -610,6 +670,9 @@ func isProtectedHarnessConfigFile(workdir, targetPath string) bool {
 		return true
 	}
 	relSlash := filepath.ToSlash(rel)
+	if relSlash == ".git" || strings.HasPrefix(relSlash, ".git/") {
+		return true
+	}
 	switch relSlash {
 	case "mcp.json",
 		"opencode.json",

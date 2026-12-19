@@ -757,13 +757,21 @@ func (m *Manager) getOrStartLiveSession(
 	mcpURL := m.mcp.SessionURL(token)
 	tools := WorkflowToolSpecs()
 
+	allowedTools := make([]string, 0, len(tools)+2)
+	allowedTools = append(allowedTools, "mcp__"+MCPServerName+"__*", "mcp__"+MCPServerName)
+	for _, ts := range tools {
+		if tn := strings.TrimSpace(ts.Name); tn != "" {
+			allowedTools = append(allowedTools, "mcp__"+MCPServerName+"__"+tn)
+		}
+	}
+
 	cfg := SessionConfig{
 		Harness:      sess.Harness,
 		Model:        sess.Model,
 		Workdir:      workdir,
 		SystemPrompt: sysPrompt,
 		ResumeRef:    resumeRef,
-		AllowedTools: []string{"mcp__" + MCPServerName + "__*"},
+		AllowedTools: allowedTools,
 		MCPServers: []MCPServerConfig{
 			{
 				Name:    MCPServerName,

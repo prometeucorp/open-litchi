@@ -80,9 +80,11 @@ func (r *Registry) startAgySession(ctx context.Context, cfg SessionConfig) (Sess
 		}
 	}
 
-	// Write project-local <workdir>/.agents/mcp_config.json and <workdir>/AGENTS.md.
+	// Write project-local <workdir>/.agents/mcp_config.json and <workdir>/AGENTS.md,
+	// plus an inert .git boundary when workdir is outside a Git repo so agy stops
+	// rule/customization discovery at workdir.
 	// NEVER mutate global $HOME/.gemini/AGENTS.md or $HOME/.gemini/config/mcp_config.json!
-	if err := writeAgyProjectFiles(workdir, cfg.SystemPrompt, cfg.MCPServers); err != nil {
+	if err := writeAgyProjectFiles(workdir, cfg); err != nil {
 		cleanupOnErr("")
 		return nil, err
 	}
@@ -109,11 +111,8 @@ func (r *Registry) startAgySession(ctx context.Context, cfg SessionConfig) (Sess
 	}
 
 	geminiKey := r.resolveSessionSecret(cfg, "GEMINI_API_KEY", "GOOGLE_API_KEY")
-	settings := map[string]any{
-		"artifactReviewPolicy": "always-proceed",
-	}
+	settings := buildAgySettings(workdir, home, cfg, useADC, geminiKey)
 	if !useADC && geminiKey != "" {
-		settings["modelProvider"] = "gemini"
 		extraEnv["GEMINI_API_KEY"] = geminiKey
 	}
 	settingsBytes, err := json.Marshal(settings)
@@ -266,18 +265,161 @@ func (r *Registry) startAgySession(ctx context.Context, cfg SessionConfig) (Sess
 	return s, nil
 }
 
-func writeAgyProjectFiles(workdir, systemPrompt string, servers []MCPServerConfig) error {
+var defaultLitchiWorkflowTools = []string{
+	"workflow_get_context",
+	"workflow_inspect_run",
+	"workflow_apply_draft",
+	"workflow_simulate",
+	"workflow_get_agent",
+	"workflow_upsert_agent",
+	"workflow_get_context_doc",
+	"workflow_upsert_context_doc",
+}
+
+func buildAgySettings(workdir, home string, cfg SessionConfig, useADC bool, geminiKey string) map[string]any {
+	allowSet := make(map[string]struct{})
+	var allowList []string
+	addAllow := func(rule string) {
+		rule = strings.TrimSpace(rule)
+		if rule == "" {
+			return
+		}
+		if _, exists := allowSet[rule]; exists {
+			return
+		}
+		allowSet[rule] = struct{}{}
+		allowList = append(allowList, rule)
+	}
+
+	if strings.TrimSpace(workdir) != "" {
+		addAllow(fmt.Sprintf("read_file(%s)", filepath.ToSlash(workdir)))
+	}
+
+	for _, srv := range cfg.MCPServers {
+		name := strings.TrimSpace(srv.Name)
+		if name == "" {
+			continue
+		}
+		addAllow(fmt.Sprintf("mcp(%s/*)", name))
+		if strings.TrimSpace(home) != "" {
+			mcpSchemaDir := filepath.Join(home, ".gemini", "antigravity-cli", "mcp", name)
+			addAllow(fmt.Sprintf("read_file(%s)", filepath.ToSlash(mcpSchemaDir)))
+		}
+	}
+
+	for _, raw := range cfg.AllowedTools {
+		pat := strings.TrimSpace(raw)
+		if pat == "" {
+			continue
+		}
+		if strings.HasPrefix(pat, "mcp(") && strings.HasSuffix(pat, ")") {
+			addAllow(pat)
+			continue
+		}
+		if strings.HasPrefix(pat, "mcp__") {
+			rest := strings.TrimPrefix(pat, "mcp__")
+			if srv, tool, ok := strings.Cut(rest, "__"); ok && srv != "" {
+				if tool == "" || tool == "*" {
+					addAllow(fmt.Sprintf("mcp(%s/*)", srv))
+				} else {
+					addAllow(fmt.Sprintf("mcp(%s/%s)", srv, tool))
+				}
+			} else if rest != "" && rest != "*" {
+				addAllow(fmt.Sprintf("mcp(%s/*)", strings.TrimSuffix(rest, "*")))
+			}
+		}
+	}
+
+	var denyList []string
+	if !matchesAllowedToolPattern("bash", cfg.AllowedTools) &&
+		!matchesAllowedToolPattern("run_command", cfg.AllowedTools) &&
+		!matchesAllowedToolPattern("command", cfg.AllowedTools) {
+		denyList = append(denyList, "command(*)")
+	}
+
+	perms := map[string]any{}
+	if len(allowList) > 0 {
+		perms["allow"] = allowList
+	}
+	if len(denyList) > 0 {
+		perms["deny"] = denyList
+	}
+
+	settings := map[string]any{
+		"artifactReviewPolicy": "always-proceed",
+		"disableSlashCommands": true,
+	}
+	if strings.TrimSpace(workdir) != "" {
+		settings["trustedWorkspaces"] = []string{workdir}
+	}
+	if len(perms) > 0 {
+		settings["permissions"] = perms
+	}
+	if !useADC && geminiKey != "" {
+		settings["modelProvider"] = "gemini"
+	}
+	return settings
+}
+
+func resolveAgyEagerToolsForServer(serverName string, cfg SessionConfig) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" || strings.Contains(name, "*") {
+			return
+		}
+		if _, ok := seen[name]; ok {
+			return
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+
+	prefix := "mcp__" + serverName + "__"
+	for _, raw := range cfg.AllowedTools {
+		pat := strings.TrimSpace(raw)
+		if strings.HasPrefix(pat, prefix) {
+			add(strings.TrimPrefix(pat, prefix))
+		}
+	}
+	if len(cfg.MCPServers) == 1 || serverName == "litchi_workflow" {
+		for _, dt := range cfg.DirectTools {
+			add(dt.Name)
+		}
+	}
+	if serverName == "litchi_workflow" && len(out) == 0 {
+		for _, dt := range defaultLitchiWorkflowTools {
+			add(dt)
+		}
+	}
+	return out
+}
+
+func writeAgyProjectFiles(workdir string, cfg SessionConfig) error {
+	_ = ensureGitRepoBoundary(workdir)
+
 	agentsDir := filepath.Join(workdir, ".agents")
 	if err := os.MkdirAll(agentsDir, 0o700); err != nil {
 		return fmt.Errorf("create .agents dir: %w", err)
 	}
 
+	servers := cfg.MCPServers
 	mcpMap := make(map[string]any, len(servers))
 	for _, srv := range servers {
 		name := strings.TrimSpace(srv.Name)
 		if name == "" {
 			continue
 		}
+		eagerNames := resolveAgyEagerToolsForServer(name, cfg)
+		var toolsBlock map[string]any
+		if len(eagerNames) > 0 {
+			toolsBlock = make(map[string]any, len(eagerNames))
+			for _, tn := range eagerNames {
+				toolsBlock[tn] = map[string]any{"eager": true}
+			}
+		}
+
 		if httpURL := strings.TrimSpace(srv.HTTPURL); httpURL != "" {
 			entry := map[string]any{
 				"url": httpURL,
@@ -286,6 +428,9 @@ func writeAgyProjectFiles(workdir, systemPrompt string, servers []MCPServerConfi
 				entry["headers"] = map[string]string{
 					"Authorization": "Bearer " + tok,
 				}
+			}
+			if len(toolsBlock) > 0 {
+				entry["tools"] = toolsBlock
 			}
 			mcpMap[name] = entry
 			continue
@@ -299,6 +444,9 @@ func writeAgyProjectFiles(workdir, systemPrompt string, servers []MCPServerConfi
 			}
 			if len(srv.Env) > 0 {
 				entry["env"] = srv.Env
+			}
+			if len(toolsBlock) > 0 {
+				entry["tools"] = toolsBlock
 			}
 			mcpMap[name] = entry
 		}
@@ -330,7 +478,7 @@ func writeAgyProjectFiles(workdir, systemPrompt string, servers []MCPServerConfi
 		}
 	}
 
-	agentsContent := strings.TrimSpace(systemPrompt)
+	agentsContent := strings.TrimSpace(cfg.SystemPrompt)
 	if agentsContent != "" {
 		agentsContent += "\n"
 	}
@@ -615,6 +763,27 @@ func (s *agySession) handleStepUpdate(raw map[string]any) {
 		var params any
 		if toolInfo != nil {
 			params = firstNonNil(toolInfo["parameters"], toolInfo["input"], toolInfo["arguments"])
+		}
+		// Unwrap Antigravity's lazy MCP invocation wrapper `call_mcp_tool` into
+		// `<ServerName>/<ToolName>` with inner `Arguments` so downstream callers
+		// and UI cards display the actual MCP tool cleanly.
+		if strings.EqualFold(toolName, "call_mcp_tool") {
+			if pm, ok := params.(map[string]any); ok && pm != nil {
+				srvName := firstNonEmpty(stringField(pm, "ServerName"), stringField(pm, "serverName"), stringField(pm, "server_name"), stringField(pm, "server"))
+				innerTool := firstNonEmpty(stringField(pm, "ToolName"), stringField(pm, "toolName"), stringField(pm, "tool_name"), stringField(pm, "tool"))
+				if innerTool != "" {
+					if srvName != "" {
+						toolName = srvName + "/" + innerTool
+					} else {
+						toolName = innerTool
+					}
+					if innerArgs, hasArgs := pm["Arguments"]; hasArgs {
+						params = innerArgs
+					} else if innerArgs, hasArgs := pm["arguments"]; hasArgs {
+						params = innerArgs
+					}
+				}
+			}
 		}
 
 		isTerminal := state == "DONE" || state == "ERROR" || state == "CANCELED" || state == "CANCELLED"

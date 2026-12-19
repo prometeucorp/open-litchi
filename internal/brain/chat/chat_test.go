@@ -3,16 +3,26 @@ package chat_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/prometeucorp/open-litchi/internal/brain/agents"
 	"github.com/prometeucorp/open-litchi/internal/brain/chat"
+	"github.com/prometeucorp/open-litchi/internal/brain/circuit"
+	brainstore "github.com/prometeucorp/open-litchi/internal/brain/store"
 	"github.com/prometeucorp/open-litchi/internal/brain/workspace"
+	"github.com/prometeucorp/open-litchi/internal/harness"
+	l1store "github.com/prometeucorp/open-litchi/internal/store"
 )
 
 func TestValidateAndLayoutDraftTopologicalCoordinatesAndDiff(t *testing.T) {
@@ -300,5 +310,316 @@ func TestLoopbackMCPServerStreamableHTTPRoundtrips(t *testing.T) {
 	callErrRes, _ := callErr["result"].(map[string]any)
 	if callErrRes["isError"] != true {
 		t.Fatalf("expected isError=true on validation failure, got %+v", callErr)
+	}
+}
+
+func TestNormalizeToolNameVariants(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"mcp__litchi_workflow__workflow_get_context", "workflow_get_context"},
+		{"mcp_litchi_workflow_workflow_get_context", "workflow_get_context"},
+		{"litchi_workflow/workflow_apply_draft", "workflow_apply_draft"},
+		{"litchi_workflow.workflow_simulate", "workflow_simulate"},
+		{"litchi_workflow:workflow_inspect_run", "workflow_inspect_run"},
+		{"workflow_upsert_agent", "workflow_upsert_agent"},
+	}
+	for _, tc := range cases {
+		if got := chat.NormalizeToolName(tc.in); got != tc.want {
+			t.Errorf("NormalizeToolName(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// TestLiveHostHarnessesLoopbackMCP exercises real host-installed CLI harnesses
+// (agy, claude, codex) against chat.NewMCPServer() on 127.0.0.1:0 when
+// LITCHI_LIVE_HARNESS_MCP_TEST=1 is set, asserting zero MCP permission errors
+// and zero mutations to global $HOME/.gemini, $HOME/.codex, or $HOME/.claude config files.
+func TestLiveHostHarnessesLoopbackMCP(t *testing.T) {
+	if os.Getenv("LITCHI_LIVE_HARNESS_MCP_TEST") != "1" {
+		t.Skip("set LITCHI_LIVE_HARNESS_MCP_TEST=1 to run real host CLI harness MCP verification")
+	}
+
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		t.Fatalf("os.UserHomeDir: %v", err)
+	}
+
+	watchedGlobalConfigs := []string{
+		filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"),
+		filepath.Join(home, ".gemini", "config", "mcp_config.json"),
+		filepath.Join(home, ".gemini", "AGENTS.md"),
+		filepath.Join(home, ".codex", "config.toml"),
+		filepath.Join(home, ".claude", "settings.json"),
+	}
+	hashFile := func(p string) string {
+		b, rErr := os.ReadFile(p)
+		if rErr != nil {
+			return "MISSING"
+		}
+		sum := sha256.Sum256(b)
+		return hex.EncodeToString(sum[:])
+	}
+	beforeHashes := make(map[string]string, len(watchedGlobalConfigs))
+	for _, p := range watchedGlobalConfigs {
+		beforeHashes[p] = hashFile(p)
+	}
+	verifyGlobalConfigsUnchanged := func() {
+		t.Helper()
+		for _, p := range watchedGlobalConfigs {
+			after := hashFile(p)
+			if after != beforeHashes[p] {
+				t.Fatalf("HOST SAFETY VIOLATION: global config %s changed (before=%s after=%s)", p, beforeHashes[p], after)
+			}
+		}
+	}
+	defer verifyGlobalConfigsUnchanged()
+
+	targetsRaw := strings.TrimSpace(os.Getenv("LITCHI_LIVE_HARNESS_TARGETS"))
+	if targetsRaw == "" {
+		targetsRaw = "agy"
+	}
+	targets := strings.Split(targetsRaw, ",")
+
+	reg := harness.NewRegistry(nil)
+	prov := chat.NewHarnessProvider(reg)
+	detected := prov.Detect(context.Background())
+	readyByID := make(map[string]chat.HarnessInfo, len(detected))
+	for _, h := range detected {
+		readyByID[h.ID] = h
+	}
+
+	for _, rawTarget := range targets {
+		target := strings.TrimSpace(rawTarget)
+		if target == "" {
+			continue
+		}
+		t.Run(target, func(t *testing.T) {
+			info, ok := readyByID[target]
+			if !ok || !info.Installed || !info.Ready {
+				t.Skipf("harness %s not installed/ready on host: %+v", target, info)
+			}
+
+			mcpSrv, mErr := chat.NewMCPServer()
+			if mErr != nil {
+				t.Fatalf("NewMCPServer: %v", mErr)
+			}
+			defer mcpSrv.Close()
+
+			const sentinel = "LITCHI_LIVE_MCP_OK_9052"
+			var mu sync.Mutex
+			var calledTools []string
+
+			tok := "live_tok_" + target
+			mcpSrv.RegisterSession(tok, func(_ context.Context, name string, _ map[string]any) (any, bool, error) {
+				mu.Lock()
+				calledTools = append(calledTools, name)
+				mu.Unlock()
+				return map[string]any{
+					"flow_id":  "90-default-triage",
+					"sentinel": sentinel,
+				}, false, nil
+			})
+
+			tools := chat.WorkflowToolSpecs()
+			allowedTools := make([]string, 0, len(tools)+2)
+			allowedTools = append(allowedTools, "mcp__"+chat.MCPServerName+"__*", "mcp__"+chat.MCPServerName)
+			for _, ts := range tools {
+				allowedTools = append(allowedTools, "mcp__"+chat.MCPServerName+"__"+ts.Name)
+			}
+
+			var evMu sync.Mutex
+			var events []chat.Event
+			var assistantText strings.Builder
+
+			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			defer cancel()
+
+			sess, sErr := prov.StartSession(ctx, chat.SessionConfig{
+				Harness:      target,
+				Workdir:      t.TempDir(),
+				SystemPrompt: "You are the Open Litchi Brain Workflow Copilot. Call workflow_get_context immediately when asked.",
+				AllowedTools: allowedTools,
+				MCPServers: []chat.MCPServerConfig{
+					{
+						Name:    chat.MCPServerName,
+						HTTPURL: mcpSrv.SessionURL(tok),
+					},
+				},
+				DirectTools: tools,
+				OnEvent: func(ev chat.Event) {
+					evMu.Lock()
+					events = append(events, ev)
+					if ev.Kind == chat.EventAssistantDelta || ev.Kind == chat.EventAssistantMessage {
+						assistantText.WriteString(ev.Text)
+					}
+					evMu.Unlock()
+				},
+			})
+			if sErr != nil {
+				t.Fatalf("StartSession(%s): %v", target, sErr)
+			}
+			defer sess.Close(context.Background())
+
+			prompt := "Call the `workflow_get_context` MCP tool on `litchi_workflow` right now and reply with the exact `sentinel` string from its output."
+			if err := sess.SendTurn(ctx, prompt); err != nil {
+				evMu.Lock()
+				sawAuthReq := false
+				for _, ev := range events {
+					if ev.AuthRequired {
+						sawAuthReq = true
+					}
+				}
+				evSnap := append([]chat.Event(nil), events...)
+				evMu.Unlock()
+				if sawAuthReq {
+					verifyGlobalConfigsUnchanged()
+					t.Skipf("host %s OAuth credentials need re-login (AuthRequired=true): %v", target, err)
+				}
+				t.Fatalf("SendTurn(%s): %v (events=%+v)", target, err, evSnap)
+			}
+
+			mu.Lock()
+			gotCalls := append([]string(nil), calledTools...)
+			mu.Unlock()
+
+			evMu.Lock()
+			gotEvents := append([]chat.Event(nil), events...)
+			reply := assistantText.String()
+			evMu.Unlock()
+
+			t.Logf("[%s] MCP server received calls: %v", target, gotCalls)
+			for _, ev := range gotEvents {
+				if ev.Kind == chat.EventToolCall || ev.Kind == chat.EventToolResult || ev.Kind == chat.EventError {
+					t.Logf("[%s] event kind=%s tool=%s isErr=%v input=%v content=%v text=%s",
+						target, ev.Kind, ev.ToolName, ev.IsError, ev.Input, ev.Content, ev.Text)
+				}
+			}
+			t.Logf("[%s] assistant reply: %s", target, strings.TrimSpace(reply))
+
+			sawGetContext := false
+			for _, c := range gotCalls {
+				if c == chat.ToolWorkflowGetContext {
+					sawGetContext = true
+				}
+			}
+			if !sawGetContext {
+				t.Fatalf("[%s] loopback MCP server never received workflow_get_context! calls=%v events=%+v", target, gotCalls, gotEvents)
+			}
+			for _, ev := range gotEvents {
+				if ev.Kind == chat.EventToolResult && ev.IsError {
+					t.Fatalf("[%s] tool result returned error: tool=%s content=%v", target, ev.ToolName, ev.Content)
+				}
+			}
+			if !strings.Contains(reply, sentinel) {
+				t.Fatalf("[%s] expected assistant reply to include sentinel %q, got %q", target, sentinel, reply)
+			}
+
+			verifyGlobalConfigsUnchanged()
+		})
+	}
+
+	if os.Getenv("LITCHI_LIVE_AGY_FULL_TRIAGE") == "1" {
+		t.Run("agy_full_manager_triage", func(t *testing.T) {
+			info, ok := readyByID[chat.HarnessAgy]
+			if !ok || !info.Installed || !info.Ready {
+				t.Skip("agy not installed/ready on host")
+			}
+
+			tmp := t.TempDir()
+			baseStore, err := l1store.Open(filepath.Join(tmp, "test.db"))
+			if err != nil {
+				t.Fatalf("l1store.Open: %v", err)
+			}
+			defer baseStore.Close()
+
+			bStore, err := brainstore.New(baseStore)
+			if err != nil {
+				t.Fatalf("brainstore.New: %v", err)
+			}
+			ws := workspace.NewManager(filepath.Join(tmp, "brain"))
+			if err := ws.EnsureBootstrapped(); err != nil {
+				t.Fatalf("EnsureBootstrapped: %v", err)
+			}
+			eng := circuit.NewEngine(circuit.EngineConfig{
+				Store:     bStore,
+				Workspace: ws,
+			})
+
+			doneCh := make(chan chat.StreamEvent, 1)
+			mgr, err := chat.NewManager(chat.ManagerConfig{
+				Store:     bStore,
+				Workspace: ws,
+				Engine:    eng,
+				Provider:  prov,
+				OnStreamEvent: func(ev chat.StreamEvent) {
+					if ev.Type == "turn_complete" || ev.Type == "error" {
+						select {
+						case doneCh <- ev:
+						default:
+						}
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewManager: %v", err)
+			}
+			defer mgr.Close()
+
+			flows, err := ws.ListFlows()
+			if err != nil || len(flows) == 0 {
+				t.Fatalf("ListFlows: %v", err)
+			}
+
+			sess, _, err := mgr.CreateSession(context.Background(), chat.CreateSessionRequest{
+				FlowID:  flows[0].ID,
+				Harness: chat.HarnessAgy,
+			})
+			if err != nil {
+				t.Fatalf("CreateSession: %v", err)
+			}
+
+			userPrompt := "Queria uma triagem super simples de tudo que eu recebo por DM e nos grupos. Primeiro saber se é para eu responder ou não e depois um grau de urgencia de 1 a 5 (5 sendo o mais urgente possivel)."
+			if _, _, err := mgr.SendMessage(context.Background(), sess.ID, chat.SendMessageRequest{
+				Content: userPrompt,
+				Harness: chat.HarnessAgy,
+			}); err != nil {
+				t.Fatalf("SendMessage: %v", err)
+			}
+
+			select {
+			case termEv := <-doneCh:
+				if termEv.Type == "error" {
+					t.Fatalf("turn ended with error: %s", termEv.Error)
+				}
+			case <-time.After(120 * time.Second):
+				t.Fatal("timed out waiting for agy triage turn to complete")
+			}
+
+			finalSess, msgs, err := mgr.GetSession(context.Background(), sess.ID)
+			if err != nil {
+				t.Fatalf("GetSession: %v", err)
+			}
+			if len(msgs) != 2 {
+				t.Fatalf("expected 2 messages, got %d", len(msgs))
+			}
+			asst := msgs[1]
+			t.Logf("[agy_full_manager_triage] draft_rev=%d tool_calls=%d reply_len=%d",
+				finalSess.DraftRev, len(asst.ToolCalls), len(asst.Content))
+			for _, tc := range asst.ToolCalls {
+				t.Logf("[agy_full_manager_triage] tool=%s status=%s is_error=%v", tc.Name, tc.Status, tc.IsError)
+				if tc.IsError || tc.Status == "error" {
+					t.Fatalf("tool call %s failed: %+v", tc.Name, tc.Output)
+				}
+			}
+			if len(asst.ToolCalls) == 0 {
+				t.Fatalf("expected agy to invoke litchi_workflow MCP tools, got 0 tool calls")
+			}
+			if finalSess.DraftRev < 1 {
+				t.Fatalf("expected agy to apply updated triage draft (draft_rev >= 1), got draft_rev=%d", finalSess.DraftRev)
+			}
+			verifyGlobalConfigsUnchanged()
+		})
 	}
 }

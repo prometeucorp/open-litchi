@@ -60,7 +60,7 @@ const CANONICAL_HARNESSES: CanonicalHarnessMeta[] = [
     id: 'agy',
     label: 'Antigravity',
     group: 'cli',
-    defaultModels: ['gemini-2.5-pro', 'gemini-2.5-flash'],
+    defaultModels: ['gemini-4-neon-high', 'gemini-4-carbon-high', 'gemini-4-hydrogen-high'],
   },
   {
     id: 'claude',
@@ -127,9 +127,36 @@ function canonicalizeToolName(raw?: string): string {
   const clean = (raw || '').trim();
   if (!clean) return 'tool';
   return clean
-    .replace(/^mcp__[^_]+(?:_[^_]+)*?__(?=workflow_)/i, '')
-    .replace(/^mcp__litchi_workflow__/i, '')
-    .replace(/^litchi_workflow(?:__|\.|\/|:)/i, '');
+    .replace(/^mcp__?[^_]+(?:_[^_]+)*?__?(?=workflow_)/i, '')
+    .replace(/^mcp__?litchi_workflow__?/i, '')
+    .replace(/^litchi_workflow(?:__|\.|\/|:|_)/i, '');
+}
+
+function unwrapToolCall(tc: BrainChatToolCall): {
+  canonical: string;
+  input: Record<string, unknown>;
+} {
+  let canonical = canonicalizeToolName(tc.tool_name || tc.name);
+  let inp = isRecord(tc.input) ? tc.input : {};
+  if (canonical.toLowerCase() === 'call_mcp_tool') {
+    const innerTool =
+      typeof inp.ToolName === 'string'
+        ? inp.ToolName
+        : typeof inp.toolName === 'string'
+          ? inp.toolName
+          : typeof inp.tool_name === 'string'
+            ? inp.tool_name
+            : '';
+    if (innerTool) {
+      canonical = canonicalizeToolName(innerTool);
+      if (isRecord(inp.Arguments)) {
+        inp = inp.Arguments;
+      } else if (isRecord(inp.arguments)) {
+        inp = inp.arguments;
+      }
+    }
+  }
+  return { canonical, input: inp };
 }
 
 interface ToolDisplayMeta {
@@ -139,8 +166,7 @@ interface ToolDisplayMeta {
 }
 
 function describeToolCall(tc: BrainChatToolCall): ToolDisplayMeta {
-  const canonical = canonicalizeToolName(tc.tool_name || tc.name);
-  const inp = isRecord(tc.input) ? tc.input : {};
+  const { canonical, input: inp } = unwrapToolCall(tc);
 
   switch (canonical) {
     case 'workflow_get_context':
@@ -216,6 +242,11 @@ function describeToolCall(tc: BrainChatToolCall): ToolDisplayMeta {
         icon: <FileText className="h-3 w-3" />,
       };
     }
+    case 'ToolSearch':
+      return {
+        label: 'Carregando ferramentas do workflow',
+        icon: <Wrench className="h-3 w-3" />,
+      };
     default:
       return {
         label: canonical,
@@ -449,10 +480,17 @@ function ThoughtCollapsible({
 function ToolCallCard({ tc }: { tc: BrainChatToolCall }) {
   const [expanded, setExpanded] = useState(false);
   const meta = useMemo(() => describeToolCall(tc), [tc]);
+  const unwrappedInput = useMemo(() => {
+    const { canonical, input } = unwrapToolCall(tc);
+    if ((tc.tool_name || tc.name || '').toLowerCase() === 'call_mcp_tool' && canonical !== 'call_mcp_tool') {
+      return input;
+    }
+    return tc.input;
+  }, [tc]);
   const isRunning = tc.status === 'running';
   const isError = Boolean(tc.is_error) || tc.status === 'error';
 
-  const inputFormatted = useMemo(() => formatJsonCompact(tc.input), [tc.input]);
+  const inputFormatted = useMemo(() => formatJsonCompact(unwrappedInput), [unwrappedInput]);
   const outputFormatted = useMemo(
     () => formatJsonCompact(tc.error || tc.output),
     [tc.error, tc.output],

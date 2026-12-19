@@ -499,10 +499,14 @@ func runAgyHelper(_ []string) {
 				"step_index": 1,
 				"step_type":  "tool",
 				"state":      "ACTIVE",
-				"tool_name":  "workflow_simulate",
+				"tool_name":  "call_mcp_tool",
 				"tool_info": map[string]any{
-					"name":       "workflow_simulate",
-					"parameters": map[string]any{"run_agents": false},
+					"name": "call_mcp_tool",
+					"parameters": map[string]any{
+						"ServerName": "litchi_workflow",
+						"ToolName":   "workflow_simulate",
+						"Arguments":  map[string]any{"run_agents": false},
+					},
 				},
 			},
 		})
@@ -512,9 +516,14 @@ func runAgyHelper(_ []string) {
 				"step_index": 1,
 				"step_type":  "tool",
 				"state":      "DONE",
-				"tool_name":  "workflow_simulate",
+				"tool_name":  "call_mcp_tool",
 				"tool_info": map[string]any{
-					"name":   "workflow_simulate",
+					"name": "call_mcp_tool",
+					"parameters": map[string]any{
+						"ServerName": "litchi_workflow",
+						"ToolName":   "workflow_simulate",
+						"Arguments":  map[string]any{"run_agents": false},
+					},
 					"output": map[string]any{"status": "completed"},
 				},
 			},

@@ -360,6 +360,22 @@ func TestAgyDriverProjectLocalFilesLiveDeltasAuthAndGeminiFallback(t *testing.T)
 	if !strings.Contains(string(localMCP), "http://127.0.0.1:51111/mcp/agy_tok") {
 		t.Fatalf("unexpected .agents/mcp_config.json: %s", string(localMCP))
 	}
+	var parsedAgyMCP struct {
+		MCPServers map[string]struct {
+			URL   string                    `json:"url"`
+			Tools map[string]map[string]any `json:"tools"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(localMCP, &parsedAgyMCP); err != nil {
+		t.Fatalf("unmarshal .agents/mcp_config.json: %v", err)
+	}
+	lwTools := parsedAgyMCP.MCPServers["litchi_workflow"].Tools
+	if len(lwTools) != 8 || lwTools["workflow_get_context"]["eager"] != true || lwTools["workflow_apply_draft"]["eager"] != true {
+		t.Fatalf("expected all 8 litchi_workflow tools marked eager:true in .agents/mcp_config.json, got: %+v", lwTools)
+	}
+	if _, err := os.Stat(filepath.Join(workdir, ".git", "HEAD")); err != nil {
+		t.Fatalf("expected inert .git/HEAD boundary in isolated agy workdir: %v", err)
+	}
 	pluginManifest, err := os.ReadFile(filepath.Join(workdir, ".agents", "plugins", "litchi-workflow", "plugin.json"))
 	if err != nil {
 		t.Fatalf("read <workdir>/.agents/plugins/litchi-workflow/plugin.json: %v", err)
@@ -396,8 +412,34 @@ func TestAgyDriverProjectLocalFilesLiveDeltasAuthAndGeminiFallback(t *testing.T)
 	}
 
 	argsBytes, _ := os.ReadFile(argsLog)
-	if strings.Contains(string(argsBytes), "--dangerously-skip-permissions") {
-		t.Fatalf("HOST SAFETY VIOLATION: agy invoked with --dangerously-skip-permissions:\n%s", string(argsBytes))
+	argsText := string(argsBytes)
+	if strings.Contains(argsText, "--dangerously-skip-permissions") {
+		t.Fatalf("HOST SAFETY VIOLATION: agy invoked with --dangerously-skip-permissions:\n%s", argsText)
+	}
+	if !strings.Contains(argsText, `"mcp(litchi_workflow/*)"`) {
+		t.Fatalf("expected --settings permissions.allow to authorize mcp(litchi_workflow/*), got:\n%s", argsText)
+	}
+	if !strings.Contains(argsText, `"command(*)"`) {
+		t.Fatalf("expected --settings permissions.deny to block command(*) when bash is not allowed, got:\n%s", argsText)
+	}
+	if !strings.Contains(argsText, `"trustedWorkspaces"`) {
+		t.Fatalf("expected --settings to include session-scoped trustedWorkspaces, got:\n%s", argsText)
+	}
+
+	var unwrappedCall, unwrappedResult bool
+	for _, ev := range col.snapshot() {
+		if ev.Kind == harness.EventToolCall && ev.ToolName == "litchi_workflow/workflow_simulate" {
+			if m, ok := ev.Input.(map[string]any); ok && m["run_agents"] == false {
+				unwrappedCall = true
+			}
+		}
+		if ev.Kind == harness.EventToolResult && ev.ToolName == "litchi_workflow/workflow_simulate" && !ev.IsError {
+			unwrappedResult = true
+		}
+	}
+	if !unwrappedCall || !unwrappedResult {
+		t.Fatalf("expected call_mcp_tool unwrapped into litchi_workflow/workflow_simulate (call=%v result=%v): %+v",
+			unwrappedCall, unwrappedResult, col.snapshot())
 	}
 
 	_ = sess.Close(context.Background())
@@ -535,6 +577,9 @@ func TestCodexDriverAppServerAndExecFallbackZeroGlobalConfigMutation(t *testing.
 	}
 	if !strings.Contains(string(argsRaw), `mcp_servers.litchi_workflow.url="http://127.0.0.1:52222/mcp/codex_tok"`) {
 		t.Fatalf("expected -c mcp_servers.litchi_workflow.url CLI flag, got:\n%s", string(argsRaw))
+	}
+	if !strings.Contains(string(argsRaw), `mcp_servers.litchi_workflow.default_tools_approval_mode="approve"`) {
+		t.Fatalf("expected -c mcp_servers.litchi_workflow.default_tools_approval_mode=\"approve\" CLI flag, got:\n%s", string(argsRaw))
 	}
 
 	// Verify litchi_workflow MCP approval accepted and unsafe shell command declined!

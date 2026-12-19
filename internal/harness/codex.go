@@ -129,6 +129,7 @@ func buildCodexConfigArgs(cfg SessionConfig) (args []string, tokenEnv map[string
 		}
 		if httpURL := strings.TrimSpace(srv.HTTPURL); httpURL != "" {
 			args = append(args, "-c", fmt.Sprintf("mcp_servers.%s.url=%s", name, jsonQuote(httpURL)))
+			args = append(args, "-c", fmt.Sprintf("mcp_servers.%s.default_tools_approval_mode=%s", name, jsonQuote("approve")))
 			if tok := strings.TrimSpace(srv.BearerToken); tok != "" {
 				envVar := "LITCHI_MCP_BEARER_" + sanitizeEnvVarSuffix(name)
 				tokenEnv[envVar] = tok
@@ -138,6 +139,7 @@ func buildCodexConfigArgs(cfg SessionConfig) (args []string, tokenEnv map[string
 		}
 		if cmd := strings.TrimSpace(srv.Command); cmd != "" {
 			args = append(args, "-c", fmt.Sprintf("mcp_servers.%s.command=%s", name, jsonQuote(cmd)))
+			args = append(args, "-c", fmt.Sprintf("mcp_servers.%s.default_tools_approval_mode=%s", name, jsonQuote("approve")))
 			if len(srv.Args) > 0 {
 				args = append(args, "-c", fmt.Sprintf("mcp_servers.%s.args=%s", name, tomlStringArray(srv.Args)))
 			}
@@ -962,6 +964,14 @@ func (s *codexAppServerSession) handleServerRequest(id json.RawMessage, method s
 	_ = json.Unmarshal(rawParams, &params)
 
 	lowerMethod := strings.ToLower(method)
+	if lowerMethod == "mcpserver/elicitation/request" {
+		_ = s.rpc.Respond(id, map[string]any{"action": "decline"})
+		return
+	}
+	if lowerMethod == "item/tool/requestuserinput" {
+		_ = s.rpc.Respond(id, map[string]any{"answers": map[string]any{}})
+		return
+	}
 	if !strings.Contains(lowerMethod, "approval") && !strings.Contains(lowerMethod, "permission") {
 		_ = s.rpc.RespondError(id, -32601, fmt.Sprintf("unsupported client request %s", method))
 		return
@@ -1013,6 +1023,33 @@ func (s *codexAppServerSession) handleServerRequest(id json.RawMessage, method s
 	decision := "decline"
 	if approved {
 		decision = "accept"
+	}
+	if lowerMethod == "item/permissions/requestapproval" {
+		granted := map[string]any{}
+		if approved {
+			if reqPerms, ok := params["permissions"].(map[string]any); ok && reqPerms != nil {
+				granted = reqPerms
+			}
+		}
+		_ = s.rpc.Respond(id, map[string]any{
+			"permissions": granted,
+			"decision":    decision,
+			"approved":    approved,
+		})
+		return
+	}
+	if lowerMethod == "applypatchapproval" || lowerMethod == "execcommandapproval" {
+		var v1Decision any = map[string]any{
+			"denied": map[string]any{"rejection": "declined by host policy"},
+		}
+		if approved {
+			v1Decision = "approved"
+		}
+		_ = s.rpc.Respond(id, map[string]any{
+			"decision": v1Decision,
+			"approved": approved,
+		})
+		return
 	}
 	_ = s.rpc.Respond(id, map[string]any{
 		"decision": decision,

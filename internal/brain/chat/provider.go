@@ -211,7 +211,7 @@ func (p *RunnerFallbackProvider) Detect(ctx context.Context) []HarnessInfo {
 			info.Models = []string{"gpt-5-codex", "o4-mini", "gpt-4.1"}
 		case HarnessAgy:
 			info.Protocol = "stream-json"
-			info.Models = []string{"gemini-2.5-pro", "gemini-2.5-flash"}
+			info.Models = []string{"gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-high"}
 		default:
 			info.Protocol = "http-api"
 		}
