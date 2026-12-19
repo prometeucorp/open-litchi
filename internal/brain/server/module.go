@@ -18,6 +18,7 @@ import (
 	brainslack "github.com/prometeucorp/open-litchi/internal/brain/slack"
 	brainstore "github.com/prometeucorp/open-litchi/internal/brain/store"
 	"github.com/prometeucorp/open-litchi/internal/brain/workspace"
+	"github.com/prometeucorp/open-litchi/internal/harness"
 	"github.com/prometeucorp/open-litchi/internal/hub"
 )
 
@@ -176,7 +177,11 @@ func Attach(h *hub.Hub, cfg Config) (*Module, error) {
 
 	chatProv := cfg.ChatProvider
 	if chatProv == nil {
-		chatProv = chat.NewRunnerFallbackProvider(runner)
+		if cfg.AgentRunner != nil {
+			chatProv = chat.NewRunnerFallbackProvider(runner)
+		} else {
+			chatProv = chat.NewHarnessProvider(harness.NewRegistry(lookupSecretSync))
+		}
 	}
 	chatMgr, err := chat.NewManager(chat.ManagerConfig{
 		Store:           bs,
