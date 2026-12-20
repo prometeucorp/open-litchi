@@ -225,6 +225,41 @@ CREATE TABLE IF NOT EXISTS brain_calibration_cases (
 
 CREATE INDEX IF NOT EXISTS idx_brain_calibration_cases_created
 	ON brain_calibration_cases(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS brain_chat_sessions (
+	id TEXT PRIMARY KEY,
+	flow_id TEXT NOT NULL DEFAULT '',
+	flow_run_id TEXT NOT NULL DEFAULT '',
+	title TEXT NOT NULL DEFAULT '',
+	harness TEXT NOT NULL DEFAULT '',
+	model TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'idle',
+	external_session_id TEXT NOT NULL DEFAULT '',
+	draft_flow_json TEXT NOT NULL DEFAULT '',
+	draft_rev INTEGER NOT NULL DEFAULT 0,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_brain_chat_sessions_flow
+	ON brain_chat_sessions(flow_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_brain_chat_sessions_updated
+	ON brain_chat_sessions(updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS brain_chat_messages (
+	id TEXT PRIMARY KEY,
+	session_id TEXT NOT NULL REFERENCES brain_chat_sessions(id) ON DELETE CASCADE,
+	role TEXT NOT NULL,
+	content TEXT NOT NULL DEFAULT '',
+	thought TEXT NOT NULL DEFAULT '',
+	tool_calls_json TEXT NOT NULL DEFAULT '[]',
+	draft_diff_json TEXT NOT NULL DEFAULT '',
+	workspace_mutations_json TEXT NOT NULL DEFAULT '[]',
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_brain_chat_messages_session
+	ON brain_chat_messages(session_id, created_at ASC);
 `
 
 func (s *Store) migrate(ctx context.Context) error {

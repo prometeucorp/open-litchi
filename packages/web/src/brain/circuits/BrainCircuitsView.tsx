@@ -9,6 +9,7 @@ import {
   type WheelEvent as ReactWheelEvent,
 } from 'react';
 import {
+  AlertCircle,
   ArrowDown,
   ArrowLeft,
   ArrowUp,
@@ -26,28 +27,34 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Send,
+  Sparkles,
   Terminal,
   Trash2,
   X,
   Zap,
 } from 'lucide-react';
 import { Badge, Button, EmptyState } from '../../shared/components/ui';
-import { brainApi } from '../api';
+import { brainApi, normalizeActionItem, normalizeFlowRun, normalizeFlowSpec } from '../api';
 import { BrainTopBar } from '../components/BrainTopBar';
 import { JevSignalGrid } from '../components/JevSignalGrid';
 import { formatChannelTitle } from '../format';
 import type {
   ActionItem,
   AgentSpec,
+  BrainChatStreamEvent,
+  BrainDraftDiff,
   BrainNodeType,
   BrainProjectOption,
+  BrainWorkspaceMutation,
   CalibrationCase,
   ContextDoc,
   FlowRun,
   FlowSpec,
   GateCondition,
+  HarnessStatus,
   IncomingThread,
   NodeSpec,
   NodeTrace,
@@ -56,6 +63,16 @@ import type {
   SlackChannelKind,
 } from '../types';
 import { parseFlowYamlPreview, serializeFlowToYaml } from '../yaml';
+import {
+  flowsDifferIncludingPositions,
+  flowsMeaningfullyDiffer,
+  threeWayMergeFlows,
+} from './flowDraftMerge';
+import {
+  WorkflowCopilotDrawer,
+  type DraftUpdateMeta,
+  type PendingCanvasDraftBanner,
+} from './WorkflowCopilotDrawer';
 
 const NODE_WIDTH = 228;
 const PORT_Y_OFFSET = 44;
@@ -581,8 +598,103 @@ export interface BrainCircuitsViewProps {
   simulateCaseId: string | null;
   threads: IncomingThread[];
   projects: BrainProjectOption[];
+  harnesses?: HarnessStatus[];
+  onRefreshBrainConfig?: () => void | Promise<void>;
+  subscribeChatEvents?: (cb: (ev: BrainChatStreamEvent) => void) => () => void;
   onToggleLive: (next: boolean) => void;
   onSelectFlowId: (flowId: string | null) => void;
+}
+
+interface AiNodeDiffState {
+  addedNodeIds: Set<string>;
+  updatedNodeIds: Set<string>;
+  addedEdgeIds: Set<string>;
+  summary: string;
+}
+
+function cloneFlowSnapshot(flow: FlowSpec): FlowSpec {
+  return {
+    ...flow,
+    nodes: flow.nodes.map((n) => ({
+      ...n,
+      position: { ...n.position },
+      config: JSON.parse(JSON.stringify(n.config || {})) as Record<string, unknown>,
+    })),
+    edges: flow.edges.map((e) => ({ ...e })),
+  };
+}
+
+function buildAiCanvasDiff(
+  prev: FlowSpec,
+  next: FlowSpec,
+  incoming?: BrainDraftDiff,
+): AiNodeDiffState {
+  const prevById = new Map(prev.nodes.map((n) => [n.id, n]));
+  const nextById = new Map(next.nodes.map((n) => [n.id, n]));
+  const prevEdgeIds = new Set(prev.edges.map((e) => e.id));
+
+  const addedNodeIds = new Set<string>(incoming?.added_node_ids ?? []);
+  const updatedNodeIds = new Set<string>(incoming?.updated_node_ids ?? []);
+  const addedEdgeIds = new Set<string>(incoming?.added_edge_ids ?? []);
+  let removedCount = incoming?.removed_node_ids?.length ?? 0;
+
+  if (
+    !incoming ||
+    (addedNodeIds.size === 0 &&
+      updatedNodeIds.size === 0 &&
+      removedCount === 0 &&
+      addedEdgeIds.size === 0)
+  ) {
+    removedCount = 0;
+    for (const n of next.nodes) {
+      const old = prevById.get(n.id);
+      if (!old) {
+        addedNodeIds.add(n.id);
+      } else if (
+        old.label !== n.label ||
+        old.type !== n.type ||
+        JSON.stringify(old.config) !== JSON.stringify(n.config)
+      ) {
+        updatedNodeIds.add(n.id);
+      }
+    }
+    for (const old of prev.nodes) {
+      if (!nextById.has(old.id)) {
+        removedCount += 1;
+      }
+    }
+    for (const e of next.edges) {
+      if (!prevEdgeIds.has(e.id)) {
+        addedEdgeIds.add(e.id);
+      }
+    }
+  }
+
+  let summary = incoming?.summary?.trim() || '';
+  if (!summary) {
+    const parts: string[] = [];
+    if (addedNodeIds.size > 0) {
+      parts.push(`+${addedNodeIds.size} ${addedNodeIds.size === 1 ? 'nó' : 'nós'}`);
+    }
+    if (updatedNodeIds.size > 0) {
+      parts.push(
+        `~${updatedNodeIds.size} ${updatedNodeIds.size === 1 ? 'editado' : 'editados'}`,
+      );
+    }
+    if (removedCount > 0) {
+      parts.push(
+        `-${removedCount} ${removedCount === 1 ? 'removido' : 'removidos'}`,
+      );
+    }
+    summary = parts.length > 0 ? parts.join(', ') : 'Fluxo atualizado';
+  }
+
+  return {
+    addedNodeIds,
+    updatedNodeIds,
+    addedEdgeIds,
+    summary,
+  };
 }
 
 export function BrainCircuitsView({
@@ -594,6 +706,9 @@ export function BrainCircuitsView({
   simulateCaseId,
   threads,
   projects,
+  harnesses = [],
+  onRefreshBrainConfig,
+  subscribeChatEvents,
   onToggleLive,
   onSelectFlowId,
 }: BrainCircuitsViewProps) {
@@ -656,6 +771,24 @@ export function BrainCircuitsView({
   const [loadingRunDetailId, setLoadingRunDetailId] = useState<string | null>(null);
   const [inputPaneTab, setInputPaneTab] = useState<InspectorDataTab>('visual');
   const [outputPaneTab, setOutputPaneTab] = useState<InspectorDataTab>('visual');
+
+  // Workflow Copilot Drawer, Draft Revision, AI Visual Diff & Undo Stack
+  const [copilotOpen, setCopilotOpen] = useState(false);
+  const [copilotRunning, setCopilotRunning] = useState(false);
+  const [copilotFocusNonce, setCopilotFocusNonce] = useState(0);
+  const [copilotFreshNonce, setCopilotFreshNonce] = useState(0);
+  const [pinnedRun, setPinnedRun] = useState<FlowRun | null>(null);
+  const [draftRev, setDraftRev] = useState(0);
+  const [aiUndoStack, setAiUndoStack] = useState<FlowSpec[]>([]);
+  const [aiNodeDiff, setAiNodeDiff] = useState<AiNodeDiffState | null>(null);
+  const [pendingDraftConflict, setPendingDraftConflict] =
+    useState<PendingCanvasDraftBanner | null>(null);
+
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+  const manualEditRevRef = useRef(0);
+  const sentBaseManualRevRef = useRef(0);
+  const sentBaseFlowRef = useRef<FlowSpec | null>(null);
 
   const [toast, setToast] = useState<{
     message: string;
@@ -725,6 +858,7 @@ export function BrainCircuitsView({
   const clearActiveRun = useCallback(() => {
     clearReplayHighlights();
     setLastSimRun(null);
+    setPinnedRun(null);
     setLastProposedActions([]);
   }, [clearReplayHighlights]);
 
@@ -815,11 +949,17 @@ export function BrainCircuitsView({
 
         if (selectedFlowId && fl.some((f) => f.id === selectedFlowId)) {
           const target = fl.find((f) => f.id === selectedFlowId)!;
+          sentBaseFlowRef.current = cloneFlowSnapshot(target);
+          manualEditRevRef.current = 0;
+          sentBaseManualRevRef.current = 0;
           setOpenFlowId(target.id);
           scheduleFit(target);
         } else if (simulateThreadId || simulateCaseId) {
           const target = fl.find((f) => f.enabled) ?? fl[0] ?? null;
           if (target) {
+            sentBaseFlowRef.current = cloneFlowSnapshot(target);
+            manualEditRevRef.current = 0;
+            sentBaseManualRevRef.current = 0;
             setOpenFlowId(target.id);
             scheduleFit(target);
           }
@@ -859,7 +999,15 @@ export function BrainCircuitsView({
     if (selectedFlowId !== openFlowId && flows.some((f) => f.id === selectedFlowId)) {
       const target = flows.find((f) => f.id === selectedFlowId)!;
       setOpenFlowId(target.id);
+      dirtyRef.current = false;
       setDirty(false);
+      setDraftRev(0);
+      manualEditRevRef.current = 0;
+      sentBaseManualRevRef.current = 0;
+      sentBaseFlowRef.current = cloneFlowSnapshot(target);
+      setPendingDraftConflict(null);
+      setAiUndoStack([]);
+      setAiNodeDiff(null);
       setEditingNodeId(null);
       setSelectedEdgeId(null);
       setHoveredEdgeId(null);
@@ -912,7 +1060,12 @@ export function BrainCircuitsView({
           return updated;
         }),
       );
-      if (markDirty) setDirty(true);
+      if (markDirty) {
+        manualEditRevRef.current += 1;
+        dirtyRef.current = true;
+        setDirty(true);
+        setDraftRev((r) => r + 1);
+      }
     },
     [],
   );
@@ -1028,9 +1181,21 @@ export function BrainCircuitsView({
     [updateOpenFlowDraft],
   );
 
-  // Escape & Delete/Backspace keyboard shortcuts
+  // Cmd+J / Ctrl+J Copilot toggle, Escape & Delete/Backspace keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
+      if (openFlowRef.current && (ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'j') {
+        ev.preventDefault();
+        setCopilotOpen((prev) => {
+          const next = !prev;
+          if (next) {
+            setCopilotFocusNonce((n) => n + 1);
+          }
+          return next;
+        });
+        return;
+      }
+
       if (ev.key === 'Escape') {
         if (editingNodeId) {
           ev.preventDefault();
@@ -1121,7 +1286,10 @@ export function BrainCircuitsView({
     };
   };
 
-  const handleOpenFlow = (flow: FlowSpec) => {
+  const handleOpenFlow = (
+    flow: FlowSpec,
+    opts?: { openCopilot?: boolean; startFreshChat?: boolean },
+  ) => {
     setOpenFlowId(flow.id);
     onSelectFlowId(flow.id);
     setSelectedNodeId(null);
@@ -1132,8 +1300,23 @@ export function BrainCircuitsView({
     setTestPopoverOpen(false);
     setCanvasViewMode('editor');
     setFlowRuns([]);
+    dirtyRef.current = false;
     setDirty(false);
+    setDraftRev(0);
+    manualEditRevRef.current = 0;
+    sentBaseManualRevRef.current = 0;
+    sentBaseFlowRef.current = cloneFlowSnapshot(flow);
+    setPendingDraftConflict(null);
+    setAiUndoStack([]);
+    setAiNodeDiff(null);
     clearActiveRun();
+    if (opts?.startFreshChat) {
+      setCopilotFreshNonce((n) => n + 1);
+    }
+    if (opts?.openCopilot) {
+      setCopilotOpen(true);
+      setCopilotFocusNonce((n) => n + 1);
+    }
     scheduleFit(flow);
   };
 
@@ -1145,7 +1328,16 @@ export function BrainCircuitsView({
     setTestPopoverOpen(false);
     setCanvasViewMode('editor');
     setFlowRuns([]);
+    dirtyRef.current = false;
     setDirty(false);
+    setDraftRev(0);
+    manualEditRevRef.current = 0;
+    sentBaseManualRevRef.current = 0;
+    sentBaseFlowRef.current = null;
+    setPendingDraftConflict(null);
+    setAiUndoStack([]);
+    setAiNodeDiff(null);
+    setCopilotOpen(false);
     clearActiveRun();
     onSelectFlowId(null);
   };
@@ -1179,6 +1371,7 @@ export function BrainCircuitsView({
     async (run: FlowRun) => {
       clearReplayAnimations();
       setLastSimRun(run);
+      setPinnedRun(run);
       const activeFlow = openFlowRef.current;
       if (activeFlow) {
         const vis = computeRunVisuals(activeFlow, run);
@@ -1192,6 +1385,7 @@ export function BrainCircuitsView({
       try {
         const detail = await brainApi.getRun(run.id);
         setLastSimRun(detail.run);
+        setPinnedRun(detail.run);
         setLastProposedActions(detail.actions);
         const currFlow = openFlowRef.current;
         if (currFlow) {
@@ -1206,6 +1400,255 @@ export function BrainCircuitsView({
       }
     },
     [clearReplayAnimations],
+  );
+
+  const handleInspectRunWithCopilot = useCallback((run: FlowRun) => {
+    setPinnedRun(run);
+    setCopilotOpen(true);
+    setCopilotFocusNonce((n) => n + 1);
+  }, []);
+
+  const refreshWorkspaceAssets = useCallback((kind?: 'agent' | 'context') => {
+    if (!kind || kind === 'agent') {
+      void brainApi
+        .listAgents()
+        .then((ags) => setAgents(ags))
+        .catch(() => {});
+    }
+    if (!kind || kind === 'context') {
+      void brainApi
+        .listContextDocs()
+        .then((docs) => setContextDocs(docs))
+        .catch(() => {});
+    }
+  }, []);
+
+  const applyFlowReplacementToCanvas = useCallback(
+    (
+      current: FlowSpec,
+      targetFlow: FlowSpec,
+      incomingDiff?: BrainDraftDiff,
+      serverDraftRev?: number,
+    ) => {
+      const snapshot = cloneFlowSnapshot(current);
+      setAiUndoStack((prev) => [...prev, snapshot]);
+      const diffInfo = buildAiCanvasDiff(snapshot, targetFlow, incomingDiff);
+
+      openFlowRef.current = targetFlow;
+      setFlows((prev) => prev.map((f) => (f.id === current.id ? targetFlow : f)));
+      dirtyRef.current = true;
+      setDirty(true);
+      setDraftRev((r) => Math.max(r + 1, serverDraftRev ?? 0));
+      setAiNodeDiff(diffInfo);
+      clearReplayHighlights();
+
+      if (diffInfo.addedNodeIds.size > 0) {
+        const vp = viewportRef.current;
+        if (vp) {
+          const rect = vp.getBoundingClientRect();
+          const hasOutOfViewNode = targetFlow.nodes.some((n) => {
+            if (!diffInfo.addedNodeIds.has(n.id)) return false;
+            const sx = panRef.current.x + n.position.x * zoomRef.current;
+            const sy = panRef.current.y + n.position.y * zoomRef.current;
+            return sx < 12 || sy < 12 || sx > rect.width - 110 || sy > rect.height - 80;
+          });
+          if (hasOutOfViewNode) {
+            scheduleFit(targetFlow);
+          }
+        }
+      }
+    },
+    [clearReplayHighlights, scheduleFit],
+  );
+
+  const handleCopilotTurnDispatched = useCallback((sentDraftFlow: FlowSpec) => {
+    sentBaseFlowRef.current = cloneFlowSnapshot(sentDraftFlow);
+    sentBaseManualRevRef.current = manualEditRevRef.current;
+    setPendingDraftConflict(null);
+  }, []);
+
+  const handleAiDraftUpdated = useCallback(
+    (
+      incomingDraft: FlowSpec,
+      incomingDiff?: BrainDraftDiff,
+      meta?: DraftUpdateMeta,
+    ) => {
+      const current = openFlowRef.current;
+      if (!current) return;
+
+      const normalized = normalizeFlowSpec({
+        ...(incomingDraft as unknown as Record<string, unknown>),
+        id: current.id,
+      });
+      const nextFlow: FlowSpec = {
+        ...normalized,
+        id: current.id,
+        raw_yaml: undefined,
+        updated_at: current.updated_at,
+      };
+
+      if (meta?.mode === 'session_load') {
+        if (!flowsMeaningfullyDiffer(current, nextFlow)) {
+          if (typeof meta.serverDraftRev === 'number') {
+            setDraftRev((r) => Math.max(r, meta.serverDraftRev!));
+          }
+          sentBaseFlowRef.current = cloneFlowSnapshot(current);
+          sentBaseManualRevRef.current = manualEditRevRef.current;
+          setPendingDraftConflict(null);
+          return;
+        }
+
+        const diskTs = current.updated_at ? Date.parse(current.updated_at) : NaN;
+        const sessTs = meta.sessionUpdatedAt ? Date.parse(meta.sessionUpdatedAt) : NaN;
+        const isDiskNewerThanSession =
+          !Number.isNaN(diskTs) && !Number.isNaN(sessTs) && diskTs > sessTs + 1000;
+
+        if (!dirtyRef.current && !isDiskNewerThanSession) {
+          applyFlowReplacementToCanvas(
+            current,
+            nextFlow,
+            incomingDiff,
+            meta.serverDraftRev,
+          );
+          sentBaseFlowRef.current = cloneFlowSnapshot(nextFlow);
+          sentBaseManualRevRef.current = manualEditRevRef.current;
+          setPendingDraftConflict(null);
+          showNotice('Rascunho salvo da conversa restaurado no canvas.', 'info');
+          return;
+        }
+
+        setPendingDraftConflict({
+          kind: 'session_restore',
+          incomingFlow: nextFlow,
+          incomingDiff,
+          sessionTitle: meta.sessionTitle,
+        });
+        return;
+      }
+
+      const hasUnpushedManualEdits =
+        manualEditRevRef.current > sentBaseManualRevRef.current;
+      const baseFlow = sentBaseFlowRef.current ?? current;
+
+      if (
+        !hasUnpushedManualEdits ||
+        !flowsDifferIncludingPositions(baseFlow, current)
+      ) {
+        applyFlowReplacementToCanvas(
+          current,
+          nextFlow,
+          incomingDiff,
+          meta?.serverDraftRev,
+        );
+        sentBaseFlowRef.current = cloneFlowSnapshot(nextFlow);
+        sentBaseManualRevRef.current = manualEditRevRef.current;
+        setPendingDraftConflict(null);
+        return;
+      }
+
+      const mergeResult = threeWayMergeFlows(baseFlow, current, nextFlow);
+      if (mergeResult.status === 'clean') {
+        applyFlowReplacementToCanvas(
+          current,
+          mergeResult.merged,
+          incomingDiff,
+          meta?.serverDraftRev,
+        );
+        // Rebase sentBaseFlowRef onto the server's latest AI draft while keeping
+        // manualEditRevRef > sentBaseManualRevRef so later AI updates in the same turn
+        // still preserve the user's unpushed manual edits!
+        sentBaseFlowRef.current = cloneFlowSnapshot(nextFlow);
+        setPendingDraftConflict(null);
+        showNotice('Atualização da IA mesclada com suas edições no canvas.', 'info');
+        return;
+      }
+
+      setPendingDraftConflict({
+        kind: 'merge_conflict',
+        incomingFlow: nextFlow,
+        incomingDiff,
+        conflicts: mergeResult.conflicts,
+      });
+      showNotice(
+        'Conflito detectado entre suas edições no canvas e a atualização da IA.',
+        'info',
+      );
+    },
+    [applyFlowReplacementToCanvas, showNotice],
+  );
+
+  const handleAcceptDraftConflict = useCallback(() => {
+    const conflict = pendingDraftConflict;
+    const current = openFlowRef.current;
+    if (!conflict || !current) {
+      setPendingDraftConflict(null);
+      return;
+    }
+    applyFlowReplacementToCanvas(current, conflict.incomingFlow, conflict.incomingDiff);
+    sentBaseFlowRef.current = cloneFlowSnapshot(conflict.incomingFlow);
+    sentBaseManualRevRef.current = manualEditRevRef.current;
+    setPendingDraftConflict(null);
+    showNotice(
+      conflict.kind === 'merge_conflict'
+        ? 'Versão da IA aplicada ao canvas.'
+        : 'Rascunho salvo restaurado no canvas.',
+      'info',
+    );
+  }, [applyFlowReplacementToCanvas, pendingDraftConflict, showNotice]);
+
+  const handleDismissDraftConflict = useCallback(() => {
+    setPendingDraftConflict(null);
+  }, []);
+
+  useEffect(() => {
+    if (aiUndoStack.length === 0) {
+      setAiNodeDiff(null);
+    }
+  }, [aiUndoStack.length]);
+
+  const handleUndoAiDraft = useCallback(() => {
+    setAiUndoStack((prevStack) => {
+      if (prevStack.length === 0) return prevStack;
+      const restored = prevStack[prevStack.length - 1];
+      openFlowRef.current = restored;
+      setFlows((list) => list.map((f) => (f.id === restored.id ? restored : f)));
+      manualEditRevRef.current += 1;
+      dirtyRef.current = true;
+      setDirty(true);
+      setDraftRev((r) => r + 1);
+      return prevStack.slice(0, -1);
+    });
+    setAiNodeDiff(null);
+    setPendingDraftConflict(null);
+    clearReplayHighlights();
+    showNotice('Alteração da IA desfeita no canvas.', 'info');
+  }, [clearReplayHighlights, showNotice]);
+
+  const handleAiSimulationCompleted = useCallback(
+    (rawRun: FlowRun, rawActions: ActionItem[]) => {
+      const run = normalizeFlowRun(rawRun);
+      const actions = (rawActions || []).map(normalizeActionItem);
+      clearReplayAnimations();
+      setLastSimRun(run);
+      setPinnedRun(run);
+      setLastProposedActions(actions);
+      setFlowRuns((prev) => [run, ...prev.filter((r) => r.id !== run.id)].slice(0, 30));
+      const currFlow = openFlowRef.current;
+      if (currFlow) {
+        const vis = computeRunVisuals(currFlow, run);
+        setNodeVisuals(vis.nodes);
+        setEdgeVisuals(vis.edges);
+      }
+      setShowResultCard(true);
+    },
+    [clearReplayAnimations],
+  );
+
+  const handleAiWorkspaceMutated = useCallback(
+    (mut: BrainWorkspaceMutation) => {
+      refreshWorkspaceAssets(mut.kind);
+    },
+    [refreshWorkspaceAssets],
   );
 
   const handleSaveOpenFlow = async (rawYamlOverride?: string) => {
@@ -1224,7 +1667,13 @@ export function BrainCircuitsView({
           .sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id)),
       );
       setOpenFlowId(saved.id);
+      dirtyRef.current = false;
       setDirty(false);
+      sentBaseFlowRef.current = cloneFlowSnapshot(saved);
+      sentBaseManualRevRef.current = manualEditRevRef.current;
+      setPendingDraftConflict(null);
+      setAiNodeDiff(null);
+      setAiUndoStack([]);
       if (rawYamlOverride !== undefined) {
         setYamlModalOpen(false);
       }
@@ -1242,10 +1691,17 @@ export function BrainCircuitsView({
   const handleApplyYamlModal = () => {
     if (!openFlow) return;
     try {
-      const parsed = parseFlowYamlPreview(yamlDraft, openFlow);
+      const parsedRaw = parseFlowYamlPreview(yamlDraft, openFlow);
+      const parsed: FlowSpec =
+        parsedRaw.id === openFlow.id
+          ? parsedRaw
+          : { ...parsedRaw, id: openFlow.id, raw_yaml: undefined };
       openFlowRef.current = parsed;
       setFlows((prev) => prev.map((f) => (f.id === openFlow.id ? parsed : f)));
+      manualEditRevRef.current += 1;
+      dirtyRef.current = true;
       setDirty(true);
+      setDraftRev((r) => r + 1);
       setYamlModalOpen(false);
       clearReplayHighlights();
       showNotice('YAML aplicado ao canvas.', 'info');
@@ -1254,7 +1710,7 @@ export function BrainCircuitsView({
     }
   };
 
-  const handleCreateNewFlow = async () => {
+  const handleCreateNewFlow = async (opts?: { openCopilot?: boolean }) => {
     const nextPrio =
       flows.length > 0 ? Math.min(95, Math.max(...flows.map((f) => f.priority)) + 10) : 50;
     const slug = `${nextPrio}-fluxo-${Math.floor(100 + Math.random() * 899)}`;
@@ -1345,7 +1801,10 @@ export function BrainCircuitsView({
       setFlows((prev) =>
         [...prev, created].sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id)),
       );
-      handleOpenFlow(created);
+      handleOpenFlow(created, {
+        openCopilot: Boolean(opts?.openCopilot),
+        startFreshChat: Boolean(opts?.openCopilot),
+      });
     } catch (err) {
       showNotice(
         err instanceof Error ? err.message : 'Falha ao criar fluxo.',
@@ -1563,6 +2022,7 @@ export function BrainCircuitsView({
         });
 
         setLastSimRun(res.run);
+        setPinnedRun(res.run);
         setLastProposedActions(res.proposed_actions);
         setFlowRuns((prev) =>
           [res.run, ...prev.filter((r) => r.id !== res.run.id)].slice(0, 30),
@@ -1781,14 +2241,24 @@ export function BrainCircuitsView({
           togglingLive={togglingLive}
           wsConnected={wsConnected}
           rightSlot={
-            <Button
-              variant="primary"
-              size="xs"
-              icon={<Plus className="h-3.5 w-3.5" />}
-              onClick={() => void handleCreateNewFlow()}
-            >
-              Novo fluxo
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="secondary"
+                size="xs"
+                icon={<Sparkles className="h-3.5 w-3.5 text-accent" />}
+                onClick={() => void handleCreateNewFlow({ openCopilot: true })}
+              >
+                Criar com IA
+              </Button>
+              <Button
+                variant="primary"
+                size="xs"
+                icon={<Plus className="h-3.5 w-3.5" />}
+                onClick={() => void handleCreateNewFlow()}
+              >
+                Novo fluxo
+              </Button>
+            </div>
           }
           onToggleLive={onToggleLive}
         />
@@ -1802,14 +2272,24 @@ export function BrainCircuitsView({
                   title="Nenhum fluxo configurado"
                   description="Crie um fluxo para definir como o Brain classifica e responde conversas."
                   action={
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      icon={<Plus className="h-3.5 w-3.5" />}
-                      onClick={() => void handleCreateNewFlow()}
-                    >
-                      Novo fluxo
-                    </Button>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        icon={<Sparkles className="h-3.5 w-3.5 text-accent" />}
+                        onClick={() => void handleCreateNewFlow({ openCopilot: true })}
+                      >
+                        Criar com IA
+                      </Button>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        icon={<Plus className="h-3.5 w-3.5" />}
+                        onClick={() => void handleCreateNewFlow()}
+                      >
+                        Novo fluxo
+                      </Button>
+                    </div>
                   }
                 />
               </div>
@@ -1933,6 +2413,9 @@ export function BrainCircuitsView({
         editingNodeTrace?.output?.fallback_only === true ||
         (editingNode.type === 'outbox' && hasFallbackInRun)),
   );
+  const selectedNode = selectedNodeId
+    ? openFlow.nodes.find((n) => n.id === selectedNodeId) ?? null
+    : null;
 
   return (
     <div className="flex h-full flex-1 flex-col overflow-hidden bg-canvas text-ink">
@@ -2050,6 +2533,64 @@ export function BrainCircuitsView({
               </Button>
             )}
 
+            {!copilotOpen && pendingDraftConflict && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCopilotOpen(true);
+                  setCopilotFocusNonce((n) => n + 1);
+                }}
+                title="Revisar rascunho ou conflito pendente da IA"
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-status-attention/45 bg-status-attention-soft px-2 text-[11.5px] font-medium text-status-attention transition-colors hover:bg-status-attention-soft/80 cursor-pointer"
+              >
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {pendingDraftConflict.kind === 'merge_conflict'
+                    ? 'Conflito IA'
+                    : 'Rascunho IA'}
+                </span>
+              </button>
+            )}
+
+            {!copilotOpen && aiUndoStack.length > 0 && (
+              <Button
+                variant="ghost"
+                size="xs"
+                icon={<RotateCcw className="h-3 w-3" />}
+                onClick={handleUndoAiDraft}
+                title="Desfazer última alteração da IA no canvas"
+              >
+                Desfazer IA
+              </Button>
+            )}
+
+            <button
+              type="button"
+              title="Chat IA (⌘J / Ctrl+J)"
+              aria-pressed={copilotOpen}
+              onClick={() =>
+                setCopilotOpen((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    setCopilotFocusNonce((n) => n + 1);
+                  }
+                  return next;
+                })
+              }
+              className={`inline-flex h-7 items-center gap-1.5 rounded-md border px-2 text-[11.5px] font-medium transition-colors cursor-pointer ${
+                copilotOpen
+                  ? 'border-accent/45 bg-accent-soft text-accent'
+                  : 'border-line bg-surface text-ink hover:border-line-strong hover:bg-elevated'
+              }`}
+            >
+              {copilotRunning ? (
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5 shrink-0 text-accent" />
+              )}
+              <span>Chat IA</span>
+            </button>
+
             <Button
               variant="ghost"
               size="xs"
@@ -2081,8 +2622,9 @@ export function BrainCircuitsView({
         onToggleLive={onToggleLive}
       />
 
-      {/* Full-Bleed Canvas Stage + Isolated Sibling Floating Overlays */}
-      <div className="relative flex-1 overflow-hidden bg-canvas">
+      {/* Side-by-Side Workspace: Left = Full-Bleed Canvas Stage + Floating Overlays, Right = Docked Copilot Drawer */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div className="relative min-w-0 flex-1 overflow-hidden bg-canvas">
         {/* Interactive Pan/Zoom World ONLY */}
         <div
           ref={viewportRef}
@@ -2119,9 +2661,10 @@ export function BrainCircuitsView({
               const isSel = selectedEdgeId === edge.id;
               const isHov = !tempWire && hoveredEdgeId === edge.id;
               const vis = edgeVisuals[edge.id];
+              const isAiNewEdge = Boolean(aiNodeDiff?.addedEdgeIds.has(edge.id));
 
-              let stroke = 'rgba(156, 163, 178, 0.36)';
-              let strokeWidth = 2;
+              let stroke = isAiNewEdge ? 'rgba(62, 207, 142, 0.58)' : 'rgba(156, 163, 178, 0.36)';
+              let strokeWidth = isAiNewEdge ? 2.3 : 2;
               let dashArray: string | undefined;
               let extraCls = '';
 
@@ -2197,6 +2740,8 @@ export function BrainCircuitsView({
               const meta = BLOCK_META[node.type] ?? BLOCK_META.gate;
               const isSel = selectedNodeId === node.id || editingNodeId === node.id;
               const vis = nodeVisuals[node.id];
+              const isAiAdded = Boolean(aiNodeDiff?.addedNodeIds.has(node.id));
+              const isAiUpdated = !isAiAdded && Boolean(aiNodeDiff?.updatedNodeIds.has(node.id));
               const hasInPort = node.type !== 'trigger';
               const hasOutPort = node.type !== 'outbox';
 
@@ -2213,6 +2758,12 @@ export function BrainCircuitsView({
                 cardBorderCls = 'border-dashed border-line opacity-50';
               } else if (isSel) {
                 cardBorderCls = 'border-accent shadow-[0_0_0_3px_var(--accent-soft)]';
+              } else if (isAiAdded) {
+                cardBorderCls =
+                  'border-status-success/75 ring-2 ring-status-success/25 hover:border-status-success';
+              } else if (isAiUpdated) {
+                cardBorderCls =
+                  'border-status-attention/75 ring-2 ring-status-attention/25 hover:border-status-attention';
               }
 
               return (
@@ -2246,6 +2797,17 @@ export function BrainCircuitsView({
                   }}
                   className={`group/node absolute rounded-xl border-[1.5px] bg-surface shadow-md transition-all cursor-pointer active:cursor-grabbing ${cardBorderCls} ${cardAnimCls}`}
                 >
+                  {(isAiAdded || isAiUpdated) && (
+                    <span
+                      className={`pointer-events-none absolute -top-2.5 right-2.5 z-20 inline-flex items-center rounded-full border bg-surface px-1.5 py-0.2 font-mono text-[9.5px] font-semibold shadow-xs ${
+                        isAiAdded
+                          ? 'border-status-success/45 text-status-success'
+                          : 'border-status-attention/45 text-status-attention'
+                      }`}
+                    >
+                      {isAiAdded ? '+ Novo' : '~ Editado'}
+                    </span>
+                  )}
                   {hasInPort && (
                     <div
                       data-port-in={node.id}
@@ -2536,7 +3098,7 @@ export function BrainCircuitsView({
             data-no-wheel="1"
             onPointerDown={(e) => e.stopPropagation()}
             onWheel={(e) => e.stopPropagation()}
-            className="absolute top-3.5 left-1/2 z-20 inline-flex max-w-[calc(100vw-8rem)] -translate-x-1/2 items-center gap-2 rounded-full border border-line bg-surface/95 px-3 py-1 text-[11.5px] shadow-popover backdrop-blur-sm"
+            className="absolute top-3.5 left-1/2 z-20 inline-flex max-w-[calc(100%-6rem)] -translate-x-1/2 items-center gap-2 rounded-full border border-line bg-surface/95 px-3 py-1 text-[11.5px] whitespace-nowrap shadow-popover backdrop-blur-sm"
           >
             <span
               className={`h-2 w-2 shrink-0 rounded-full ${
@@ -2547,12 +3109,22 @@ export function BrainCircuitsView({
                     : 'bg-status-success'
               }`}
             />
-            <span className="font-mono text-[11px] font-semibold text-ink tabular-nums">
+            <span className="shrink-0 font-mono text-[11px] font-semibold whitespace-nowrap text-ink tabular-nums">
               {lastSimRun.mode === 'live' ? 'Live' : 'Teste'} · {lastSimRun.duration_ms}ms
             </span>
-            <span className="hidden truncate text-ink-secondary md:inline">
+            <span className="hidden truncate text-ink-secondary lg:inline">
               · Clique em um nó para ver Entrada e Saída
             </span>
+            {!(copilotOpen && pinnedRun?.id === lastSimRun.id) && (
+              <button
+                type="button"
+                onClick={() => handleInspectRunWithCopilot(lastSimRun)}
+                className="inline-flex h-5 shrink-0 items-center gap-1 rounded-full border border-accent/35 bg-accent-soft px-2 text-[10.8px] font-semibold whitespace-nowrap text-accent transition-colors hover:border-accent hover:bg-accent hover:text-accent-fg cursor-pointer"
+              >
+                <Sparkles className="h-2.5 w-2.5" />
+                <span>Conversar com IA</span>
+              </button>
+            )}
             <button
               type="button"
               title="Limpar trace"
@@ -2965,6 +3537,15 @@ export function BrainCircuitsView({
                 )}
               </div>
               <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => handleInspectRunWithCopilot(lastSimRun)}
+                  title="Analisar execução com o Copilot IA"
+                  className="inline-flex h-6 items-center gap-1 rounded-md border border-accent/35 bg-accent-soft px-2 text-[11px] font-semibold text-accent transition-colors hover:border-accent hover:bg-accent hover:text-accent-fg cursor-pointer"
+                >
+                  <Sparkles className="h-3 w-3" />
+                  <span>Conversar com IA</span>
+                </button>
                 {hasFallbackInRun && lastSimRun.mode !== 'live' && (
                   <button
                     type="button"
@@ -3026,6 +3607,38 @@ export function BrainCircuitsView({
             </div>
           </div>
         )}
+        </div>
+
+        {/* Right-Side Docked Workflow Copilot Drawer */}
+        <WorkflowCopilotDrawer
+          open={copilotOpen}
+          wsConnected={wsConnected}
+          openFlow={openFlow}
+          draftRev={draftRev}
+          selectedNode={selectedNode}
+          pinnedRun={pinnedRun}
+          harnesses={harnesses}
+          focusNonce={copilotFocusNonce}
+          startFreshNonce={copilotFreshNonce}
+          canUndoDraft={aiUndoStack.length > 0}
+          pendingDraftConflict={pendingDraftConflict}
+          onUndoDraft={handleUndoAiDraft}
+          onAcceptDraftConflict={handleAcceptDraftConflict}
+          onDismissDraftConflict={handleDismissDraftConflict}
+          onTurnDispatched={handleCopilotTurnDispatched}
+          onRestorePinnedRun={setPinnedRun}
+          onClose={() => setCopilotOpen(false)}
+          onClearPinnedRun={() => setPinnedRun(null)}
+          onClearSelectedNode={() => setSelectedNodeId(null)}
+          onRefreshBrainConfig={onRefreshBrainConfig}
+          subscribeChatEvents={subscribeChatEvents}
+          onDraftUpdated={handleAiDraftUpdated}
+          onSimulationCompleted={handleAiSimulationCompleted}
+          onWorkspaceMutated={handleAiWorkspaceMutated}
+          onWorkspaceReverted={(kind) => refreshWorkspaceAssets(kind)}
+          onRunningChange={setCopilotRunning}
+          onNotice={showNotice}
+        />
       </div>
 
       {/* Node Configuration / n8n 3-Column Inspector Modal (Opens on Click, Never on Drag) */}
@@ -3094,7 +3707,19 @@ export function BrainCircuitsView({
                   </span>
                 </div>
 
-                <div className="flex shrink-0 items-center gap-1">
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedNodeId(editingNode.id);
+                      setEditingNodeId(null);
+                      handleInspectRunWithCopilot(lastSimRun);
+                    }}
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-accent/35 bg-accent-soft px-2.5 text-[11.5px] font-semibold text-accent transition-colors hover:border-accent hover:bg-accent hover:text-accent-fg cursor-pointer"
+                  >
+                    <Sparkles className="h-3 w-3" />
+                    <span>Conversar com IA</span>
+                  </button>
                   <button
                     type="button"
                     title="Excluir nó"
@@ -3292,6 +3917,20 @@ export function BrainCircuitsView({
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    title="Editar este nó com IA"
+                    onClick={() => {
+                      setSelectedNodeId(editingNode.id);
+                      setEditingNodeId(null);
+                      setCopilotOpen(true);
+                      setCopilotFocusNonce((n) => n + 1);
+                    }}
+                    className="inline-flex h-7 items-center gap-1 rounded-md border border-line bg-canvas px-2 text-[11.5px] font-medium text-ink-secondary transition-colors hover:border-accent/40 hover:text-ink cursor-pointer"
+                  >
+                    <Sparkles className="h-3 w-3 text-accent" />
+                    <span>Chat IA</span>
+                  </button>
                   <button
                     type="button"
                     title="Excluir nó"

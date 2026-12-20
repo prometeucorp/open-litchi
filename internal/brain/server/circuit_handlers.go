@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/prometeucorp/open-litchi/internal/brain/agents"
+	"github.com/prometeucorp/open-litchi/internal/brain/chat"
 	"github.com/prometeucorp/open-litchi/internal/brain/circuit"
 	brainslack "github.com/prometeucorp/open-litchi/internal/brain/slack"
 	brainstore "github.com/prometeucorp/open-litchi/internal/brain/store"
@@ -23,12 +23,12 @@ import (
 
 // BrainConfigResponse is returned by GET /api/v1/brain/config & PATCH /api/v1/brain/config.
 type BrainConfigResponse struct {
-	LiveEnabled           bool                   `json:"live_enabled"`
-	BrainDir              string                 `json:"brain_dir"`
-	JevBaseURL            string                 `json:"jev_base_url"`
-	TypesafeKeyConfigured bool                   `json:"typesafe_key_configured"`
-	PendingOverseeTotal   int                    `json:"pending_oversee_total"`
-	Harnesses             []agents.HarnessStatus `json:"harnesses"`
+	LiveEnabled           bool               `json:"live_enabled"`
+	BrainDir              string             `json:"brain_dir"`
+	JevBaseURL            string             `json:"jev_base_url"`
+	TypesafeKeyConfigured bool               `json:"typesafe_key_configured"`
+	PendingOverseeTotal   int                `json:"pending_oversee_total"`
+	Harnesses             []chat.HarnessInfo `json:"harnesses"`
 }
 
 func (m *Module) collectBrainConfig(ctx context.Context) (*BrainConfigResponse, error) {
@@ -43,11 +43,14 @@ func (m *Module) collectBrainConfig(ctx context.Context) (*BrainConfigResponse, 
 		_, typesafeConfigured = m.hub.Vault().LookupKey(ctx, "", "TYPESAFE_API_KEY")
 	}
 
-	var harnesses []agents.HarnessStatus
-	if m.agentRunner != nil {
-		harnesses = m.agentRunner.DetectHarnesses(ctx)
-	} else {
-		harnesses = []agents.HarnessStatus{}
+	var harnesses []chat.HarnessInfo
+	switch {
+	case m.chatMgr != nil:
+		harnesses = m.chatMgr.DetectHarnesses(ctx)
+	case m.agentRunner != nil:
+		harnesses = chat.NewRunnerFallbackProvider(m.agentRunner).Detect(ctx)
+	default:
+		harnesses = []chat.HarnessInfo{}
 	}
 
 	return &BrainConfigResponse{

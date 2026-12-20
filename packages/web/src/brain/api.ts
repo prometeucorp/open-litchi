@@ -4,8 +4,15 @@ import type {
   AgentSpec,
   ApproveActionRequest,
   ApproveActionResponse,
+  BrainChatMessage,
+  BrainChatSession,
+  BrainChatStreamEvent,
+  BrainChatStreamEventType,
+  BrainChatToolCall,
   BrainConfig,
+  BrainDraftDiff,
   BrainNodeType,
+  BrainWorkspaceMutation,
   CalibrationCase,
   ChannelsCatalogResponse,
   ContextDoc,
@@ -96,6 +103,8 @@ export function normalizeFlowSpec(raw: Partial<FlowSpec> & Record<string, unknow
       }))
       .filter((e) => Boolean(e.from) && Boolean(e.to)),
     raw_yaml: typeof raw.raw_yaml === 'string' ? raw.raw_yaml : undefined,
+    updated_at:
+      typeof raw.updated_at === 'string' && raw.updated_at ? raw.updated_at : undefined,
   };
 }
 
@@ -115,7 +124,7 @@ function normalizeBrainConfig(raw: unknown): BrainConfig {
   };
 }
 
-function normalizeFlowRun(raw: unknown): FlowRun {
+export function normalizeFlowRun(raw: unknown): FlowRun {
   const obj = isRecord(raw) ? raw : {};
   return {
     id: typeof obj.id === 'string' ? obj.id : '',
@@ -154,6 +163,209 @@ export function normalizeActionItem(raw: unknown): ActionItem {
     due_at: typeof obj.due_at === 'string' ? obj.due_at : null,
     created_at: typeof obj.created_at === 'string' ? obj.created_at : '',
     updated_at: typeof obj.updated_at === 'string' ? obj.updated_at : '',
+  };
+}
+
+function parseMaybeJson(val: unknown): unknown {
+  if (typeof val === 'string' && val.trim()) {
+    const s = val.trim();
+    if ((s.startsWith('{') && s.endsWith('}')) || (s.startsWith('[') && s.endsWith(']'))) {
+      try {
+        return JSON.parse(s);
+      } catch {
+        return val;
+      }
+    }
+  }
+  return val;
+}
+
+export function normalizeDraftDiff(raw: unknown): BrainDraftDiff | undefined {
+  const parsed = parseMaybeJson(raw);
+  if (!isRecord(parsed)) return undefined;
+  return {
+    added_node_ids: Array.isArray(parsed.added_node_ids) ? parsed.added_node_ids.map(String) : [],
+    updated_node_ids: Array.isArray(parsed.updated_node_ids)
+      ? parsed.updated_node_ids.map(String)
+      : [],
+    removed_node_ids: Array.isArray(parsed.removed_node_ids)
+      ? parsed.removed_node_ids.map(String)
+      : [],
+    added_edge_ids: Array.isArray(parsed.added_edge_ids) ? parsed.added_edge_ids.map(String) : [],
+    removed_edge_ids: Array.isArray(parsed.removed_edge_ids)
+      ? parsed.removed_edge_ids.map(String)
+      : [],
+    summary: typeof parsed.summary === 'string' ? parsed.summary : undefined,
+  };
+}
+
+export function normalizeWorkspaceMutation(raw: unknown): BrainWorkspaceMutation | undefined {
+  const parsed = parseMaybeJson(raw);
+  if (!isRecord(parsed)) return undefined;
+  const kind: 'agent' | 'context' = parsed.kind === 'context' ? 'context' : 'agent';
+  const targetId =
+    typeof parsed.target_id === 'string' && parsed.target_id
+      ? parsed.target_id
+      : isRecord(parsed.agent) && typeof parsed.agent.id === 'string'
+        ? parsed.agent.id
+        : isRecord(parsed.context_doc) && typeof parsed.context_doc.filename === 'string'
+          ? parsed.context_doc.filename
+          : '';
+  return {
+    kind,
+    target_id: targetId,
+    action: typeof parsed.action === 'string' ? parsed.action : undefined,
+    summary: typeof parsed.summary === 'string' ? parsed.summary : undefined,
+    previous_content:
+      typeof parsed.previous_content === 'string' ? parsed.previous_content : undefined,
+    result_content:
+      typeof parsed.result_content === 'string' ? parsed.result_content : undefined,
+    reverted: typeof parsed.reverted === 'boolean' ? parsed.reverted : undefined,
+    agent: isRecord(parsed.agent) ? (parsed.agent as unknown as AgentSpec) : undefined,
+    context_doc: isRecord(parsed.context_doc)
+      ? (parsed.context_doc as unknown as ContextDoc)
+      : undefined,
+  };
+}
+
+export function normalizeChatToolCall(raw: unknown, idx = 0): BrainChatToolCall {
+  const obj = isRecord(raw) ? raw : {};
+  const id =
+    typeof obj.id === 'string' && obj.id
+      ? obj.id
+      : typeof obj.call_id === 'string' && obj.call_id
+        ? obj.call_id
+        : `call_${idx + 1}`;
+  const name =
+    typeof obj.name === 'string' && obj.name
+      ? obj.name
+      : typeof obj.tool_name === 'string' && obj.tool_name
+        ? obj.tool_name
+        : 'tool';
+  const input =
+    obj.input !== undefined ? obj.input : obj.args !== undefined ? obj.args : obj.arguments;
+  const output =
+    obj.output !== undefined
+      ? obj.output
+      : obj.result !== undefined
+        ? obj.result
+        : obj.content;
+  const isErr =
+    Boolean(obj.is_error) || obj.status === 'error' || obj.status === 'failed';
+  const status: BrainChatToolCall['status'] = isErr
+    ? 'error'
+    : obj.status === 'completed' || obj.status === 'done' || output !== undefined
+      ? 'completed'
+      : typeof obj.status === 'string' && obj.status
+        ? obj.status
+        : 'running';
+
+  return {
+    id,
+    call_id: typeof obj.call_id === 'string' && obj.call_id ? obj.call_id : id,
+    name,
+    tool_name: typeof obj.tool_name === 'string' && obj.tool_name ? obj.tool_name : name,
+    status,
+    input,
+    output,
+    content: obj.content,
+    is_error: isErr,
+    error: typeof obj.error === 'string' ? obj.error : undefined,
+  };
+}
+
+export function normalizeChatSession(raw: unknown): BrainChatSession {
+  const obj = isRecord(raw) ? raw : {};
+  const draftRaw = parseMaybeJson(obj.draft_flow ?? obj.draft_flow_json);
+  return {
+    id: typeof obj.id === 'string' ? obj.id : '',
+    flow_id: typeof obj.flow_id === 'string' && obj.flow_id ? obj.flow_id : undefined,
+    flow_run_id:
+      typeof obj.flow_run_id === 'string' && obj.flow_run_id ? obj.flow_run_id : undefined,
+    title: typeof obj.title === 'string' && obj.title ? obj.title : 'Nova conversa',
+    harness: typeof obj.harness === 'string' && obj.harness ? obj.harness : 'claude',
+    model: typeof obj.model === 'string' && obj.model ? obj.model : undefined,
+    status: typeof obj.status === 'string' && obj.status ? obj.status : 'idle',
+    external_session_id:
+      typeof obj.external_session_id === 'string' && obj.external_session_id
+        ? obj.external_session_id
+        : undefined,
+    draft_flow: isRecord(draftRaw)
+      ? normalizeFlowSpec(draftRaw as Partial<FlowSpec> & Record<string, unknown>)
+      : undefined,
+    draft_rev: typeof obj.draft_rev === 'number' ? obj.draft_rev : undefined,
+    last_error: typeof obj.last_error === 'string' ? obj.last_error : undefined,
+    created_at: typeof obj.created_at === 'string' ? obj.created_at : '',
+    updated_at: typeof obj.updated_at === 'string' ? obj.updated_at : '',
+  };
+}
+
+export function normalizeChatMessage(raw: unknown): BrainChatMessage {
+  const obj = isRecord(raw) ? raw : {};
+  const tcRaw = parseMaybeJson(obj.tool_calls ?? obj.tool_calls_json);
+  const diffRaw = obj.draft_diff ?? obj.draft_diff_json;
+  const mutsRaw = parseMaybeJson(obj.workspace_mutations ?? obj.workspace_mutations_json);
+
+  const toolCalls = Array.isArray(tcRaw)
+    ? tcRaw.map((item, idx) => normalizeChatToolCall(item, idx))
+    : undefined;
+  const workspaceMutations = Array.isArray(mutsRaw)
+    ? mutsRaw
+        .map(normalizeWorkspaceMutation)
+        .filter((m): m is BrainWorkspaceMutation => Boolean(m))
+    : undefined;
+
+  return {
+    id: typeof obj.id === 'string' ? obj.id : '',
+    session_id: typeof obj.session_id === 'string' ? obj.session_id : '',
+    role: typeof obj.role === 'string' && obj.role ? obj.role : 'assistant',
+    content: typeof obj.content === 'string' ? obj.content : '',
+    thought: typeof obj.thought === 'string' && obj.thought ? obj.thought : undefined,
+    tool_calls: toolCalls && toolCalls.length > 0 ? toolCalls : undefined,
+    draft_diff: normalizeDraftDiff(diffRaw),
+    workspace_mutations:
+      workspaceMutations && workspaceMutations.length > 0 ? workspaceMutations : undefined,
+    status: typeof obj.status === 'string' ? obj.status : undefined,
+    error: typeof obj.error === 'string' ? obj.error : undefined,
+    created_at: typeof obj.created_at === 'string' ? obj.created_at : '',
+  };
+}
+
+export function normalizeChatStreamEvent(raw: unknown): BrainChatStreamEvent | null {
+  if (!isRecord(raw)) return null;
+  const rawType = typeof raw.type === 'string' ? raw.type : '';
+  const type = (rawType === 'thought' ? 'thought_delta' : rawType) as BrainChatStreamEventType;
+  if (!type) return null;
+  const simRaw = isRecord(raw.simulation) ? raw.simulation : undefined;
+
+  return {
+    session_id: typeof raw.session_id === 'string' ? raw.session_id : '',
+    flow_id: typeof raw.flow_id === 'string' && raw.flow_id ? raw.flow_id : undefined,
+    message_id: typeof raw.message_id === 'string' && raw.message_id ? raw.message_id : undefined,
+    type,
+    delta:
+      typeof raw.delta === 'string'
+        ? raw.delta
+        : typeof raw.text === 'string'
+          ? raw.text
+          : undefined,
+    tool_call: isRecord(raw.tool_call) ? normalizeChatToolCall(raw.tool_call) : undefined,
+    draft_flow: isRecord(raw.draft_flow)
+      ? normalizeFlowSpec(raw.draft_flow as Partial<FlowSpec> & Record<string, unknown>)
+      : undefined,
+    draft_diff: normalizeDraftDiff(raw.draft_diff),
+    workspace_mutation: normalizeWorkspaceMutation(raw.workspace_mutation),
+    simulation: simRaw
+      ? {
+          run: normalizeFlowRun(simRaw.run),
+          proposed_actions: unwrapArray<unknown>(simRaw, ['proposed_actions', 'actions']).map(
+            normalizeActionItem,
+          ),
+        }
+      : undefined,
+    message: isRecord(raw.message) ? normalizeChatMessage(raw.message) : undefined,
+    session: isRecord(raw.session) ? normalizeChatSession(raw.session) : undefined,
+    error: typeof raw.error === 'string' ? raw.error : undefined,
   };
 }
 
@@ -609,6 +821,119 @@ export const brainApi = {
     }>(`/api/v1/brain/threads${suffix}`, {
       method: 'DELETE',
     });
+  },
+
+  // Workflow Copilot Chat Sessions
+  listChatSessions: async (params?: {
+    flow_id?: string;
+    limit?: number;
+  }): Promise<{ sessions: BrainChatSession[] }> => {
+    const qs = new URLSearchParams();
+    if (params?.flow_id) qs.set('flow_id', params.flow_id);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    const res = await request<unknown>(`/api/v1/brain/chat/sessions${suffix}`);
+    return {
+      sessions: unwrapArray<unknown>(res, ['sessions', 'items']).map(normalizeChatSession),
+    };
+  },
+
+  createChatSession: async (body: {
+    flow_id?: string;
+    flow_run_id?: string;
+    title?: string;
+    harness?: string;
+    model?: string;
+    draft_flow?: FlowSpec;
+  }): Promise<{ session: BrainChatSession; messages: BrainChatMessage[] }> => {
+    const res = await request<unknown>('/api/v1/brain/chat/sessions', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+    const obj = isRecord(res) ? res : {};
+    return {
+      session: normalizeChatSession(obj.session ?? obj),
+      messages: unwrapArray<unknown>(obj, ['messages', 'items']).map(normalizeChatMessage),
+    };
+  },
+
+  getChatSession: async (
+    id: string,
+  ): Promise<{ session: BrainChatSession; messages: BrainChatMessage[] }> => {
+    const res = await request<unknown>(
+      `/api/v1/brain/chat/sessions/${encodeURIComponent(id)}`,
+    );
+    const obj = isRecord(res) ? res : {};
+    return {
+      session: normalizeChatSession(obj.session ?? obj),
+      messages: unwrapArray<unknown>(obj, ['messages', 'items']).map(normalizeChatMessage),
+    };
+  },
+
+  deleteChatSession: async (id: string): Promise<{ ok: boolean }> => {
+    const res = await request<unknown>(
+      `/api/v1/brain/chat/sessions/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    );
+    return {
+      ok: isRecord(res) && typeof res.ok === 'boolean' ? res.ok : true,
+    };
+  },
+
+  sendChatMessage: async (
+    sessionId: string,
+    body: {
+      content: string;
+      harness?: string;
+      model?: string;
+      draft_flow?: FlowSpec;
+      draft_rev?: number;
+      active_run_id?: string;
+      selected_node_id?: string;
+    },
+  ): Promise<{ session: BrainChatSession; user_message: BrainChatMessage }> => {
+    const res = await request<unknown>(
+      `/api/v1/brain/chat/sessions/${encodeURIComponent(sessionId)}/messages`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    );
+    const obj = isRecord(res) ? res : {};
+    return {
+      session: normalizeChatSession(obj.session ?? {}),
+      user_message: normalizeChatMessage(obj.user_message ?? obj.message ?? {}),
+    };
+  },
+
+  stopChatSession: async (
+    sessionId: string,
+  ): Promise<{ ok: boolean; session?: BrainChatSession }> => {
+    const res = await request<unknown>(
+      `/api/v1/brain/chat/sessions/${encodeURIComponent(sessionId)}/stop`,
+      { method: 'POST' },
+    );
+    const obj = isRecord(res) ? res : {};
+    return {
+      ok: typeof obj.ok === 'boolean' ? obj.ok : true,
+      session: isRecord(obj.session) ? normalizeChatSession(obj.session) : undefined,
+    };
+  },
+
+  revertChatMutation: async (
+    sessionId: string,
+    body: { message_id: string; kind: 'agent' | 'context'; target_id: string },
+  ): Promise<{ ok: boolean }> => {
+    const res = await request<unknown>(
+      `/api/v1/brain/chat/sessions/${encodeURIComponent(sessionId)}/revert-mutation`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    );
+    return {
+      ok: isRecord(res) && typeof res.ok === 'boolean' ? res.ok : true,
+    };
   },
 };
 
