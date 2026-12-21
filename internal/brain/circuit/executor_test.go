@@ -484,6 +484,27 @@ func (b *slowFirstLaunchBridge) ListProjects(_ context.Context) ([]ProjectSummar
 	return []ProjectSummary{{ID: "proj_1", Slug: "payments-api", Name: "Payments API"}}, nil
 }
 
+func (b *slowFirstLaunchBridge) InspectWorkspaces(_ context.Context, links []WorkspaceLinkRef) (map[string]WorkspaceLiveStatus, error) {
+	out := make(map[string]WorkspaceLiveStatus, len(links))
+	for _, l := range links {
+		out[l.ThreadID] = WorkspaceLiveStatus{
+			ThreadID:      l.ThreadID,
+			ProjectID:     firstNonEmpty(l.ProjectID, "proj_1"),
+			ProjectSlug:   firstNonEmpty(l.ProjectSlug, "payments-api"),
+			EnvironmentID: l.EnvironmentID,
+			RunID:         l.RunID,
+			Phase:         "running",
+			IsActive:      true,
+			IsWorking:     true,
+		}
+	}
+	return out, nil
+}
+
+func (b *slowFirstLaunchBridge) DestroyWorkspace(_ context.Context, _ string) error {
+	return nil
+}
+
 func (b *slowFirstLaunchBridge) LaunchWorkspace(_ context.Context, in WorkspaceLaunchInput) (*WorkspaceLaunchResult, error) {
 	// Simulate latency before returning so an unserialized concurrent caller would also read nil ThreadWorkspace!
 	time.Sleep(35 * time.Millisecond)
@@ -588,6 +609,14 @@ func (b *blockingCancelBridge) ListProjects(_ context.Context) ([]ProjectSummary
 	return []ProjectSummary{{ID: "proj_1", Slug: "payments-api", Name: "Payments API"}}, nil
 }
 
+func (b *blockingCancelBridge) InspectWorkspaces(_ context.Context, _ []WorkspaceLinkRef) (map[string]WorkspaceLiveStatus, error) {
+	return map[string]WorkspaceLiveStatus{}, nil
+}
+
+func (b *blockingCancelBridge) DestroyWorkspace(_ context.Context, _ string) error {
+	return nil
+}
+
 func (b *blockingCancelBridge) LaunchWorkspace(ctx context.Context, _ WorkspaceLaunchInput) (*WorkspaceLaunchResult, error) {
 	select {
 	case b.entered <- struct{}{}:
@@ -687,6 +716,27 @@ type slowSuccessBridge struct {
 
 func (b *slowSuccessBridge) ListProjects(_ context.Context) ([]ProjectSummary, error) {
 	return []ProjectSummary{{ID: "proj_1", Slug: "payments-api", Name: "Payments API"}}, nil
+}
+
+func (b *slowSuccessBridge) InspectWorkspaces(_ context.Context, links []WorkspaceLinkRef) (map[string]WorkspaceLiveStatus, error) {
+	out := make(map[string]WorkspaceLiveStatus, len(links))
+	for _, l := range links {
+		out[l.ThreadID] = WorkspaceLiveStatus{
+			ThreadID:      l.ThreadID,
+			ProjectID:     firstNonEmpty(l.ProjectID, "proj_1"),
+			ProjectSlug:   firstNonEmpty(l.ProjectSlug, "payments-api"),
+			EnvironmentID: l.EnvironmentID,
+			RunID:         l.RunID,
+			Phase:         "running",
+			IsActive:      true,
+			IsWorking:     true,
+		}
+	}
+	return out, nil
+}
+
+func (b *slowSuccessBridge) DestroyWorkspace(_ context.Context, _ string) error {
+	return nil
 }
 
 func (b *slowSuccessBridge) LaunchWorkspace(ctx context.Context, _ WorkspaceLaunchInput) (*WorkspaceLaunchResult, error) {

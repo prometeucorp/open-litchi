@@ -994,3 +994,80 @@ func TestStaleRunStopAndStoppedRunStartDoNotKillNewRunAdapter(t *testing.T) {
 		t.Fatalf("expected run_new adapter stopped once on matching RunID stop, got %d", stoppedAfterNew)
 	}
 }
+
+func TestSendMessageWithNonAgyAdapterCancelsStrayAgyLoginAndOverridesDefaultCLI(t *testing.T) {
+	binDir := t.TempDir()
+	fakeClaude := filepath.Join(binDir, "fake-claude")
+	script := "#!/bin/sh\nprintf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\"}\\n'\n"
+	if err := os.WriteFile(fakeClaude, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake claude: %v", err)
+	}
+
+	sockPath := shortTestSock(t)
+	_, r, cancel, runDone := startTestDaemonWithRunner(t,
+		vmagent.Config{
+			SockPath:  sockPath,
+			Workspace: t.TempDir(),
+			RunDir:    t.TempDir(),
+			HomeDir:   t.TempDir(),
+		},
+		Config{
+			InternalAddr:    "127.0.0.1:0",
+			LLMProxyAddr:    "127.0.0.1:0",
+			ClaudeBin:       fakeClaude,
+			DisplayStartBin: filepath.Join(binDir, "no-display"),
+		},
+	)
+	defer stopTestDaemon(t, cancel, runDone)
+
+	up := newUpstreamMock()
+	sess, rpc := dialDaemonYamux(t, sockPath, up)
+	defer sess.Close()
+	defer rpc.Close()
+
+	ctx := context.Background()
+	if err := rpc.Call(ctx, protocol.RPCVMSetup, protocol.VMSetupParams{
+		EnvID:         "env-post-resume",
+		BlueprintYAML: "version: 1\nagent:\n  default_cli: antigravity\n  browser: false\n",
+	}, nil); err != nil {
+		t.Fatalf("vm.setup: %v", err)
+	}
+
+	// Simulate uninitialized post-resume Runner state where a stray agy login was active.
+	loginCanceled := false
+	doneCh := make(chan struct{})
+	authReplyCh := make(chan string, 1)
+	r.mu.Lock()
+	r.cliAdapter = ""
+	r.adapter = nil
+	r.agyLoginActive = true
+	r.agyLoginDone = doneCh
+	r.agyLoginCancel = func() {
+		loginCanceled = true
+		close(doneCh)
+	}
+	r.pendingHuman["agy-auth-stray"] = authReplyCh
+	r.lastHumanReqID = "agy-auth-stray"
+	r.mu.Unlock()
+
+	if err := rpc.Call(ctx, aprotocol.RPCVMAgentSendMessage, aprotocol.RunMessageParams{
+		RunID:      "run-claude-1",
+		EnvID:      "env-post-resume",
+		CLIAdapter: "claude-code",
+		Message:    "Continue with claude-code",
+	}, nil); err != nil {
+		t.Fatalf("vm.agent.send_message with cli_adapter=claude-code failed: %v", err)
+	}
+	if !loginCanceled {
+		t.Fatalf("expected stray agy login to be canceled when cli_adapter=claude-code")
+	}
+	up.waitState(t, aprotocol.RunStateReadyForReview, 5*time.Second)
+
+	r.mu.Lock()
+	gotAdapter := r.cliAdapter
+	stillLogin := r.agyLoginActive
+	r.mu.Unlock()
+	if gotAdapter != "claude-code" || stillLogin {
+		t.Fatalf("expected cliAdapter=claude-code and agyLoginActive=false, got cliAdapter=%q agyLoginActive=%v", gotAdapter, stillLogin)
+	}
+}

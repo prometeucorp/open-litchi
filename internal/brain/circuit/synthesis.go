@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -61,6 +62,66 @@ type workspacePlanJSON struct {
 	Confidence  *float64 `json:"confidence,omitempty"`
 }
 
+func isGitHubThread(thread brainstore.IncomingThread) bool {
+	if strings.EqualFold(strings.TrimSpace(thread.Source), brainstore.ThreadSourceGitHub) {
+		return true
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(thread.ChannelKind)), "github_") {
+		return true
+	}
+	return thread.GitHub != nil
+}
+
+func splitOwnerRepo(raw string) (string, string) {
+	clean := normalizeRepoFilterToken(raw)
+	if clean == "" {
+		return "", ""
+	}
+	parts := strings.Split(clean, "/")
+	if len(parts) < 2 {
+		return "", ""
+	}
+	owner := strings.TrimSpace(parts[0])
+	repo := strings.TrimSpace(parts[1])
+	if owner == "" || repo == "" {
+		return "", ""
+	}
+	return owner, repo
+}
+
+func githubThreadRepoFullName(thread brainstore.IncomingThread) string {
+	if thread.GitHub != nil {
+		if ow, rp := splitOwnerRepo(thread.GitHub.RepoFullName); ow != "" && rp != "" {
+			return ow + "/" + rp
+		}
+	}
+	if isGitHubThread(thread) {
+		if ow, rp := splitOwnerRepo(thread.ChannelID); ow != "" && rp != "" {
+			return ow + "/" + rp
+		}
+		if ow, rp := splitOwnerRepo(thread.ChannelName); ow != "" && rp != "" {
+			return ow + "/" + rp
+		}
+	}
+	return ""
+}
+
+func githubThreadNumber(thread brainstore.IncomingThread) int {
+	if thread.GitHub != nil && thread.GitHub.Number > 0 {
+		return thread.GitHub.Number
+	}
+	ts := strings.TrimSpace(thread.ThreadTS)
+	for _, prefix := range []string{"pr:", "issue:"} {
+		if strings.HasPrefix(strings.ToLower(ts), prefix) {
+			rest := strings.TrimSpace(ts[len(prefix):])
+			if n, err := strconv.Atoi(rest); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
 func formatThreadTranscript(thread brainstore.IncomingThread, messages []brainstore.ThreadMessage, maxMessages int) string {
 	if maxMessages <= 0 {
 		maxMessages = 25
@@ -71,20 +132,71 @@ func formatThreadTranscript(thread brainstore.IncomingThread, messages []brainst
 	}
 
 	var sb strings.Builder
-	chDisplay := strings.TrimSpace(thread.ChannelName)
-	if chDisplay != "" && !strings.HasPrefix(chDisplay, "#") && thread.ChannelKind != "dm" {
-		chDisplay = "#" + chDisplay
-	}
-	if chDisplay == "" {
-		chDisplay = firstNonEmpty(thread.ChannelID, thread.ChannelKind)
+	if isGitHubThread(thread) {
+		repoFull := firstNonEmpty(githubThreadRepoFullName(thread), thread.ChannelID, thread.ChannelName)
+		sb.WriteString(fmt.Sprintf("Source: GitHub (%s)\n", firstNonEmpty(thread.WorkspaceName, thread.Profile, "github")))
+		sb.WriteString(fmt.Sprintf("Repository: %s (kind=%s)\n", repoFull, thread.ChannelKind))
+		if gh := thread.GitHub; gh != nil {
+			subj := firstNonEmpty(gh.SubjectType, thread.ChannelKind)
+			if gh.Number > 0 {
+				sb.WriteString(fmt.Sprintf("Subject: %s #%d — %s (state=%s, draft=%v, author=%s, authored_by_me=%v)\n",
+					subj,
+					gh.Number,
+					firstNonEmpty(gh.Title, thread.ChannelName),
+					firstNonEmpty(gh.State, "open"),
+					gh.Draft,
+					firstNonEmpty(gh.AuthorLogin, "unknown"),
+					gh.IsAuthoredByMe,
+				))
+			} else {
+				sb.WriteString(fmt.Sprintf("Subject: %s — %s (state=%s, author=%s, authored_by_me=%v)\n",
+					subj,
+					firstNonEmpty(gh.Title, gh.HeadBranch, thread.ChannelName),
+					firstNonEmpty(gh.State, "active"),
+					firstNonEmpty(gh.AuthorLogin, "unknown"),
+					gh.IsAuthoredByMe,
+				))
+			}
+			if strings.TrimSpace(gh.HeadBranch) != "" || strings.TrimSpace(gh.BaseBranch) != "" {
+				if strings.TrimSpace(gh.BaseBranch) != "" {
+					sb.WriteString(fmt.Sprintf("Branches: %s -> %s", gh.HeadBranch, gh.BaseBranch))
+				} else {
+					sb.WriteString(fmt.Sprintf("Branch: %s", gh.HeadBranch))
+				}
+				if strings.TrimSpace(gh.HeadSHA) != "" {
+					sb.WriteString(fmt.Sprintf(" (head_sha=%s)", gh.HeadSHA))
+				}
+				sb.WriteString("\n")
+			}
+			if strings.TrimSpace(gh.CIStatus) != "" || strings.TrimSpace(gh.ReviewDecision) != "" || strings.TrimSpace(gh.Reason) != "" {
+				sb.WriteString(fmt.Sprintf("GitHub Status: CIStatus=%s | ReviewDecision=%s | Reason=%s\n",
+					firstNonEmpty(gh.CIStatus, "none"),
+					firstNonEmpty(gh.ReviewDecision, "none"),
+					firstNonEmpty(gh.Reason, "none"),
+				))
+			}
+		}
+		sb.WriteString(fmt.Sprintf("ThreadID: %s | ThreadTS: %s | MentionsSelf: %v\n", thread.ID, thread.ThreadTS, thread.MentionsSelf))
+		if thread.Permalink != "" {
+			sb.WriteString(fmt.Sprintf("Permalink: %s\n", thread.Permalink))
+		}
+	} else {
+		chDisplay := strings.TrimSpace(thread.ChannelName)
+		if chDisplay != "" && !strings.HasPrefix(chDisplay, "#") && thread.ChannelKind != "dm" {
+			chDisplay = "#" + chDisplay
+		}
+		if chDisplay == "" {
+			chDisplay = firstNonEmpty(thread.ChannelID, thread.ChannelKind)
+		}
+
+		sb.WriteString(fmt.Sprintf("Workspace: %s (%s)\n", firstNonEmpty(thread.WorkspaceName, thread.Profile), thread.Profile))
+		sb.WriteString(fmt.Sprintf("Channel: %s (id=%s, kind=%s)\n", chDisplay, thread.ChannelID, thread.ChannelKind))
+		sb.WriteString(fmt.Sprintf("ThreadID: %s | ThreadTS: %s | MentionsSelf: %v\n", thread.ID, thread.ThreadTS, thread.MentionsSelf))
+		if thread.Permalink != "" {
+			sb.WriteString(fmt.Sprintf("Permalink: %s\n", thread.Permalink))
+		}
 	}
 
-	sb.WriteString(fmt.Sprintf("Workspace: %s (%s)\n", firstNonEmpty(thread.WorkspaceName, thread.Profile), thread.Profile))
-	sb.WriteString(fmt.Sprintf("Channel: %s (id=%s, kind=%s)\n", chDisplay, thread.ChannelID, thread.ChannelKind))
-	sb.WriteString(fmt.Sprintf("ThreadID: %s | ThreadTS: %s | MentionsSelf: %v\n", thread.ID, thread.ThreadTS, thread.MentionsSelf))
-	if thread.Permalink != "" {
-		sb.WriteString(fmt.Sprintf("Permalink: %s\n", thread.Permalink))
-	}
 	sb.WriteString("\n## Thread Transcript\n")
 	if len(slice) == 0 {
 		if strings.TrimSpace(thread.PreviewText) != "" {
@@ -131,25 +243,61 @@ func buildAgentSynthesisPrompt(
 ) string {
 	mode := normalizeAgentOutputMode(outputMode)
 	sigJSON, _ := json.MarshalIndent(signals, "", "  ")
+	isGH := isGitHubThread(thread)
+	ghNum := githubThreadNumber(thread)
+	repoFull := githubThreadRepoFullName(thread)
+
 	var sb strings.Builder
-	sb.WriteString("Analyze the Slack thread, operator context, and System 1 signals below.\n")
-	sb.WriteString("Produce surgical, high-signal action drafts in valid JSON ONLY (no markdown prose outside JSON).\n\n")
-	sb.WriteString("### Allowed Action Kinds & Payload Schemas\n")
-	if mode == "reply_only" {
-		sb.WriteString("- `slack_reply`: payload `{ \"text\": \"...\", \"reaction\": \"eyes\" }`\n")
-		sb.WriteString("IMPORTANT: output_mode is `reply_only`. Emit at most ONE `slack_reply` action (or `\"actions\": []` if no reply should be sent, e.g. when the latest message is already from `(self)`). Do NOT emit `memory_fact`, `slack_outreach`, `followup_watch`, `resolve_items`, `organize`, or standalone `slack_reaction`.\n\n")
+	if isGH {
+		sb.WriteString("Analyze the GitHub PR/Issue/Branch thread, operator context, and System 1 signals below.\n")
+		sb.WriteString("Produce surgical, high-signal action drafts in valid JSON ONLY (no markdown prose outside JSON).\n\n")
+		sb.WriteString("### Allowed Action Kinds & Payload Schemas\n")
+		if mode == "reply_only" {
+			if ghNum > 0 {
+				sb.WriteString("- `github_comment`: payload `{ \"text\": \"...\" }`\n")
+				sb.WriteString("IMPORTANT: output_mode is `reply_only`. Emit at most ONE `github_comment` action (or `\"actions\": []` if no comment should be posted, e.g. when the latest message is already from `(SELF)` or CI noise requires no public comment). Do NOT emit `slack_reply`, `slack_reaction`, `slack_outreach`, `memory_fact`, `followup_watch`, `resolve_items`, or `organize`.\n\n")
+			} else {
+				sb.WriteString("IMPORTANT: This is a standalone GitHub branch thread without an open PR/Issue number (`number <= 0`), so `github_comment` CANNOT be posted. Return `{\"actions\": []}`.\n\n")
+			}
+		} else {
+			if ghNum > 0 {
+				sb.WriteString("- `github_comment`: payload `{ \"text\": \"...\" }` (at most ONE concise technical PR/Issue comment when helpful; omit if latest message is already from `(SELF)` or no public comment is needed)\n")
+			} else {
+				sb.WriteString("- NOTE: This is a standalone GitHub branch thread (`number == 0`); do NOT emit `github_comment`.\n")
+			}
+			sb.WriteString("- Do NOT emit `slack_reply`, `slack_reaction`, or `slack_outreach` on GitHub threads.\n")
+			sb.WriteString("- `memory_fact`: payload `{ \"fact\": \"concise durable fact/decision\", \"text\": \"...\" }` (ONLY emit for concrete, durable architectural/operational decisions worth remembering long-term)\n")
+			sb.WriteString("- `followup_watch`: payload `{ \"summary\": \"what to follow up on\", \"due_at\": \"RFC3339 timestamp\" }`\n")
+			sb.WriteString("- `resolve_items`: payload `{ \"reason\": \"why prior open items are now resolved\" }`\n")
+			sb.WriteString("- `organize`: payload `{ \"summary\": \"structured task / note\", \"text\": \"...\" }`\n\n")
+			sb.WriteString("If no action is warranted (for instance, `(SELF)` already handled the thread or no comment/follow-up is needed), return `{\"actions\": []}`.\n\n")
+		}
+		sb.WriteString("### Required JSON Output Shape\n")
+		if ghNum > 0 {
+			sb.WriteString("{\n  \"actions\": [\n    {\n      \"kind\": \"github_comment\",\n      \"title\": \"Short UI label\",\n      \"rationale\": \"1-sentence why\",\n      \"confidence\": 0.88,\n      \"blast_radius\": 1.0,\n      \"payload\": { \"text\": \"...\" }\n    }\n  ]\n}\n\n")
+		} else {
+			sb.WriteString("{\n  \"actions\": [\n    {\n      \"kind\": \"resolve_items\",\n      \"title\": \"Short UI label\",\n      \"rationale\": \"1-sentence why\",\n      \"confidence\": 0.88,\n      \"blast_radius\": 0.2,\n      \"payload\": { \"reason\": \"...\" }\n    }\n  ]\n}\n\n")
+		}
 	} else {
-		sb.WriteString("- `slack_reply`: payload `{ \"text\": \"...\", \"reaction\": \"eyes\" }` (at most ONE per thread; omit if the latest message is already from `(self)` and addresses the thread)\n")
-		sb.WriteString("- `slack_reaction`: payload `{ \"emoji\": \"eyes\", \"reaction\": \"eyes\" }` (omit if already addressed by `(self)`)\n")
-		sb.WriteString("- `slack_outreach`: payload `{ \"channel\": \"#team-channel\", \"text\": \"...\" }`\n")
-		sb.WriteString("- `memory_fact`: payload `{ \"fact\": \"concise durable fact/decision\", \"text\": \"...\" }` (ONLY emit for concrete, durable decisions/architectural facts/operational rules worth remembering long-term; NEVER copy raw questions, pings, or transient chat messages)\n")
-		sb.WriteString("- `followup_watch`: payload `{ \"summary\": \"what to follow up on\", \"due_at\": \"RFC3339 timestamp\", \"reaction\": \"eyes\" }`\n")
-		sb.WriteString("- `resolve_items`: payload `{ \"reason\": \"why prior open items are now resolved\" }`\n")
-		sb.WriteString("- `organize`: payload `{ \"summary\": \"structured task / note\", \"text\": \"...\" }`\n\n")
-		sb.WriteString("If no action is warranted (for instance, the operator `(self)` already replied and handled the thread), return `{\"actions\": []}`.\n\n")
+		sb.WriteString("Analyze the Slack thread, operator context, and System 1 signals below.\n")
+		sb.WriteString("Produce surgical, high-signal action drafts in valid JSON ONLY (no markdown prose outside JSON).\n\n")
+		sb.WriteString("### Allowed Action Kinds & Payload Schemas\n")
+		if mode == "reply_only" {
+			sb.WriteString("- `slack_reply`: payload `{ \"text\": \"...\", \"reaction\": \"eyes\" }`\n")
+			sb.WriteString("IMPORTANT: output_mode is `reply_only`. Emit at most ONE `slack_reply` action (or `\"actions\": []` if no reply should be sent, e.g. when the latest message is already from `(self)`). Do NOT emit `memory_fact`, `slack_outreach`, `followup_watch`, `resolve_items`, `organize`, or standalone `slack_reaction`.\n\n")
+		} else {
+			sb.WriteString("- `slack_reply`: payload `{ \"text\": \"...\", \"reaction\": \"eyes\" }` (at most ONE per thread; omit if the latest message is already from `(self)` and addresses the thread)\n")
+			sb.WriteString("- `slack_reaction`: payload `{ \"emoji\": \"eyes\", \"reaction\": \"eyes\" }` (omit if already addressed by `(self)`)\n")
+			sb.WriteString("- `slack_outreach`: payload `{ \"channel\": \"#team-channel\", \"text\": \"...\" }`\n")
+			sb.WriteString("- `memory_fact`: payload `{ \"fact\": \"concise durable fact/decision\", \"text\": \"...\" }` (ONLY emit for concrete, durable decisions/architectural facts/operational rules worth remembering long-term; NEVER copy raw questions, pings, or transient chat messages)\n")
+			sb.WriteString("- `followup_watch`: payload `{ \"summary\": \"what to follow up on\", \"due_at\": \"RFC3339 timestamp\", \"reaction\": \"eyes\" }`\n")
+			sb.WriteString("- `resolve_items`: payload `{ \"reason\": \"why prior open items are now resolved\" }`\n")
+			sb.WriteString("- `organize`: payload `{ \"summary\": \"structured task / note\", \"text\": \"...\" }`\n\n")
+			sb.WriteString("If no action is warranted (for instance, the operator `(self)` already replied and handled the thread), return `{\"actions\": []}`.\n\n")
+		}
+		sb.WriteString("### Required JSON Output Shape\n")
+		sb.WriteString("{\n  \"actions\": [\n    {\n      \"kind\": \"slack_reply\",\n      \"title\": \"Short UI label\",\n      \"rationale\": \"1-sentence why\",\n      \"confidence\": 0.88,\n      \"blast_radius\": 1.0,\n      \"payload\": { \"text\": \"...\", \"reaction\": \"eyes\" }\n    }\n  ]\n}\n\n")
 	}
-	sb.WriteString("### Required JSON Output Shape\n")
-	sb.WriteString("{\n  \"actions\": [\n    {\n      \"kind\": \"slack_reply\",\n      \"title\": \"Short UI label\",\n      \"rationale\": \"1-sentence why\",\n      \"confidence\": 0.88,\n      \"blast_radius\": 1.0,\n      \"payload\": { \"text\": \"...\", \"reaction\": \"eyes\" }\n    }\n  ]\n}\n\n")
 
 	if strings.TrimSpace(contextBlock) != "" {
 		sb.WriteString("## Operator Context\n")
@@ -159,8 +307,13 @@ func buildAgentSynthesisPrompt(
 	sb.WriteString("## System 1 Signals\n")
 	sb.WriteString(string(sigJSON))
 	sb.WriteString("\n\n")
-	sb.WriteString("## Slack Thread\n")
-	sb.WriteString(fmt.Sprintf("Target ChannelID: %s | ThreadTS: %s\n", thread.ChannelID, effectiveReplyThreadTS(thread)))
+	if isGH {
+		sb.WriteString("## GitHub Thread\n")
+		sb.WriteString(fmt.Sprintf("Target Repo: %s | Number: %d | ThreadTS: %s\n", firstNonEmpty(repoFull, thread.ChannelID), ghNum, thread.ThreadTS))
+	} else {
+		sb.WriteString("## Slack Thread\n")
+		sb.WriteString(fmt.Sprintf("Target ChannelID: %s | ThreadTS: %s\n", thread.ChannelID, effectiveReplyThreadTS(thread)))
+	}
 	sb.WriteString(transcript)
 	return sb.String()
 }
@@ -178,6 +331,9 @@ func parseSynthesizedActions(
 	defaultBlast := signalFloat(signals, "blast_radius", 1.0)
 	replyTS := effectiveReplyThreadTS(thread)
 	lastTS := effectiveReactionTS(thread, messages)
+	isGH := isGitHubThread(thread)
+	ghNum := githubThreadNumber(thread)
+	ghRepo := githubThreadRepoFullName(thread)
 
 	var env agentActionsEnvelope
 	if err := json.Unmarshal([]byte(rawJSON), &env); err != nil {
@@ -191,13 +347,23 @@ func parseSynthesizedActions(
 
 	if len(env.Actions) == 0 {
 		if strings.TrimSpace(env.Reply) != "" {
-			env.Actions = append(env.Actions, rawAgentAction{
-				Kind:     "slack_reply",
-				Title:    "Reply in Slack thread",
-				Text:     strings.TrimSpace(env.Reply),
-				Reaction: strings.TrimSpace(env.Reaction),
-			})
-		} else if strings.TrimSpace(env.Reaction) != "" {
+			if isGH {
+				if ghNum > 0 {
+					env.Actions = append(env.Actions, rawAgentAction{
+						Kind:  brainstore.ActionKindGitHubComment,
+						Title: defaultActionTitle(brainstore.ActionKindGitHubComment, thread),
+						Text:  strings.TrimSpace(env.Reply),
+					})
+				}
+			} else {
+				env.Actions = append(env.Actions, rawAgentAction{
+					Kind:     "slack_reply",
+					Title:    "Reply in Slack thread",
+					Text:     strings.TrimSpace(env.Reply),
+					Reaction: strings.TrimSpace(env.Reaction),
+				})
+			}
+		} else if !isGH && strings.TrimSpace(env.Reaction) != "" {
 			env.Actions = append(env.Actions, rawAgentAction{
 				Kind:     "slack_reaction",
 				Title:    "React on Slack thread",
@@ -232,8 +398,22 @@ func parseSynthesizedActions(
 		if kind == "" {
 			continue
 		}
-		if mode == "reply_only" && kind != "slack_reply" {
-			continue
+		if isGH {
+			switch kind {
+			case "slack_reply":
+				kind = brainstore.ActionKindGitHubComment
+			case "slack_reaction", "slack_outreach":
+				continue
+			}
+		}
+		if mode == "reply_only" {
+			if isGH {
+				if kind != brainstore.ActionKindGitHubComment {
+					continue
+				}
+			} else if kind != "slack_reply" {
+				continue
+			}
 		}
 		payload := make(map[string]any, len(a.Payload)+4)
 		for k, v := range a.Payload {
@@ -241,6 +421,27 @@ func parseSynthesizedActions(
 		}
 
 		switch kind {
+		case brainstore.ActionKindGitHubComment:
+			txt := firstNonEmpty(
+				cfgString(payload, "text", ""),
+				cfgString(payload, "body", ""),
+				cfgString(payload, "draft_text", ""),
+				cfgString(payload, "message", ""),
+				a.Text,
+			)
+			if txt == "" {
+				continue
+			}
+			num := cfgInt(payload, "number", ghNum)
+			if num <= 0 {
+				continue
+			}
+			payload["text"] = txt
+			payload["number"] = num
+			if repo := firstNonEmpty(cfgString(payload, "repo", ""), cfgString(payload, "repo_full_name", ""), ghRepo); repo != "" {
+				payload["repo"] = repo
+			}
+
 		case "slack_reply":
 			txt := firstNonEmpty(cfgString(payload, "text", ""), cfgString(payload, "draft_text", ""), cfgString(payload, "message", ""), a.Text)
 			if txt == "" {
@@ -363,10 +564,35 @@ func fallbackSynthesizeActions(
 	isPT := looksPortuguese(lastText)
 	replyTS := effectiveReplyThreadTS(thread)
 	lastTS := effectiveReactionTS(thread, messages)
+	isGH := isGitHubThread(thread)
+	ghNum := githubThreadNumber(thread)
+	ghRepo := githubThreadRepoFullName(thread)
 
 	if mode == "reply_only" {
 		if engageMode == "none" || lastIsSelf {
 			return []ProposedDraft{}
+		}
+		if isGH {
+			if ghNum <= 0 {
+				return []ProposedDraft{}
+			}
+			commentText := buildFallbackReplyDraft(isPT, engageMode, actionKind, resolvesOpen, lastAuthor)
+			payload := map[string]any{
+				"text":   commentText,
+				"number": ghNum,
+			}
+			if ghRepo != "" {
+				payload["repo"] = ghRepo
+			}
+			return []ProposedDraft{{
+				SourceNodeID: nodeID,
+				Kind:         brainstore.ActionKindGitHubComment,
+				Title:        defaultActionTitle(brainstore.ActionKindGitHubComment, thread),
+				Rationale:    fmt.Sprintf("output_mode=reply_only, engage_mode=%s", firstNonEmpty(engageMode, "direct_reply")),
+				Confidence:   conf,
+				BlastRadius:  blast,
+				Payload:      payload,
+			}}
 		}
 		replyText := buildFallbackReplyDraft(isPT, engageMode, actionKind, resolvesOpen, lastAuthor)
 		return []ProposedDraft{{
@@ -416,6 +642,14 @@ func fallbackSynthesizeActions(
 		if isPT {
 			summary = fmt.Sprintf("Acompanhar retorno de %s: %s", firstNonEmpty(lastAuthor, "colega"), summarizeSnippet(lastText, 110))
 		}
+		watchPayload := map[string]any{
+			"summary": summary,
+			"text":    summary,
+			"due_at":  due.Format(time.RFC3339),
+		}
+		if !isGH {
+			watchPayload["reaction"] = "eyes"
+		}
 		drafts = append(drafts, ProposedDraft{
 			SourceNodeID: nodeID,
 			Kind:         "followup_watch",
@@ -424,38 +658,35 @@ func fallbackSynthesizeActions(
 			Confidence:   conf,
 			BlastRadius:  0.2,
 			DueAt:        &due,
-			Payload: map[string]any{
-				"summary":  summary,
-				"text":     summary,
-				"due_at":   due.Format(time.RFC3339),
-				"reaction": "eyes",
-			},
+			Payload:      watchPayload,
 		})
 	}
 
 	if needsAction >= 0.50 {
 		switch actionKind {
 		case "outreach":
-			ch := firstNonEmpty(thread.ChannelName, thread.ChannelID)
-			if ch != "" && !strings.HasPrefix(ch, "#") && thread.ChannelKind != "dm" {
-				ch = "#" + ch
+			if !isGH {
+				ch := firstNonEmpty(thread.ChannelName, thread.ChannelID)
+				if ch != "" && !strings.HasPrefix(ch, "#") && thread.ChannelKind != "dm" {
+					ch = "#" + ch
+				}
+				msg := fmt.Sprintf("Alinhando próximo passo sobre: %s", summarizeSnippet(lastText, 110))
+				if !isPT {
+					msg = fmt.Sprintf("Syncing on next step regarding: %s", summarizeSnippet(lastText, 110))
+				}
+				drafts = append(drafts, ProposedDraft{
+					SourceNodeID: nodeID,
+					Kind:         "slack_outreach",
+					Title:        "Alinhar outreach no Slack",
+					Rationale:    "action_kind=outreach",
+					Confidence:   conf,
+					BlastRadius:  blast,
+					Payload: map[string]any{
+						"channel": ch,
+						"text":    msg,
+					},
+				})
 			}
-			msg := fmt.Sprintf("Alinhando próximo passo sobre: %s", summarizeSnippet(lastText, 110))
-			if !isPT {
-				msg = fmt.Sprintf("Syncing on next step regarding: %s", summarizeSnippet(lastText, 110))
-			}
-			drafts = append(drafts, ProposedDraft{
-				SourceNodeID: nodeID,
-				Kind:         "slack_outreach",
-				Title:        "Alinhar outreach no Slack",
-				Rationale:    "action_kind=outreach",
-				Confidence:   conf,
-				BlastRadius:  blast,
-				Payload: map[string]any{
-					"channel": ch,
-					"text":    msg,
-				},
-			})
 		case "organize":
 			summary := fmt.Sprintf("Estruturar item: %s", summarizeSnippet(lastText, 120))
 			if !isPT {
@@ -477,7 +708,27 @@ func fallbackSynthesizeActions(
 	}
 
 	if !lastIsSelf && needsEngage >= 0.45 && engageMode != "none" {
-		if engageMode == "reaction_only" || (resolvesOpen >= 0.65 && engageMode == "") {
+		if isGH {
+			if ghNum > 0 {
+				commentText := buildFallbackReplyDraft(isPT, engageMode, actionKind, resolvesOpen, lastAuthor)
+				payload := map[string]any{
+					"text":   commentText,
+					"number": ghNum,
+				}
+				if ghRepo != "" {
+					payload["repo"] = ghRepo
+				}
+				drafts = append(drafts, ProposedDraft{
+					SourceNodeID: nodeID,
+					Kind:         brainstore.ActionKindGitHubComment,
+					Title:        defaultActionTitle(brainstore.ActionKindGitHubComment, thread),
+					Rationale:    fmt.Sprintf("engage_mode=%s, needs_engage=%.2f", firstNonEmpty(engageMode, "direct_reply"), needsEngage),
+					Confidence:   conf,
+					BlastRadius:  blast,
+					Payload:      payload,
+				})
+			}
+		} else if engageMode == "reaction_only" || (resolvesOpen >= 0.65 && engageMode == "") {
 			emoji := "eyes"
 			if resolvesOpen >= 0.65 {
 				emoji = "white_check_mark"
@@ -517,20 +768,42 @@ func fallbackSynthesizeActions(
 
 	// Ensure an activated agent node emits a lightweight ack when triggered by someone else.
 	if len(drafts) == 0 && !lastIsSelf {
-		drafts = append(drafts, ProposedDraft{
-			SourceNodeID: nodeID,
-			Kind:         "slack_reaction",
-			Title:        "Reagir com 👀 na thread",
-			Rationale:    "Active branch fallback acknowledgement",
-			Confidence:   conf,
-			BlastRadius:  0.2,
-			Payload: map[string]any{
-				"emoji":      "eyes",
-				"reaction":   "eyes",
-				"channel_id": thread.ChannelID,
-				"timestamp":  lastTS,
-			},
-		})
+		if isGH {
+			if ghNum > 0 {
+				commentText := buildFallbackReplyDraft(isPT, engageMode, actionKind, resolvesOpen, lastAuthor)
+				payload := map[string]any{
+					"text":   commentText,
+					"number": ghNum,
+				}
+				if ghRepo != "" {
+					payload["repo"] = ghRepo
+				}
+				drafts = append(drafts, ProposedDraft{
+					SourceNodeID: nodeID,
+					Kind:         brainstore.ActionKindGitHubComment,
+					Title:        defaultActionTitle(brainstore.ActionKindGitHubComment, thread),
+					Rationale:    "Active GitHub branch fallback comment",
+					Confidence:   conf,
+					BlastRadius:  blast,
+					Payload:      payload,
+				})
+			}
+		} else {
+			drafts = append(drafts, ProposedDraft{
+				SourceNodeID: nodeID,
+				Kind:         "slack_reaction",
+				Title:        "Reagir com 👀 na thread",
+				Rationale:    "Active branch fallback acknowledgement",
+				Confidence:   conf,
+				BlastRadius:  0.2,
+				Payload: map[string]any{
+					"emoji":      "eyes",
+					"reaction":   "eyes",
+					"channel_id": thread.ChannelID,
+					"timestamp":  lastTS,
+				},
+			})
+		}
 	}
 
 	return drafts
@@ -567,19 +840,29 @@ func synthesizeWorkspaceDraft(
 		if existingWS != nil && reuseWS && strings.TrimSpace(existingWS.ProjectSlug) != "" {
 			resolvedSlug = existingWS.ProjectSlug
 		} else {
-			resolvedSlug = matchProjectHeuristically(projects, transcript)
+			resolvedSlug = matchProjectHeuristically(projects, thread, transcript)
 		}
 	}
 
 	lastText, lastAuthor := latestNonSelfMessage(thread, messages)
+	ghRepo := githubThreadRepoFullName(thread)
 	defaultTitle := fmt.Sprintf("Investigate %s: %s", firstNonEmpty(thread.ChannelName, thread.ChannelID, "Slack thread"), summarizeSnippet(lastText, 56))
+	if isGitHubThread(thread) {
+		if thread.GitHub != nil && thread.GitHub.Number > 0 {
+			defaultTitle = fmt.Sprintf("Resolve %s #%d: %s", firstNonEmpty(ghRepo, "GitHub"), thread.GitHub.Number, summarizeSnippet(firstNonEmpty(thread.GitHub.Title, lastText), 56))
+		} else if thread.GitHub != nil && strings.TrimSpace(thread.GitHub.HeadBranch) != "" {
+			defaultTitle = fmt.Sprintf("Fix %s (%s): %s", strings.TrimSpace(thread.GitHub.HeadBranch), firstNonEmpty(ghRepo, "GitHub"), summarizeSnippet(lastText, 48))
+		} else {
+			defaultTitle = fmt.Sprintf("Investigate %s: %s", firstNonEmpty(ghRepo, thread.ChannelName, "GitHub"), summarizeSnippet(lastText, 56))
+		}
+	}
 	defaultPrompt := buildFallbackWorkspacePrompt(thread, lastAuthor, transcript)
 	providerUsed := "heuristic_planner"
 
 	// Try System 2 planner agent if configured and available.
 	if runner != nil && wsMgr != nil && agentID != "" {
 		if agentSpec, err := wsMgr.GetAgent(agentID); err == nil && agentSpec != nil {
-			planPrompt := buildWorkspacePlannerPrompt(cfgProjSlug, projects, existingWS, contextBlock, transcript, signals)
+			planPrompt := buildWorkspacePlannerPrompt(cfgProjSlug, projects, existingWS, contextBlock, transcript, signals, thread)
 			sysPrompt := buildSystemPromptWithAgentDocs(wsMgr, *agentSpec, nil)
 			var parsed workspacePlanJSON
 			_, execErr := runner.ExecuteJSON(ctx, agents.ExecuteRequest{
@@ -618,6 +901,8 @@ func synthesizeWorkspaceDraft(
 	if resolvedSlug == "" || strings.EqualFold(resolvedSlug, "auto") {
 		if len(projects) > 0 {
 			resolvedSlug = firstNonEmpty(projects[0].Slug, projects[0].ID)
+		} else if ghRepo != "" {
+			resolvedSlug = "auto"
 		} else {
 			resolvedSlug = "default"
 		}
@@ -630,6 +915,17 @@ func synthesizeWorkspaceDraft(
 		"cli_adapter":            cliAdapter,
 		"run_mode":               runMode,
 		"reuse_thread_workspace": reuseWS,
+	}
+	if ghRepo != "" {
+		payload["repo_url"] = "https://github.com/" + ghRepo + ".git"
+	}
+	if thread.GitHub != nil {
+		if hb := strings.TrimSpace(thread.GitHub.HeadBranch); hb != "" {
+			payload["branch"] = hb
+		}
+		if strings.EqualFold(strings.TrimSpace(thread.GitHub.SubjectType), "PullRequest") && strings.TrimSpace(thread.Permalink) != "" {
+			payload["pr_url"] = strings.TrimSpace(thread.Permalink)
+		}
 	}
 	if existingWS != nil && reuseWS && existingWS.EnvironmentID != "" {
 		payload["existing_environment_id"] = existingWS.EnvironmentID
@@ -662,6 +958,7 @@ func buildWorkspacePlannerPrompt(
 	contextBlock string,
 	transcript string,
 	signals map[string]any,
+	thread brainstore.IncomingThread,
 ) string {
 	projJSON, _ := json.MarshalIndent(projects, "", "  ")
 	sigJSON, _ := json.MarshalIndent(signals, "", "  ")
@@ -669,6 +966,20 @@ func buildWorkspacePlannerPrompt(
 	sb.WriteString("Prepare a concrete 1:1 Open Litchi engineering workspace launch/follow-up plan in JSON ONLY.\n")
 	sb.WriteString("Required JSON format:\n")
 	sb.WriteString("{\n  \"project_slug\": \"slug\",\n  \"title\": \"Concise engineering task title\",\n  \"prompt\": \"Detailed investigation/implementation prompt with reproduction context & verification steps\",\n  \"confidence\": 0.88\n}\n\n")
+	if isGitHubThread(thread) && thread.GitHub != nil {
+		repoFull := githubThreadRepoFullName(thread)
+		sb.WriteString("## GitHub PR / Branch Target\n")
+		sb.WriteString(fmt.Sprintf("Repository: %s | SubjectType: %s | Number: %d | HeadBranch: %s | BaseBranch: %s | CIStatus: %s | ReviewDecision: %s\n",
+			firstNonEmpty(repoFull, thread.ChannelID),
+			thread.GitHub.SubjectType,
+			thread.GitHub.Number,
+			thread.GitHub.HeadBranch,
+			thread.GitHub.BaseBranch,
+			thread.GitHub.CIStatus,
+			thread.GitHub.ReviewDecision,
+		))
+		sb.WriteString("Select the project matching this repository (`owner/repo`) if registered, and instruct the coding agent in the checked-out branch (`HeadBranch`) to address the review feedback or failing CI checks, run tests locally, and commit/push the fix.\n\n")
+	}
 	if !strings.EqualFold(cfgProjSlug, "auto") && cfgProjSlug != "" {
 		sb.WriteString(fmt.Sprintf("Fixed project_slug: %q\n\n", cfgProjSlug))
 	}
@@ -687,7 +998,11 @@ func buildWorkspacePlannerPrompt(
 	sb.WriteString("## System 1 Signals\n")
 	sb.WriteString(string(sigJSON))
 	sb.WriteString("\n\n")
-	sb.WriteString("## Slack Thread\n")
+	if isGitHubThread(thread) {
+		sb.WriteString("## GitHub Thread\n")
+	} else {
+		sb.WriteString("## Slack Thread\n")
+	}
 	sb.WriteString(transcript)
 	return sb.String()
 }
@@ -727,11 +1042,46 @@ func isRecoverableAgentUnavailable(err error) bool {
 		errors.Is(err, agents.ErrMissingCredentials)
 }
 
-func matchProjectHeuristically(projects []ProjectSummary, transcript string) string {
+// ResolveProjectSlugForThread matches an incoming GitHub PR/Issue/Branch or Slack thread
+// against registered Layer 1 Open Litchi projects using repository owner/repo and transcript heuristics.
+func ResolveProjectSlugForThread(
+	projects []ProjectSummary,
+	thread brainstore.IncomingThread,
+	messages []brainstore.ThreadMessage,
+) string {
+	if len(projects) == 0 {
+		return ""
+	}
+	transcript := formatThreadTranscript(thread, messages, 25)
+	return matchProjectHeuristically(projects, thread, transcript)
+}
+
+// DefaultWorkspaceTitleForThread builds a concise workspace/run title for a GitHub or Slack thread.
+func DefaultWorkspaceTitleForThread(
+	thread brainstore.IncomingThread,
+	messages []brainstore.ThreadMessage,
+) string {
+	lastText, _ := latestNonSelfMessage(thread, messages)
+	ghRepo := githubThreadRepoFullName(thread)
+	if isGitHubThread(thread) {
+		if thread.GitHub != nil && thread.GitHub.Number > 0 {
+			return fmt.Sprintf("Resolve %s #%d: %s", firstNonEmpty(ghRepo, "GitHub"), thread.GitHub.Number, summarizeSnippet(firstNonEmpty(thread.GitHub.Title, lastText), 56))
+		}
+		if thread.GitHub != nil && strings.TrimSpace(thread.GitHub.HeadBranch) != "" {
+			return fmt.Sprintf("Fix %s (%s): %s", strings.TrimSpace(thread.GitHub.HeadBranch), firstNonEmpty(ghRepo, "GitHub"), summarizeSnippet(lastText, 48))
+		}
+		return fmt.Sprintf("Investigate %s: %s", firstNonEmpty(ghRepo, thread.ChannelName, "GitHub"), summarizeSnippet(lastText, 56))
+	}
+	return fmt.Sprintf("Investigate %s: %s", firstNonEmpty(thread.ChannelName, thread.ChannelID, "Slack thread"), summarizeSnippet(lastText, 56))
+}
+
+func matchProjectHeuristically(projects []ProjectSummary, thread brainstore.IncomingThread, transcript string) string {
 	if len(projects) == 0 {
 		return ""
 	}
 	lower := strings.ToLower(transcript)
+	targetRepoFull := strings.ToLower(githubThreadRepoFullName(thread))
+
 	bestSlug := ""
 	bestScore := 0
 	for _, p := range projects {
@@ -751,12 +1101,30 @@ func matchProjectHeuristically(projects []ProjectSummary, transcript string) str
 				score += 2
 			}
 		}
-		for _, u := range p.RepoURLs {
-			uLower := strings.ToLower(u)
+
+		candidateURLs := make([]string, 0, len(p.RepoURLs)+1)
+		if strings.TrimSpace(p.RepoURL) != "" {
+			candidateURLs = append(candidateURLs, p.RepoURL)
+		}
+		candidateURLs = append(candidateURLs, p.RepoURLs...)
+
+		matchedExactRepo := false
+		seenRepoNames := make(map[string]struct{}, len(candidateURLs))
+		for _, u := range candidateURLs {
+			if targetRepoFull != "" && !matchedExactRepo {
+				if ow, rp := splitOwnerRepo(u); ow != "" && rp != "" && strings.EqualFold(ow+"/"+rp, targetRepoFull) {
+					score += 15
+					matchedExactRepo = true
+				}
+			}
+			uLower := strings.ToLower(strings.TrimSpace(u))
 			if idx := strings.LastIndex(uLower, "/"); idx >= 0 {
 				repoName := strings.TrimSuffix(uLower[idx+1:], ".git")
-				if len(repoName) >= 3 && strings.Contains(lower, repoName) {
-					score += 4
+				if _, dup := seenRepoNames[repoName]; !dup {
+					seenRepoNames[repoName] = struct{}{}
+					if len(repoName) >= 3 && strings.Contains(lower, repoName) {
+						score += 4
+					}
 				}
 			}
 		}
@@ -772,8 +1140,56 @@ func matchProjectHeuristically(projects []ProjectSummary, transcript string) str
 }
 
 func buildFallbackWorkspacePrompt(thread brainstore.IncomingThread, lastAuthor, transcript string) string {
-	ch := firstNonEmpty(thread.ChannelName, thread.ChannelID, thread.ChannelKind)
 	var sb strings.Builder
+	if isGitHubThread(thread) {
+		repoFull := firstNonEmpty(githubThreadRepoFullName(thread), thread.ChannelID, thread.ChannelName, "repository")
+		headBranch := ""
+		baseBranch := ""
+		if thread.GitHub != nil {
+			headBranch = strings.TrimSpace(thread.GitHub.HeadBranch)
+			baseBranch = strings.TrimSpace(thread.GitHub.BaseBranch)
+		}
+		if thread.GitHub != nil && thread.GitHub.Number > 0 {
+			sb.WriteString(fmt.Sprintf("Resolve the GitHub %s feedback / CI failure on %s #%d (%s)",
+				firstNonEmpty(thread.GitHub.SubjectType, "Pull Request"),
+				repoFull,
+				thread.GitHub.Number,
+				firstNonEmpty(thread.GitHub.Title, "PR"),
+			))
+		} else if headBranch != "" {
+			sb.WriteString(fmt.Sprintf("Investigate and fix the GitHub branch / CI issue on %s (branch `%s`)", repoFull, headBranch))
+		} else {
+			sb.WriteString(fmt.Sprintf("Investigate and address the GitHub issue on %s", repoFull))
+		}
+		if lastAuthor != "" {
+			sb.WriteString(fmt.Sprintf(", latest activity by %s", lastAuthor))
+		}
+		sb.WriteString(".\n\n")
+		if headBranch != "" {
+			if baseBranch != "" {
+				sb.WriteString(fmt.Sprintf("Checked-out branch: `%s` (base: `%s`)\n\n", headBranch, baseBranch))
+			} else {
+				sb.WriteString(fmt.Sprintf("Checked-out branch: `%s`\n\n", headBranch))
+			}
+		}
+		sb.WriteString("Steps:\n")
+		if headBranch != "" {
+			sb.WriteString(fmt.Sprintf("1. Inspect the checked-out branch (`%s`) and review the inline code review feedback, requested changes, or failing CI checks in the transcript below.\n", headBranch))
+		} else {
+			sb.WriteString("1. Inspect the repository code paths and review the feedback or failing CI checks in the transcript below.\n")
+		}
+		sb.WriteString("2. Implement a minimal, surgical, well-tested fix addressing every review comment or failing CI check.\n")
+		sb.WriteString("3. Run the relevant build, lint, and unit/integration test suite locally to verify everything passes.\n")
+		if headBranch != "" {
+			sb.WriteString(fmt.Sprintf("4. Commit and push the fix to `%s` and summarize what was resolved.\n\n", headBranch))
+		} else {
+			sb.WriteString("4. Commit the fix and summarize what was resolved.\n\n")
+		}
+		sb.WriteString(transcript)
+		return sb.String()
+	}
+
+	ch := firstNonEmpty(thread.ChannelName, thread.ChannelID, thread.ChannelKind)
 	sb.WriteString(fmt.Sprintf("Investigate and address the engineering issue reported in Slack (%s", ch))
 	if lastAuthor != "" {
 		sb.WriteString(fmt.Sprintf(", latest message by %s", lastAuthor))
@@ -821,6 +1237,8 @@ func normalizeActionKind(raw string) string {
 		return "slack_reaction"
 	case "slack_outreach", "outreach":
 		return "slack_outreach"
+	case "github_comment", "pr_comment", "gh_comment":
+		return brainstore.ActionKindGitHubComment
 	case "memory_fact", "memory", "remember", "fact":
 		return "memory_fact"
 	case "litchi_workspace", "workspace":
@@ -845,6 +1263,12 @@ func defaultActionTitle(kind string, thread brainstore.IncomingThread) string {
 		return "Reagir em " + ch
 	case "slack_outreach":
 		return "Enviar outreach no Slack"
+	case brainstore.ActionKindGitHubComment:
+		repo := firstNonEmpty(githubThreadRepoFullName(thread), thread.ChannelName, thread.ChannelID, "GitHub")
+		if num := githubThreadNumber(thread); num > 0 {
+			return fmt.Sprintf("Comment on %s #%d", repo, num)
+		}
+		return "Comment on " + repo
 	case "memory_fact":
 		return "Salvar aprendizado em learned_memory.md"
 	case "litchi_workspace":

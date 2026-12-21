@@ -12,13 +12,26 @@ export type SlackChannelKind =
   | 'dm'
   | 'mpim';
 
+export type ThreadChannelKind =
+  | SlackChannelKind
+  | 'github_pr'
+  | 'github_issue'
+  | 'github_branch';
+
+export type TriageFilter = 'all' | 'unread' | 'active' | 'oversee';
+
 export type FeedKindFilter =
   | 'all'
   | 'oversee'
   | 'unread'
   | 'mentions'
   | 'channels'
-  | 'dms';
+  | 'dms'
+  | 'github'
+  | 'prs'
+  | 'issues'
+  | 'branches'
+  | 'ci';
 
 export type BrainThreadStatus =
   | ''
@@ -76,6 +89,8 @@ export interface WorkspaceStatusItem {
   catalog_channels_count: number;
   runtime: WorkspaceRuntimeStatus;
 }
+
+export type BrainSlackStatus = SlackStatusResponse;
 
 export interface SlackStatusResponse {
   cli: SlackCLIInfo;
@@ -165,14 +180,182 @@ export interface SlackReaction {
   count: number;
 }
 
+export type GitHubAccountState =
+  | 'disabled'
+  | 'polling'
+  | 'connected'
+  | 'auth_missing'
+  | 'error';
+
+export interface GitHubCLIInfo {
+  installed: boolean;
+  binary_path?: string;
+  version?: string;
+  logged_in: boolean;
+}
+
+export interface GitHubUserInfo {
+  id?: number;
+  login: string;
+  name?: string;
+  html_url?: string;
+}
+
+export interface GitHubAccountRuntimeStatus {
+  state: GitHubAccountState;
+  resolved_auth?: string;
+  login?: string;
+  polls_completed: number;
+  threads_synced: number;
+  active_prs_tracked: number;
+  last_poll_at?: string;
+  last_error?: string;
+}
+
+export interface GitHubAccountStatusItem {
+  profile: string;
+  login: string;
+  name?: string;
+  api_base: string;
+  auth_source: 'auto' | 'gh_cli' | 'vault' | string;
+  enabled: boolean;
+  poll_interval_sec: number;
+  capture_notifications: boolean;
+  capture_authored_prs: boolean;
+  capture_review_requests: boolean;
+  capture_ci_events: boolean;
+  capture_branches: boolean;
+  watched_repos: string[];
+  ignored_repos: string[];
+  mark_read_on_github: boolean;
+  runtime: GitHubAccountRuntimeStatus;
+}
+
+export type BrainGitHubStatus = GitHubStatusResponse;
+
+export interface GitHubStatusResponse {
+  cli: GitHubCLIInfo;
+  vault_configured: boolean;
+  detected_user?: GitHubUserInfo;
+  detected_auth?: string;
+  accounts: GitHubAccountStatusItem[];
+  unread_total: number;
+}
+
+export interface UpdateGitHubAccountPatch {
+  login?: string;
+  name?: string;
+  api_base?: string;
+  auth_source?: 'auto' | 'gh_cli' | 'vault' | string;
+  enabled?: boolean;
+  poll_interval_sec?: number;
+  capture_notifications?: boolean;
+  capture_authored_prs?: boolean;
+  capture_review_requests?: boolean;
+  capture_ci_events?: boolean;
+  capture_branches?: boolean;
+  watched_repos?: string[];
+  ignored_repos?: string[];
+  mark_read_on_github?: boolean;
+}
+
+export interface GitHubCICheck {
+  name: string;
+  status?: 'completed' | 'in_progress' | 'queued' | string;
+  conclusion?:
+    | 'success'
+    | 'failure'
+    | 'pending'
+    | 'skipped'
+    | 'neutral'
+    | 'cancelled'
+    | 'timed_out'
+    | 'action_required'
+    | 'error'
+    | string;
+  details_url?: string;
+  title?: string;
+  started_at?: string;
+  completed_at?: string;
+  duration_sec?: number;
+}
+
+export interface GitHubThreadMeta {
+  repo_full_name?: string;
+  subject_type?: 'PullRequest' | 'Issue' | 'Branch' | string;
+  number?: number;
+  title?: string;
+  state?: 'open' | 'closed' | 'merged' | 'active' | string;
+  draft?: boolean;
+  author_login?: string;
+  is_authored_by_me?: boolean;
+  head_branch?: string;
+  base_branch?: string;
+  head_sha?: string;
+  ci_status?: 'success' | 'failure' | 'pending' | '' | string;
+  review_decision?:
+    | 'APPROVED'
+    | 'CHANGES_REQUESTED'
+    | 'COMMENTED'
+    | 'REVIEW_REQUIRED'
+    | ''
+    | string;
+  reason?: string;
+  notification_id?: string;
+  updated_at?: string;
+  html_url?: string;
+  merged_at?: string;
+  ci_total_count?: number;
+  ci_passed_count?: number;
+  ci_failed_count?: number;
+  ci_pending_count?: number;
+  ci_checks?: GitHubCICheck[];
+}
+
+export type BrainWorkspacePhase =
+  | 'provisioning'
+  | 'running'
+  | 'needs_human'
+  | 'ready_for_review'
+  | 'completed'
+  | 'failed'
+  | 'environment_ready'
+  | 'hibernated'
+  | 'inactive';
+
+export interface BrainWorkspaceLiveStatus {
+  thread_id: string;
+  project_id?: string;
+  project_slug: string;
+  environment_id: string;
+  environment_name?: string;
+  environment_state?: string;
+  branch?: string;
+  run_id?: string;
+  run_title?: string;
+  run_state?: string;
+  cli_adapter?: string;
+  takeover_active?: boolean;
+  pending_human_question?: string;
+  pr_url?: string;
+  phase: BrainWorkspacePhase;
+  is_active: boolean;
+  is_working: boolean;
+  activity_summary?: string;
+  started_at?: string;
+  updated_at?: string;
+  finished_at?: string;
+}
+
 export interface IncomingThread {
   id: string;
+  source?: 'slack' | 'github';
   profile: string;
   workspace_id: string;
   workspace_name: string;
   channel_id: string;
   channel_name: string;
-  channel_kind: SlackChannelKind;
+  channel_kind: ThreadChannelKind;
   thread_ts: string;
   is_actual_thread: boolean;
   capture_reason: string;
@@ -195,6 +378,9 @@ export interface IncomingThread {
   brain_status?: BrainThreadStatus;
   linked_environment_id?: string;
   linked_project_slug?: string;
+  linked_run_id?: string;
+  workspace_status?: BrainWorkspaceLiveStatus | null;
+  github?: GitHubThreadMeta;
 }
 
 export interface ThreadMessage {
@@ -349,6 +535,7 @@ export type ActionItemKind =
   | 'slack_reply'
   | 'slack_reaction'
   | 'slack_outreach'
+  | 'github_comment'
   | 'memory_fact'
   | 'litchi_workspace'
   | 'organize'
@@ -417,6 +604,7 @@ export interface ThreadDetailResponse {
   latest_run?: FlowRun | null;
   actions?: ActionItem[];
   workspace?: ThreadWorkspace | null;
+  workspace_status?: BrainWorkspaceLiveStatus | null;
 }
 
 export interface ThreadListResponse {
@@ -425,11 +613,21 @@ export interface ThreadListResponse {
   next_cursor?: string;
   unread_total: number;
   pending_oversee_total?: number;
+  active_workspaces_total?: number;
+}
+
+export interface DeleteThreadResponse {
+  ok: boolean;
+  deleted_id: string;
+  unread_total: number;
+  pending_oversee_total: number;
+  active_workspaces_total?: number;
 }
 
 export interface SimulateTestInput {
+  source?: 'slack' | 'github';
   channel_name?: string;
-  channel_kind?: 'public_channel' | 'private_channel' | 'dm' | 'mpim';
+  channel_kind?: ThreadChannelKind;
   author_name?: string;
   text: string;
   mentions_self?: boolean;
@@ -459,6 +657,8 @@ export interface ProcessThreadResponse {
   run: FlowRun;
   actions: ActionItem[];
   workspace?: ThreadWorkspace | null;
+  workspace_status?: BrainWorkspaceLiveStatus | null;
+  active_workspaces_total?: number;
 }
 
 export interface ListActionsResponse {
@@ -475,8 +675,38 @@ export interface ApproveActionRequest {
 export interface ApproveActionResponse {
   action: ActionItem;
   workspace?: ThreadWorkspace | null;
+  workspace_status?: BrainWorkspaceLiveStatus | null;
   calibration_case?: CalibrationCase | null;
   pending_oversee_total?: number;
+  active_workspaces_total?: number;
+}
+
+export interface SendWorkspaceFollowupRequest {
+  message?: string;
+  prompt?: string;
+  cli_adapter?: string;
+  project_id?: string;
+}
+
+export interface SendWorkspaceFollowupResponse {
+  ok: boolean;
+  mode: string;
+  environment_id: string;
+  run_id?: string;
+  workspace?: ThreadWorkspace | null;
+  workspace_status?: BrainWorkspaceLiveStatus;
+  active_workspaces_total?: number;
+}
+
+export interface DeleteThreadWorkspaceResponse {
+  ok: boolean;
+  deleted_environment_id?: string;
+  active_workspaces_total?: number;
+}
+
+export interface PostGitHubCommentRequest {
+  body: string;
+  in_reply_to_comment_id?: number;
 }
 
 export interface RejectActionRequest {
@@ -602,21 +832,30 @@ export interface BrainStreamEnvelope {
   kind:
     | 'subscribed'
     | 'slack_status'
+    | 'github_status'
     | 'thread_upsert'
+    | 'thread_updated'
+    | 'thread_deleted'
     | 'threads_read'
     | 'threads_cleared'
     | 'flow_run'
     | 'action_item_upsert'
+    | 'workspace_updated'
     | 'brain_config'
     | 'chat_event';
   profile?: string;
   status?: SlackStatusResponse;
+  github_status?: GitHubStatusResponse;
+  thread_id?: string;
   thread?: IncomingThread;
+  workspace?: ThreadWorkspace | null;
   messages?: ThreadMessage[];
   removed_thread_ids?: string[];
   stage?: 'ws' | 'hydrated' | 'sync';
-  unread_total: number;
+  unread_total?: number;
   pending_oversee_total?: number;
+  active_workspaces_total?: number;
+  workspace_status?: BrainWorkspaceLiveStatus | null;
   flow_run?: FlowRun;
   action_item?: ActionItem;
   brain_config?: BrainConfig;

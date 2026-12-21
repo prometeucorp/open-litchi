@@ -59,6 +59,7 @@ type AgyAdapter struct {
 
 	parseMu         sync.Mutex
 	conversationID  string
+	model           string
 	stepBuffers     map[int]*strings.Builder
 	thoughtBuffers  map[int]*strings.Builder
 	toolCallsSeen   map[int]bool
@@ -184,6 +185,11 @@ func (a *AgyAdapter) Start(ctx context.Context, cfg StartConfig, cb Callbacks) e
 	a.stdin = stdin
 	a.adcCredsPath = adcCredsPath
 	a.directAuth = directAuth
+	if strings.TrimSpace(model) != "" {
+		a.parseMu.Lock()
+		a.model = strings.TrimSpace(model)
+		a.parseMu.Unlock()
+	}
 	a.started = true
 	a.mu.Unlock()
 
@@ -466,13 +472,20 @@ func (a *AgyAdapter) handleStdoutLine(line string) {
 
 func (a *AgyAdapter) handleInitEvent(raw map[string]any) {
 	cid := stringField(raw, "conversation_id")
-	if cid != "" {
+	model := strings.TrimSpace(stringField(raw, "model"))
+	if cid != "" || model != "" {
 		a.parseMu.Lock()
-		a.conversationID = cid
+		if cid != "" {
+			a.conversationID = cid
+		}
+		if model != "" {
+			a.model = model
+		}
 		a.parseMu.Unlock()
 	}
 	meta := map[string]any{
-		"subtype": "init",
+		"subtype":     "init",
+		"cli_adapter": "antigravity",
 	}
 	if cid != "" {
 		meta["conversation_id"] = cid
@@ -480,8 +493,10 @@ func (a *AgyAdapter) handleInitEvent(raw map[string]any) {
 	if pm := stringField(raw, "permission_mode"); pm != "" {
 		meta["permission_mode"] = pm
 	}
-	if model := stringField(raw, "model"); model != "" {
+	if model != "" {
 		meta["model"] = model
+	} else if curModel := a.getModel(); curModel != "" {
+		meta["model"] = curModel
 	}
 	a.emitEvent(aprotocol.EventLog, SanitizeValue(meta))
 }
@@ -522,9 +537,7 @@ func (a *AgyAdapter) handleStepUpdateEvent(raw map[string]any) {
 
 		if state == "DONE" && strings.TrimSpace(emitText) != "" {
 			a.turnHasAssistant.Store(true)
-			a.emitEvent(aprotocol.EventAssistantMessage, map[string]any{
-				"text": SanitizeString(emitText),
-			})
+			a.emitAssistantMessage(emitText)
 		}
 
 	case "thought", "thinking":
@@ -658,15 +671,14 @@ func (a *AgyAdapter) handleResultEvent(raw map[string]any) {
 		}
 		if strings.TrimSpace(respText) != "" {
 			a.turnHasAssistant.Store(true)
-			a.emitEvent(aprotocol.EventAssistantMessage, map[string]any{
-				"text": SanitizeString(respText),
-			})
+			a.emitAssistantMessage(respText)
 		}
 	}
 
 	logPayload := map[string]any{
-		"subtype": "result",
-		"status":  status,
+		"subtype":     "result",
+		"status":      status,
+		"cli_adapter": "antigravity",
 	}
 	if resMap != nil {
 		if usage, ok := resMap["usage"]; ok && usage != nil {
@@ -703,9 +715,7 @@ func (a *AgyAdapter) flushAllStepBuffers() {
 
 	for _, text := range texts {
 		a.turnHasAssistant.Store(true)
-		a.emitEvent(aprotocol.EventAssistantMessage, map[string]any{
-			"text": SanitizeString(text),
-		})
+		a.emitAssistantMessage(text)
 	}
 }
 
@@ -722,6 +732,23 @@ func (a *AgyAdapter) getConversationID() string {
 	a.parseMu.Lock()
 	defer a.parseMu.Unlock()
 	return a.conversationID
+}
+
+func (a *AgyAdapter) getModel() string {
+	a.parseMu.Lock()
+	defer a.parseMu.Unlock()
+	return a.model
+}
+
+func (a *AgyAdapter) emitAssistantMessage(text string) {
+	payload := map[string]any{
+		"text":        SanitizeString(text),
+		"cli_adapter": "antigravity",
+	}
+	if model := a.getModel(); model != "" {
+		payload["model"] = SanitizeString(model)
+	}
+	a.emitEvent(aprotocol.EventAssistantMessage, payload)
 }
 
 func (a *AgyAdapter) emitEvent(eventType aprotocol.EventType, payload any) {

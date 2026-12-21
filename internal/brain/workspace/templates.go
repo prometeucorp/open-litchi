@@ -274,6 +274,156 @@ edges:
 `,
 		},
 		{
+			filename: "35-github-prs.yaml",
+			content: `id: 35-github-prs
+name: "GitHub PR Reviews & CI Auto-Resolver"
+description: "Circuito para Pull Requests e branches ativos no GitHub: responde reviews, abre/reutiliza workspace 1:1 no branch do PR para corrigir CI/feedback e dá baixa quando resolvido."
+enabled: true
+priority: 35
+
+nodes:
+  - id: n_trigger
+    type: trigger
+    label: "GitHub PRs & Active Branches"
+    position: { x: 80, y: 210 }
+    config:
+      sources: ["github"]
+      workspaces: ["*"]
+      channel_kinds: ["github_pr", "github_branch"]
+      repos: []
+      github_events: []
+      only_authored_by_me: false
+      require_mention: false
+      ignore_self_last_message: true
+
+  - id: n_ctx
+    type: context
+    label: "Repo & PR Context"
+    position: { x: 340, y: 210 }
+    config:
+      files: ["identity.md", "okrs.md", "team.md", "calibration_rules.md", "learned_memory.md"]
+      include_open_actions: true
+      include_litchi_projects: true
+      max_messages: 30
+
+  - id: n_jev
+    type: classifier
+    label: "Jev PR & CI Triage"
+    position: { x: 620, y: 210 }
+    config:
+      provider: jev
+      fallback_agent_id: planner
+      model: "jev-latest"
+      questions:
+        is_relevant:
+          type: noul
+          instructions: "Este PR, review, falha de CI ou push em branch exige atenção técnica ou ação do operador?"
+        extract_knowledge:
+          type: noul
+          instructions: "Há decisão arquitetural, padrão de review ou aprendizado técnico durável para memorizar?"
+        needs_engage:
+          type: noul
+          instructions: "Vale responder com comentário técnico no PR (github_comment)?"
+        needs_action:
+          type: noul
+          instructions: "Exige abrir/reutilizar workspace de código para corrigir falha de CI, endereçar review/changes_requested ou investigar o branch?"
+        needs_followup:
+          type: noul
+          instructions: "Outro autor/reviewer ficou de subir ajuste ou validar próximo passo que preciso acompanhar?"
+        resolves_open_item:
+          type: noul
+          instructions: "Os checks de CI passaram / PR foi aprovado ou mergeado, resolvendo pendências abertas nesta thread?"
+        engage_mode:
+          type: choice
+          instructions: "Qual a melhor forma de interação no PR do GitHub?"
+          criteria:
+            none: "Não comentar publicamente no PR agora"
+            direct_reply: "Responder diretamente à dúvida ou comentário de review no PR"
+            ack_and_work: "Confirmar recebimento de review e atuar na correção no branch"
+        action_kind:
+          type: choice
+          instructions: "Qual categoria principal de trabalho técnico é necessária?"
+          criteria:
+            none: "Nenhuma execução em workspace"
+            engineering: "Corrigir falha de CI/teste, aplicar ajustes de code review ou atualizar o branch do PR"
+            investigate: "Inspecionar diff, logs de CI ou impacto técnico antes de responder"
+            organize: "Registrar follow-up ou tarefa técnica estruturada"
+        urgency:
+          type: score
+          instructions: "Urgência operacional do PR ou falha de CI."
+          criteria: ["Assíncrono", "Hoje", "Bloqueando merge / CI quebrado", "Hotfix crítico P0"]
+        blast_radius:
+          type: score
+          instructions: "Risco caso um comentário ou ação automática no repositório esteja incorreta."
+          criteria: ["Interno / baixo", "Técnico moderado", "Repositório compartilhado", "Branch crítico / produção"]
+
+  - id: n_gate_comment
+    type: gate
+    label: "Comment, Memory or Resolve"
+    position: { x: 920, y: 130 }
+    config:
+      all:
+        - { signal: "is_relevant", op: ">=", value: 0.35 }
+      any:
+        - { signal: "needs_engage", op: ">=", value: 0.45 }
+        - { signal: "extract_knowledge", op: ">=", value: 0.55 }
+        - { signal: "needs_followup", op: ">=", value: 0.55 }
+        - { signal: "resolves_open_item", op: ">=", value: 0.65 }
+
+  - id: n_gate_workspace
+    type: gate
+    label: "Fix PR Feedback or CI Failure"
+    position: { x: 920, y: 320 }
+    config:
+      all:
+        - { signal: "is_relevant", op: ">=", value: 0.40 }
+        - { signal: "needs_action", op: ">=", value: 0.50 }
+        - { signal: "action_kind", op: "==", value: "engineering" }
+        - { signal: "resolves_open_item", op: "<", value: 0.65 }
+
+  - id: n_synth
+    type: agent
+    label: "Synthesize PR Actions"
+    position: { x: 1220, y: 130 }
+    config:
+      agent_id: slack-twin
+      extra_context_files: ["voice.md"]
+      output_mode: structured_actions
+
+  - id: n_workspace
+    type: litchi_workspace
+    label: "1:1 PR / Branch Workspace"
+    position: { x: 1220, y: 320 }
+    config:
+      agent_id: planner
+      project_slug: "auto"
+      run_mode: "agent_run"
+      cli_adapter: "claude"
+      reuse_thread_workspace: true
+      execution_policy: "oversee"
+
+  - id: n_outbox
+    type: outbox
+    label: "GitHub Oversee Gate"
+    position: { x: 1520, y: 210 }
+    config:
+      default_policy: "oversee"
+      auto_rule:
+        min_confidence: 0.92
+        max_blast_radius: 0.8
+
+edges:
+  - { id: e1, from: n_trigger, to: n_ctx }
+  - { id: e2, from: n_ctx, to: n_jev }
+  - { id: e3, from: n_jev, to: n_gate_comment }
+  - { id: e4, from: n_jev, to: n_gate_workspace }
+  - { id: e5, from: n_gate_comment, to: n_synth }
+  - { id: e6, from: n_gate_workspace, to: n_workspace }
+  - { id: e7, from: n_synth, to: n_outbox }
+  - { id: e8, from: n_workspace, to: n_outbox }
+`,
+		},
+		{
 			filename: "90-default-triage.yaml",
 			content: `id: 90-default-triage
 name: "Default Slack Triage"

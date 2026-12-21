@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/hashicorp/yamux"
 	autoproto "github.com/prometeucorp/open-litchi/internal/autonomous/protocol"
+	autostore "github.com/prometeucorp/open-litchi/internal/autonomous/store"
 	"github.com/prometeucorp/open-litchi/internal/hub"
 	l1proto "github.com/prometeucorp/open-litchi/internal/protocol"
 	l1store "github.com/prometeucorp/open-litchi/internal/store"
@@ -935,5 +937,759 @@ func TestStopDuringProvisioningFollowupReplayAbortsRemainingMessagesAndNeverRest
 	if stopsAfterReplacement != stopsAfterFailedStop {
 		t.Fatalf("expected 0 RPCNodeRunStop calls when stopping old failed run while replacement %s is active (%d -> %d)",
 			replacement.RunID, stopsAfterFailedStop, stopsAfterReplacement)
+	}
+}
+
+func TestLaunchWorkspaceRepoURLProjectMatchBranchOverridesAndPRURLLinking(t *testing.T) {
+	s := newBridgePipeStack(t)
+	fn := s.connectNode("node-bridge-gh-1")
+
+	// Register two projects: first is "legacy-monolith", second is "checkout-worker".
+	// Launching with ProjectSlug="auto" and RepoURL="https://github.com/acme/checkout-worker.git"
+	// MUST select "checkout-worker" rather than falling back to projects[0]!
+	s.doJSON(http.MethodPost, "/api/v1/projects", map[string]any{
+		"name":           "Legacy Monolith",
+		"slug":           "legacy-monolith",
+		"repo_url":       "https://github.com/acme/legacy-monolith.git",
+		"default_branch": "main",
+		"blueprint_yaml": "version: 2\nagent:\n  default_cli: claude-code\n",
+	}, nil, http.StatusCreated)
+
+	var targetProj struct {
+		ID   string `json:"id"`
+		Slug string `json:"slug"`
+	}
+	s.doJSON(http.MethodPost, "/api/v1/projects", map[string]any{
+		"name":           "Checkout Worker",
+		"slug":           "checkout-worker",
+		"repo_url":       "https://github.com/acme/checkout-worker.git",
+		"default_branch": "main",
+		"blueprint_yaml": "version: 2\nagent:\n  default_cli: claude-code\n",
+	}, &targetProj, http.StatusCreated)
+
+	ctx := context.Background()
+	prURL := "https://github.com/acme/checkout-worker/pull/88"
+	out, err := s.mod.LaunchWorkspace(ctx, WorkspaceLaunchRequest{
+		ThreadID:       "thr_gh_pr_88",
+		ProjectSlug:    "auto",
+		Title:          "Resolve checkout-worker #88",
+		Prompt:         "Address PR review comments and fix CI failure on feat/pr-88",
+		CLIAdapter:     "claude",
+		RunMode:        "agent_run",
+		RepoURL:        "https://github.com/acme/checkout-worker.git",
+		Branch:         "feat/pr-88",
+		PRURL:          prURL,
+		ReuseWorkspace: true,
+	})
+	if err != nil {
+		t.Fatalf("LaunchWorkspace with RepoURL/Branch/PRURL: %v", err)
+	}
+	if out.ProjectID != targetProj.ID || out.ProjectSlug != "checkout-worker" {
+		t.Fatalf("expected auto RepoURL match to pick checkout-worker (%s), got %+v", targetProj.ID, out)
+	}
+
+	// Verify the provisioned environment checked out Branch="feat/pr-88" via BranchOverrides!
+	env, err := s.hub.GetEnvironment(ctx, out.EnvironmentID)
+	if err != nil || env == nil {
+		t.Fatalf("GetEnvironment %s: %v", out.EnvironmentID, err)
+	}
+	if len(env.Repos) != 1 || env.Repos[0].Branch != "feat/pr-88" {
+		t.Fatalf("expected environment repo branch=feat/pr-88, got %+v", env.Repos)
+	}
+
+	// Verify AgentRun has PRURL persisted immediately so GitHub PR webhooks also route to it!
+	run, err := s.mod.GetRun(ctx, out.RunID)
+	if err != nil || run == nil {
+		t.Fatalf("GetRun %s: %v", out.RunID, err)
+	}
+	if run.PRURL != prURL {
+		t.Fatalf("expected run.PRURL=%q, got %q", prURL, run.PRURL)
+	}
+
+	// Wait for initial run to reach running, mark it completed, then attach a follow-up run with an updated PRURL.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if r, gErr := s.mod.GetRun(ctx, out.RunID); gErr == nil && r != nil && r.State == autoproto.RunStateRunning {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = fn
+	if err := s.mod.Store().UpdateRunState(ctx, out.RunID, autoproto.RunStateCompleted, ""); err != nil {
+		t.Fatalf("complete run: %v", err)
+	}
+	s.mod.releaseRunLease(ctx, out.RunID, out.EnvironmentID, true)
+
+	prURL2 := "https://github.com/acme/checkout-worker/pull/89"
+	attached, err := s.mod.LaunchWorkspace(ctx, WorkspaceLaunchRequest{
+		ThreadID:              "thr_gh_pr_88",
+		ProjectSlug:           "checkout-worker",
+		Title:                 "Attached PR task",
+		Prompt:                "Address follow-up review on PR #89",
+		CLIAdapter:            "claude",
+		RunMode:               "agent_run",
+		PRURL:                 prURL2,
+		ExistingEnvironmentID: out.EnvironmentID,
+		ExistingRunID:         out.RunID,
+		ReuseWorkspace:        true,
+	})
+	if err != nil {
+		t.Fatalf("attached LaunchWorkspace: %v", err)
+	}
+	if attached.Mode != "attached_run" {
+		t.Fatalf("expected attached_run, got %+v", attached)
+	}
+	attachedRun, err := s.mod.GetRun(ctx, attached.RunID)
+	if err != nil || attachedRun.PRURL != prURL2 {
+		t.Fatalf("expected attachedRun.PRURL=%q, got err=%v run=%+v", prURL2, err, attachedRun)
+	}
+}
+
+func TestInspectWorkspaceLinkPhaseDerivationActivityAndRunObserver(t *testing.T) {
+	s := newBridgePipeStack(t)
+	ctx := context.Background()
+
+	// 1. Verify RunBroker.RegisterObserver receives PublishRun & PublishEvent and unsubscribes cleanly.
+	var obsMu sync.Mutex
+	var observed []RunStreamEnvelope
+	unsub := s.mod.Broker().RegisterObserver(func(env RunStreamEnvelope) {
+		obsMu.Lock()
+		observed = append(observed, env)
+		obsMu.Unlock()
+	})
+
+	// Seed project + Layer-1 environment directly in store so we can deterministically step through all states.
+	var proj struct {
+		ID   string `json:"id"`
+		Slug string `json:"slug"`
+	}
+	s.doJSON(http.MethodPost, "/api/v1/projects", map[string]any{
+		"name":           "Capim Backend",
+		"slug":           "capim-backend",
+		"repo_url":       "https://github.com/capim/capim-backend.git",
+		"default_branch": "main",
+		"blueprint_yaml": "version: 2\nagent:\n  default_cli: claude-code\n",
+	}, &proj, http.StatusCreated)
+
+	now := time.Now().UTC()
+	env := l1store.Environment{
+		ID:          "env_live_inspect_1",
+		ProjectID:   proj.ID,
+		Name:        "pr-412-fix",
+		Provider:    "tart",
+		RuntimeType: "vm",
+		State:       l1proto.EnvStateCreating,
+		Persistent:  true,
+		Repos: []l1store.EnvironmentRepo{{
+			Name:          "capim-backend",
+			URL:           "https://github.com/capim/capim-backend.git",
+			Branch:        "fix/pr-412",
+			DefaultBranch: "main",
+			Primary:       true,
+		}},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if err := s.hub.Store().CreateEnvironment(ctx, env); err != nil {
+		t.Fatalf("CreateEnvironment: %v", err)
+	}
+
+	// Environment-only while creating -> phase="provisioning", is_active=true, is_working=true.
+	insEnvCreating := s.mod.InspectWorkspaceLink(ctx, "", "auto", env.ID, "", "thr_412")
+	if insEnvCreating.Phase != "provisioning" || !insEnvCreating.IsActive || !insEnvCreating.IsWorking {
+		t.Fatalf("expected creating env -> provisioning active+working, got %+v", insEnvCreating)
+	}
+	if insEnvCreating.ProjectSlug != "capim-backend" || insEnvCreating.Branch != "fix/pr-412" {
+		t.Fatalf("expected project_slug=capim-backend branch=fix/pr-412, got %+v", insEnvCreating)
+	}
+	if insEnvCreating.ActivitySummary != "Provisioning VM & preparing repository..." {
+		t.Fatalf("unexpected creating fallback summary: %q", insEnvCreating.ActivitySummary)
+	}
+
+	// Environment-only running -> phase="environment_ready", is_active=true, is_working=false.
+	if err := s.hub.Store().UpdateEnvironmentState(ctx, env.ID, l1proto.EnvStateRunning, "", "", ""); err != nil {
+		t.Fatalf("UpdateEnvironmentState running: %v", err)
+	}
+	insEnvReady := s.mod.InspectWorkspaceLink(ctx, proj.ID, "", env.ID, "", "thr_412")
+	if insEnvReady.Phase != "environment_ready" || !insEnvReady.IsActive || insEnvReady.IsWorking {
+		t.Fatalf("expected environment_ready active && !working, got %+v", insEnvReady)
+	}
+
+	// Create Run 1 in provisioning -> phase="provisioning".
+	run1 := autostore.AgentRun{
+		ID:            "run_live_1",
+		EnvironmentID: env.ID,
+		ProjectID:     proj.ID,
+		TriggerType:   "brain_thread",
+		TriggerRef:    "thr_412",
+		Title:         "Fix PR #412 Rubocop & specs",
+		Prompt:        "Fix failing specs",
+		CLIAdapter:    "claude-code",
+		State:         autoproto.RunStateProvisioning,
+		PRURL:         "https://github.com/capim/capim-backend/pull/412",
+		CreatedAt:     now,
+	}
+	if err := s.mod.Store().CreateRun(ctx, run1); err != nil {
+		t.Fatalf("CreateRun run1: %v", err)
+	}
+	s.mod.Broker().PublishRun(&run1)
+
+	insProv := s.mod.InspectWorkspaceLink(ctx, proj.ID, "capim-backend", env.ID, run1.ID, "thr_412")
+	if insProv.Phase != "provisioning" || !insProv.IsActive || !insProv.IsWorking {
+		t.Fatalf("expected run provisioning -> phase=provisioning, got %+v", insProv)
+	}
+
+	// Transition Run 1 to running + emit tool_call event -> phase="running" with tool summary.
+	if err := s.mod.Store().UpdateRunState(ctx, run1.ID, autoproto.RunStateRunning, ""); err != nil {
+		t.Fatalf("UpdateRunState running: %v", err)
+	}
+	tcEv, err := s.mod.Store().AppendRunEvent(ctx, run1.ID, autoproto.EventToolCall, json.RawMessage(`{"name":"Bash","input":{"command":"bundle exec rspec spec/services/payment_spec.rb"}}`))
+	if err != nil {
+		t.Fatalf("AppendRunEvent tool_call: %v", err)
+	}
+	// Pass empty RunID inside event copy to verify PublishEvent populates Event.RunID for observers.
+	evNoRunID := *tcEv
+	evNoRunID.RunID = ""
+	s.mod.Broker().PublishEvent(run1.ID, &evNoRunID)
+
+	insRunning := s.mod.InspectWorkspaceLink(ctx, proj.ID, "capim-backend", env.ID, run1.ID, "thr_412")
+	if insRunning.Phase != "running" || !insRunning.IsActive || !insRunning.IsWorking {
+		t.Fatalf("expected phase=running active+working, got %+v", insRunning)
+	}
+	if insRunning.ActivitySummary != "Bash: bundle exec rspec spec/services/payment_spec.rb" {
+		t.Fatalf("unexpected tool_call activity_summary: %q", insRunning.ActivitySummary)
+	}
+
+	// Transition Run 1 to needs_human + emit human_request -> PendingHumanQuestion & ActivitySummary populated.
+	if _, err := s.mod.Store().AppendRunEvent(ctx, run1.ID, autoproto.EventHumanRequest, json.RawMessage(`{"request_id":"req_1","question":"Devo fazer force-push na branch fix/pr-412 ou criar commit incremental?"}`)); err != nil {
+		t.Fatalf("AppendRunEvent human_request: %v", err)
+	}
+	if err := s.mod.Store().UpdateRunState(ctx, run1.ID, autoproto.RunStateNeedsHuman, "req_1"); err != nil {
+		t.Fatalf("UpdateRunState needs_human: %v", err)
+	}
+	insHuman := s.mod.InspectWorkspaceLink(ctx, proj.ID, "capim-backend", env.ID, run1.ID, "thr_412")
+	if insHuman.Phase != "needs_human" || !insHuman.IsActive || !insHuman.IsWorking {
+		t.Fatalf("expected phase=needs_human active+working, got %+v", insHuman)
+	}
+	if insHuman.PendingHumanQuestion != "Devo fazer force-push na branch fix/pr-412 ou criar commit incremental?" {
+		t.Fatalf("unexpected pending_human_question: %q", insHuman.PendingHumanQuestion)
+	}
+
+	// Transition Run 1 to ready_for_review -> is_active=true, is_working=false.
+	if _, err := s.mod.Store().AppendRunEvent(ctx, run1.ID, autoproto.EventProgress, json.RawMessage(`{"summary":"All 42 specs green; ready for PR review"}`)); err != nil {
+		t.Fatalf("AppendRunEvent progress: %v", err)
+	}
+	if err := s.mod.Store().UpdateRunState(ctx, run1.ID, autoproto.RunStateReadyForReview, ""); err != nil {
+		t.Fatalf("UpdateRunState ready_for_review: %v", err)
+	}
+	insReview := s.mod.InspectWorkspaceLink(ctx, proj.ID, "capim-backend", env.ID, run1.ID, "thr_412")
+	if insReview.Phase != "ready_for_review" || !insReview.IsActive || insReview.IsWorking {
+		t.Fatalf("expected phase=ready_for_review active && !working, got %+v", insReview)
+	}
+	if insReview.ActivitySummary != "All 42 specs green; ready for PR review" {
+		t.Fatalf("unexpected progress activity_summary: %q", insReview.ActivitySummary)
+	}
+
+	// Transition Run 1 to completed -> phase="completed", is_active=false, is_working=false, FinishedAt != "".
+	if err := s.mod.Store().UpdateRunState(ctx, run1.ID, autoproto.RunStateCompleted, ""); err != nil {
+		t.Fatalf("UpdateRunState completed: %v", err)
+	}
+	insCompleted := s.mod.InspectWorkspaceLink(ctx, proj.ID, "capim-backend", env.ID, run1.ID, "thr_412")
+	if insCompleted.Phase != "completed" || insCompleted.IsActive || insCompleted.IsWorking || insCompleted.FinishedAt == "" {
+		t.Fatalf("expected phase=completed inactive+finished_at, got %+v", insCompleted)
+	}
+
+	// Start a second run directly on the same environment (simulating user starting Run 2 from Autonomous UI),
+	// while Brain's stored link still passes run1.ID -> InspectWorkspaceLink MUST track the newer Run 2!
+	run2 := autostore.AgentRun{
+		ID:            "run_live_2",
+		EnvironmentID: env.ID,
+		ProjectID:     proj.ID,
+		TriggerType:   "ui",
+		Title:         "Second run on same VM",
+		Prompt:        "Run rubocop",
+		CLIAdapter:    "codex",
+		State:         autoproto.RunStateFailed,
+		CreatedAt:     now.Add(time.Second),
+	}
+	if err := s.mod.Store().CreateRun(ctx, run2); err != nil {
+		t.Fatalf("CreateRun run2: %v", err)
+	}
+	if _, err := s.mod.Store().AppendRunEvent(ctx, run2.ID, autoproto.EventError, json.RawMessage(`{"message":"Rubocop offenses detected in payment_service.rb"}`)); err != nil {
+		t.Fatalf("AppendRunEvent error: %v", err)
+	}
+	insFailed := s.mod.InspectWorkspaceLink(ctx, proj.ID, "capim-backend", env.ID, run1.ID, "thr_412")
+	if insFailed.RunID != run2.ID || insFailed.Phase != "failed" || insFailed.IsActive || insFailed.IsWorking {
+		t.Fatalf("expected latest run2 phase=failed, got %+v", insFailed)
+	}
+	if insFailed.ActivitySummary != "Rubocop offenses detected in payment_service.rb" {
+		t.Fatalf("unexpected failed activity_summary: %q", insFailed.ActivitySummary)
+	}
+
+	// Destroy the VM -> phase MUST become "inactive" (never stuck in failed/completed/active_workspace!).
+	if err := s.hub.Store().UpdateEnvironmentState(ctx, env.ID, l1proto.EnvStateDestroyed, "", "", ""); err != nil {
+		t.Fatalf("UpdateEnvironmentState destroyed: %v", err)
+	}
+	insDestroyed := s.mod.InspectWorkspaceLink(ctx, proj.ID, "capim-backend", env.ID, run2.ID, "thr_412")
+	if insDestroyed.Phase != "inactive" || insDestroyed.IsActive || insDestroyed.IsWorking {
+		t.Fatalf("expected destroyed VM -> phase=inactive, got %+v", insDestroyed)
+	}
+
+	// Missing VM ID -> environment_state="missing", phase="inactive".
+	insMissing := s.mod.InspectWorkspaceLink(ctx, proj.ID, "capim-backend", "env_does_not_exist", "", "thr_missing")
+	if insMissing.EnvironmentState != "missing" || insMissing.Phase != "inactive" {
+		t.Fatalf("expected missing VM -> environment_state=missing phase=inactive, got %+v", insMissing)
+	}
+
+	// Verify observer saw both PublishRun and PublishEvent with populated RunID, and stops after unsub().
+	obsMu.Lock()
+	obsCountBeforeUnsub := len(observed)
+	var sawRun, sawEventWithRunID bool
+	for _, item := range observed {
+		if item.Run != nil && item.Run.ID == run1.ID {
+			sawRun = true
+		}
+		if item.Event != nil && item.Event.RunID == run1.ID {
+			sawEventWithRunID = true
+		}
+	}
+	obsMu.Unlock()
+	if !sawRun || !sawEventWithRunID {
+		t.Fatalf("expected observer to capture run and event with RunID=%s, got %d items", run1.ID, obsCountBeforeUnsub)
+	}
+
+	unsub()
+	s.mod.Broker().PublishRun(&run2)
+	obsMu.Lock()
+	obsCountAfterUnsub := len(observed)
+	obsMu.Unlock()
+	if obsCountAfterUnsub != obsCountBeforeUnsub {
+		t.Fatalf("expected observer not invoked after unsub (%d -> %d)", obsCountBeforeUnsub, obsCountAfterUnsub)
+	}
+}
+
+func TestLaunchWorkspacePRBranchGuardrailAndRunGitIdentity(t *testing.T) {
+	s := newBridgePipeStack(t)
+	fn := s.connectNode("node-pr-guardrail-1")
+	fn.rpc.Handle(l1proto.RPCNodeEnvHibernate, func(ctx context.Context, params json.RawMessage) (any, error) {
+		return map[string]any{"ok": true}, nil
+	})
+	fn.rpc.Handle(l1proto.RPCNodeEnvResume, func(ctx context.Context, params json.RawMessage) (any, error) {
+		var p l1proto.EnvResumeParams
+		_ = json.Unmarshal(params, &p)
+		return l1proto.EnvResumeResult{
+			OK:               true,
+			InstanceName:     "litchi-" + p.EnvID,
+			SSHHostPublicKey: "ssh-ed25519 AAAAC3FakeResumed",
+		}, nil
+	})
+
+	// Configure Git Commit Identity via Layer-1 settings endpoint.
+	var savedID hub.GitIdentityStatus
+	s.doJSON(http.MethodPut, "/api/v1/settings/git-identity", map[string]string{
+		"name":  "Gustavo Brancaglione",
+		"email": "45099000+gbrancaglione@users.noreply.github.com",
+	}, &savedID, http.StatusOK)
+	if savedID.Source != hub.GitIdentitySourceVault {
+		t.Fatalf("expected source=vault, got %+v", savedID)
+	}
+
+	// 1. Registered project `capim-backend` with default_branch="main" + PR branch "prometeu/prego-longo-3428".
+	var proj struct {
+		ID   string `json:"id"`
+		Slug string `json:"slug"`
+	}
+	s.doJSON(http.MethodPost, "/api/v1/projects", map[string]any{
+		"name":           "Capim Backend",
+		"slug":           "capim-backend",
+		"repo_url":       "https://github.com/capim/capim-backend.git",
+		"default_branch": "main",
+		"blueprint_yaml": "version: 2\nagent:\n  default_cli: claude-code\n",
+	}, &proj, http.StatusCreated)
+
+	ctx := context.Background()
+	const prBranch = "prometeu/prego-longo-3428"
+
+	outProj, err := s.mod.LaunchWorkspace(ctx, WorkspaceLaunchRequest{
+		ThreadID:    "th_pr_7379",
+		ProjectSlug: "capim-backend",
+		Title:       "Review PR #7379",
+		Prompt:      "Fix PR #7379 comments and push",
+		CLIAdapter:  "claude-code",
+		RunMode:     "agent_run",
+		RepoURL:     "https://github.com/capim/capim-backend.git",
+		Branch:      prBranch,
+		PRURL:       "https://github.com/capim/capim-backend/pull/7379",
+	})
+	if err != nil {
+		t.Fatalf("LaunchWorkspace(project): %v", err)
+	}
+
+	waitForRunState := func(runID string, want autoproto.RunState) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if r, rErr := s.mod.GetRun(ctx, runID); rErr == nil && r != nil && r.State == want {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for run %s to reach %s", runID, want)
+	}
+	waitForRunState(outProj.RunID, autoproto.RunStateRunning)
+
+	fn.mu.Lock()
+	if len(fn.envCreates) != 1 || len(fn.runStarts) != 1 {
+		fn.mu.Unlock()
+		t.Fatalf("expected 1 envCreate and 1 runStart, got creates=%d starts=%d", len(fn.envCreates), len(fn.runStarts))
+	}
+	ec1 := fn.envCreates[0]
+	rs1 := fn.runStarts[0]
+	fn.mu.Unlock()
+
+	if ec1.DefaultBranch != "main" {
+		t.Fatalf("project PR launch: expected EnvCreateParams.DefaultBranch=\"main\", got %q", ec1.DefaultBranch)
+	}
+	if ec1.BranchName != prBranch {
+		t.Fatalf("project PR launch: expected EnvCreateParams.BranchName=%q, got %q", prBranch, ec1.BranchName)
+	}
+	if slices.Contains(ec1.ProtectBranches, prBranch) {
+		t.Fatalf("project PR launch: PR branch %q must NOT be in ProtectBranches: %v", prBranch, ec1.ProtectBranches)
+	}
+	if ec1.Env["GIT_CONFIG_GLOBAL"] != hub.VMRuntimeGitConfigPath ||
+		ec1.Env["GIT_AUTHOR_NAME"] != "Gustavo Brancaglione" ||
+		ec1.Env["GIT_AUTHOR_EMAIL"] != "45099000+gbrancaglione@users.noreply.github.com" {
+		t.Fatalf("project PR launch: missing git identity in EnvCreateParams.Env: %+v", ec1.Env)
+	}
+	if rs1.Env["GIT_AUTHOR_NAME"] != "Gustavo Brancaglione" ||
+		rs1.Env["GIT_AUTHOR_EMAIL"] != "45099000+gbrancaglione@users.noreply.github.com" ||
+		rs1.Env["GIT_COMMITTER_NAME"] != "Gustavo Brancaglione" ||
+		rs1.Env["GIT_COMMITTER_EMAIL"] != "45099000+gbrancaglione@users.noreply.github.com" {
+		t.Fatalf("project PR launch: missing git identity in RunStartParams.Env: %+v", rs1.Env)
+	}
+
+	// Transition run to ready_for_review, hibernate the VM, update git identity in Settings,
+	// then send follow-up message -> deliverMessageToRun auto-resumes VM and re-dispatches
+	// RPCNodeRunStart with updated identity!
+	if err := fn.rpc.Call(ctx, autoproto.RPCServerRunState, autoproto.RunStateNotification{
+		RunID: outProj.RunID,
+		EnvID: outProj.EnvironmentID,
+		State: autoproto.RunStateReadyForReview,
+	}, nil); err != nil {
+		t.Fatalf("RPCServerRunState ready_for_review: %v", err)
+	}
+	if _, err := s.hub.HibernateEnvironment(ctx, outProj.EnvironmentID, "idle_test", false); err != nil {
+		t.Fatalf("HibernateEnvironment: %v", err)
+	}
+	s.doJSON(http.MethodPut, "/api/v1/settings/git-identity", map[string]string{
+		"name":  "Gustavo Resumed Run",
+		"email": "resumed@capim.com.br",
+	}, nil, http.StatusOK)
+
+	if _, err := s.mod.SendRunMessage(ctx, outProj.RunID, "Push the fix now", true); err != nil {
+		t.Fatalf("SendRunMessage after hibernate: %v", err)
+	}
+	fn.mu.Lock()
+	if len(fn.runStarts) != 2 {
+		fn.mu.Unlock()
+		t.Fatalf("expected 2nd RPCNodeRunStart on resume, got %d", len(fn.runStarts))
+	}
+	rsResume := fn.runStarts[1]
+	fn.mu.Unlock()
+	if rsResume.Env["GIT_AUTHOR_NAME"] != "Gustavo Resumed Run" ||
+		rsResume.Env["GIT_AUTHOR_EMAIL"] != "resumed@capim.com.br" ||
+		rsResume.Env["GIT_COMMITTER_NAME"] != "Gustavo Resumed Run" ||
+		rsResume.Env["GIT_COMMITTER_EMAIL"] != "resumed@capim.com.br" {
+		t.Fatalf("resumed RunStartParams missing updated git identity: %+v", rsResume.Env)
+	}
+
+	// 2. Ad-hoc repo launch (`proj == nil`) in both `agent_run` and `environment_only` modes keeps DefaultBranch="main".
+	outAdHocRun, err := s.mod.LaunchWorkspace(ctx, WorkspaceLaunchRequest{
+		ThreadID: "th_adhoc_run",
+		Title:    "Ad-hoc PR Run",
+		Prompt:   "Fix ad-hoc PR",
+		RunMode:  "agent_run",
+		RepoURL:  "https://github.com/other-org/unregistered-repo.git",
+		Branch:   prBranch,
+	})
+	if err != nil {
+		t.Fatalf("LaunchWorkspace(ad-hoc agent_run): %v", err)
+	}
+	waitForRunState(outAdHocRun.RunID, autoproto.RunStateRunning)
+
+	outAdHocEnv, err := s.mod.LaunchWorkspace(ctx, WorkspaceLaunchRequest{
+		ThreadID: "th_adhoc_env",
+		Title:    "Ad-hoc PR Env",
+		RunMode:  "environment_only",
+		RepoURL:  "https://github.com/other-org/unregistered-env-repo.git",
+		Branch:   prBranch,
+	})
+	if err != nil {
+		t.Fatalf("LaunchWorkspace(ad-hoc environment_only): %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if e, gErr := s.hub.GetEnvironment(ctx, outAdHocEnv.EnvironmentID); gErr == nil && e != nil && e.State == l1proto.EnvStateRunning {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	fn.mu.Lock()
+	if len(fn.envCreates) != 3 {
+		fn.mu.Unlock()
+		t.Fatalf("expected 3 total envCreates, got %d", len(fn.envCreates))
+	}
+	ecAdHocRun := fn.envCreates[1]
+	ecAdHocEnv := fn.envCreates[2]
+	fn.mu.Unlock()
+
+	for label, ec := range map[string]l1proto.EnvCreateParams{
+		"ad-hoc agent_run":        ecAdHocRun,
+		"ad-hoc environment_only": ecAdHocEnv,
+	} {
+		if ec.DefaultBranch != "main" {
+			t.Fatalf("%s: expected DefaultBranch=\"main\", got %q", label, ec.DefaultBranch)
+		}
+		if ec.BranchName != prBranch {
+			t.Fatalf("%s: expected BranchName=%q, got %q", label, prBranch, ec.BranchName)
+		}
+		if slices.Contains(ec.ProtectBranches, prBranch) {
+			t.Fatalf("%s: PR branch %q must NOT be in ProtectBranches: %v", label, prBranch, ec.ProtectBranches)
+		}
+	}
+}
+
+func TestInspectWorkspaceLinkStaleNeedsHumanHistoricalRequestHibernatedAndMultiTurnStartedAt(t *testing.T) {
+	s := newBridgePipeStack(t)
+	ctx := context.Background()
+
+	var proj struct {
+		ID   string `json:"id"`
+		Slug string `json:"slug"`
+	}
+	s.doJSON(http.MethodPost, "/api/v1/projects", map[string]any{
+		"name":           "Capim Backend",
+		"slug":           "capim-backend",
+		"repo_url":       "https://github.com/capimbr/capim-backend.git",
+		"default_branch": "main",
+		"blueprint_yaml": "version: 2\nagent:\n  default_cli: claude-code\n",
+	}, &proj, http.StatusCreated)
+
+	turn1Start := time.Date(2026, 12, 20, 3, 37, 22, 0, time.UTC)
+	env := l1store.Environment{
+		ID:          "env_2c99d7c5778d",
+		ProjectID:   proj.ID,
+		Name:        "capim-pr-7379",
+		Provider:    "tart",
+		RuntimeType: "vm",
+		State:       l1proto.EnvStateRunning,
+		Persistent:  true,
+		Repos: []l1store.EnvironmentRepo{{
+			Name:          "capim-backend",
+			URL:           "https://github.com/capimbr/capim-backend.git",
+			Branch:        "prometeu/prego-longo-3428",
+			DefaultBranch: "main",
+			Primary:       true,
+		}},
+		CreatedAt: turn1Start,
+		UpdatedAt: turn1Start,
+	}
+	if err := s.hub.Store().CreateEnvironment(ctx, env); err != nil {
+		t.Fatalf("CreateEnvironment: %v", err)
+	}
+
+	run := autostore.AgentRun{
+		ID:             "run_7454edb0c6cb",
+		EnvironmentID:  env.ID,
+		ProjectID:      proj.ID,
+		TriggerType:    "brain_thread",
+		TriggerRef:     "thr_86a4e1a0b6a748db",
+		Title:          "Review PR #7379",
+		Prompt:         "Fix specs on PR #7379",
+		CLIAdapter:     "claude-code",
+		State:          autoproto.RunStateReadyForReview,
+		TakeoverActive: true, // Leaked VNC takeover flag on a ready_for_review run!
+		PRURL:          "https://github.com/capimbr/capim-backend/pull/7379",
+		StartedAt:      &turn1Start,
+		CreatedAt:      turn1Start,
+	}
+	if err := s.mod.Store().CreateRun(ctx, run); err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+
+	db := s.mod.Store().Base().DB()
+	// Pin SQLite DEFAULT 'now' created_at/updated_at/last_activity_at columns to turn1Start so historical timestamps are deterministic regardless of wall clock.
+	if _, err := db.ExecContext(ctx, `UPDATE environments SET created_at = ?, updated_at = ?, last_activity_at = ? WHERE id = ?`,
+		turn1Start.Format(time.RFC3339Nano), turn1Start.Format(time.RFC3339Nano), turn1Start.Format(time.RFC3339Nano), env.ID); err != nil {
+		t.Fatalf("pin env timestamps: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE agent_runs SET created_at = ? WHERE id = ?`,
+		turn1Start.Format(time.RFC3339Nano), run.ID); err != nil {
+		t.Fatalf("pin run created_at: %v", err)
+	}
+	seq := int64(0)
+	insertTimedEvent := func(evType autoproto.EventType, ts time.Time, payload any) {
+		t.Helper()
+		seq++
+		b, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal event: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `
+			INSERT INTO run_events (run_id, seq, type, payload_json, created_at)
+			VALUES (?, ?, ?, ?, ?)
+		`, run.ID, seq, string(evType), string(b), ts.UTC().Format(time.RFC3339Nano)); err != nil {
+			t.Fatalf("insert timed run_event seq=%d: %v", seq, err)
+		}
+	}
+
+	// Turn 1: initial run at 03:37:22Z -> ready_for_review at 03:40:00Z.
+	insertTimedEvent(autoproto.EventStateChange, turn1Start, map[string]any{"state": "running"})
+	insertTimedEvent(autoproto.EventAssistantMessage, turn1Start.Add(2*time.Minute), map[string]any{"text": "Initial PR changes ready."})
+	insertTimedEvent(autoproto.EventStateChange, turn1Start.Add(3*time.Minute), map[string]any{"state": "ready_for_review"})
+
+	// Verify Turn-1-only run falls back to run.StartedAt cleanly.
+	insTurn1 := s.mod.InspectWorkspaceLink(ctx, proj.ID, proj.Slug, env.ID, run.ID, "thr_86a4e1a0b6a748db")
+	if insTurn1.StartedAt != turn1Start.Format(time.RFC3339) {
+		t.Fatalf("expected Turn-1-only StartedAt=%s, got %q", turn1Start.Format(time.RFC3339), insTurn1.StartedAt)
+	}
+
+	// Turn 2 (12:15Z): historical Antigravity auth_login human_request + auth expiry progress + human_reply -> ready_for_review.
+	authAt := time.Date(2026, 12, 20, 12, 15, 14, 0, time.UTC)
+	insertTimedEvent(autoproto.EventHumanRequest, authAt, map[string]any{
+		"request_id": "agy-auth-44890866",
+		"kind":       "auth_login",
+		"question":   "Sign in with your Google account to authenticate Antigravity.",
+	})
+	insertTimedEvent(autoproto.EventProgress, authAt.Add(10*time.Second), map[string]any{
+		"phase":   "auth",
+		"summary": "Google Antigravity sign-in link expired; generated a fresh link",
+	})
+	insertTimedEvent(autoproto.EventHumanReply, authAt.Add(36*time.Second), map[string]any{
+		"request_id": "agy-auth-44890866",
+		"reply":      "Authorization code submitted (redacted)",
+		"redacted":   true,
+		"kind":       "auth_login",
+	})
+	insertTimedEvent(autoproto.EventStateChange, authAt.Add(60*time.Second), map[string]any{"state": "ready_for_review"})
+
+	// VNC takeover click at 13:08:32Z while ready_for_review.
+	insertTimedEvent(autoproto.EventTakeoverChange, time.Date(2026, 12, 20, 13, 8, 32, 0, time.UTC), map[string]any{"active": true})
+
+	// Turn 6 (22:46:35Z -> 22:46:42Z, 7s duration) with >20 tool_call events so start of turn is outside a 15-event tail!
+	turn6Start := time.Date(2026, 12, 20, 22, 46, 35, 0, time.UTC)
+	turn6End := time.Date(2026, 12, 20, 22, 46, 42, 0, time.UTC)
+	insertTimedEvent(autoproto.EventStateChange, turn6Start, map[string]any{"state": "running"})
+	insertTimedEvent(autoproto.EventUserMessage, turn6Start, map[string]any{"message": "Force-push it"})
+	for i := 0; i < 20; i++ {
+		insertTimedEvent(autoproto.EventToolCall, turn6Start.Add(time.Duration(i)*100*time.Millisecond), map[string]any{
+			"name":  "Bash",
+			"input": map[string]any{"command": "git status"},
+		})
+	}
+	insertTimedEvent(autoproto.EventAssistantMessage, turn6Start.Add(6*time.Second), map[string]any{
+		"text": "Signed and force-pushed the last 2 commits to prometeu/prego-longo-3428.",
+	})
+	insertTimedEvent(autoproto.EventStateChange, turn6End, map[string]any{"state": "ready_for_review"})
+
+	// 1. Case 1: ready_for_review + takeover_active=true + historical answered auth_login human_request:
+	//    MUST derive phase="ready_for_review", is_working=false, pending_human_question="",
+	//    activity_summary from latest assistant message, and StartedAt from Turn 6 (22:46:35Z, NOT 03:37:22Z)!
+	phase, isActive, isWorking := DeriveWorkspacePhase("running", true, autoproto.RunStateReadyForReview, true)
+	if phase != "ready_for_review" || !isActive || isWorking {
+		t.Fatalf("DeriveWorkspacePhase(running, ready_for_review, takeover=true) = (%q, %v, %v), want (ready_for_review, true, false)",
+			phase, isActive, isWorking)
+	}
+
+	insReady := s.mod.InspectWorkspaceLink(ctx, proj.ID, proj.Slug, env.ID, run.ID, "thr_86a4e1a0b6a748db")
+	if insReady.Phase != "ready_for_review" || !insReady.IsActive || insReady.IsWorking {
+		t.Fatalf("expected ready_for_review active && !working, got %+v", insReady)
+	}
+	if insReady.PendingHumanQuestion != "" {
+		t.Fatalf("expected empty pending_human_question on ready_for_review run, got %q", insReady.PendingHumanQuestion)
+	}
+	if insReady.ActivitySummary != "Signed and force-pushed the last 2 commits to prometeu/prego-longo-3428." {
+		t.Fatalf("expected latest assistant activity_summary, got %q", insReady.ActivitySummary)
+	}
+	if insReady.StartedAt != turn6Start.Format(time.RFC3339) || insReady.UpdatedAt != turn6End.Format(time.RFC3339) {
+		t.Fatalf("expected multi-turn StartedAt=%s UpdatedAt=%s (7s turn), got StartedAt=%q UpdatedAt=%q",
+			turn6Start.Format(time.RFC3339), turn6End.Format(time.RFC3339), insReady.StartedAt, insReady.UpdatedAt)
+	}
+
+	// Also verify stale progress(phase:"auth") is skipped when a newer state_change(ready_for_review) exists
+	// even if no assistant_message followed an auth progress event.
+	insertTimedEvent(autoproto.EventProgress, turn6End.Add(time.Second), map[string]any{
+		"phase":   "auth",
+		"summary": "Google Antigravity sign-in link expired",
+	})
+	insertTimedEvent(autoproto.EventStateChange, turn6End.Add(2*time.Second), map[string]any{"state": "ready_for_review"})
+	insAfterStaleAuthProg := s.mod.InspectWorkspaceLink(ctx, proj.ID, proj.Slug, env.ID, run.ID, "thr_86a4e1a0b6a748db")
+	if insAfterStaleAuthProg.ActivitySummary != "Signed and force-pushed the last 2 commits to prometeu/prego-longo-3428." {
+		t.Fatalf("expected stale auth progress to be skipped after ready_for_review, got %q", insAfterStaleAuthProg.ActivitySummary)
+	}
+
+	// 2. Case 2: Genuine needs_human with PendingHumanRequestID matches ONLY the active request_id
+	//    (and defensive empty PendingHumanRequestID rejects superseded requests while accepting unanswered ones).
+	if err := s.mod.Store().UpdateRunState(ctx, run.ID, autoproto.RunStateNeedsHuman, ""); err != nil {
+		t.Fatalf("UpdateRunState needs_human empty reqID: %v", err)
+	}
+	insDefensiveSuperseded := s.mod.InspectWorkspaceLink(ctx, proj.ID, proj.Slug, env.ID, run.ID, "thr_86a4e1a0b6a748db")
+	if insDefensiveSuperseded.PendingHumanQuestion != "" {
+		t.Fatalf("expected superseded historical human_request to be rejected when PendingHumanRequestID is empty, got %q",
+			insDefensiveSuperseded.PendingHumanQuestion)
+	}
+
+	activeQAt := turn6End.Add(10 * time.Second)
+	insertTimedEvent(autoproto.EventHumanRequest, activeQAt, map[string]any{
+		"request_id": "req_active_7379",
+		"question":   "Posso atualizar a migration antes do merge?",
+	})
+	// Push >25 log events after the active human_request so SQL fallback by request_id is also exercised!
+	for i := 0; i < 28; i++ {
+		insertTimedEvent(autoproto.EventLog, activeQAt.Add(time.Duration(i+1)*10*time.Millisecond), map[string]any{
+			"stream": "stdout",
+			"text":   "waiting for human response...",
+		})
+	}
+	if err := s.mod.Store().UpdateRunState(ctx, run.ID, autoproto.RunStateNeedsHuman, "req_nonexistent"); err != nil {
+		t.Fatalf("UpdateRunState mismatched reqID: %v", err)
+	}
+	insMismatchedReq := s.mod.InspectWorkspaceLink(ctx, proj.ID, proj.Slug, env.ID, run.ID, "thr_86a4e1a0b6a748db")
+	if insMismatchedReq.PendingHumanQuestion != "" {
+		t.Fatalf("expected mismatched PendingHumanRequestID not to match other human_request, got %q", insMismatchedReq.PendingHumanQuestion)
+	}
+
+	if err := s.mod.Store().UpdateRunState(ctx, run.ID, autoproto.RunStateNeedsHuman, "req_active_7379"); err != nil {
+		t.Fatalf("UpdateRunState matching reqID: %v", err)
+	}
+	insGenuineHuman := s.mod.InspectWorkspaceLink(ctx, proj.ID, proj.Slug, env.ID, run.ID, "thr_86a4e1a0b6a748db")
+	if insGenuineHuman.Phase != "needs_human" || !insGenuineHuman.IsActive || !insGenuineHuman.IsWorking {
+		t.Fatalf("expected genuine needs_human active+working, got %+v", insGenuineHuman)
+	}
+	if insGenuineHuman.PendingHumanQuestion != "Posso atualizar a migration antes do merge?" {
+		t.Fatalf("expected matching pending_human_question, got %q", insGenuineHuman.PendingHumanQuestion)
+	}
+
+	// 3. Case 3: ready_for_review (and cancelled) on hibernated / hibernating environment -> phase="hibernated", is_active=false, is_working=false.
+	if err := s.mod.Store().UpdateRunState(ctx, run.ID, autoproto.RunStateReadyForReview, ""); err != nil {
+		t.Fatalf("UpdateRunState ready_for_review: %v", err)
+	}
+	if err := s.hub.Store().UpdateEnvironmentState(ctx, env.ID, l1proto.EnvStateHibernated, "", "", ""); err != nil {
+		t.Fatalf("UpdateEnvironmentState hibernated: %v", err)
+	}
+	insHibernated := s.mod.InspectWorkspaceLink(ctx, proj.ID, proj.Slug, env.ID, run.ID, "thr_86a4e1a0b6a748db")
+	if insHibernated.Phase != "hibernated" || insHibernated.IsActive || insHibernated.IsWorking {
+		t.Fatalf("expected ready_for_review on hibernated VM -> phase=hibernated !active !working, got %+v", insHibernated)
+	}
+
+	for _, envSt := range []string{"hibernated", "hibernating"} {
+		for _, rSt := range []autoproto.RunState{autoproto.RunStateReadyForReview, autoproto.RunStateCancelled} {
+			p, act, wrk := DeriveWorkspacePhase(envSt, true, rSt, false)
+			if p != "hibernated" || act || wrk {
+				t.Fatalf("DeriveWorkspacePhase(%q, true, %q) = (%q, %v, %v), want (hibernated, false, false)",
+					envSt, rSt, p, act, wrk)
+			}
+		}
 	}
 }

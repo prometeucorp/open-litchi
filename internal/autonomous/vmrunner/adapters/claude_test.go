@@ -271,20 +271,24 @@ done
 		}
 	}
 
-	// Verify parsed events and base64 truncation (>256 KiB).
+	// Verify parsed events, cli_adapter/model metadata, and base64 truncation (>256 KiB).
 	events := rec.snapshotEvents()
-	var sawPlan, sawAssistant1, sawAssistant2, sawToolCall, sawToolResult bool
+	var sawInitLog, sawPlan, sawAssistant1, sawAssistant2, sawToolCall, sawToolResult bool
 	for _, ev := range events {
 		switch ev.Type {
+		case aprotocol.EventLog:
+			if ev.Payload["subtype"] == "init" && ev.Payload["cli_adapter"] == "claude-code" && ev.Payload["model"] == "claude-sonnet-test" {
+				sawInitLog = true
+			}
 		case aprotocol.EventPlan:
 			if ev.Payload["text"] == "Inspecting workspace" {
 				sawPlan = true
 			}
 		case aprotocol.EventAssistantMessage:
-			if ev.Payload["text"] == "Starting task now." {
+			if ev.Payload["text"] == "Starting task now." && ev.Payload["cli_adapter"] == "claude-code" && ev.Payload["model"] == "claude-sonnet-test" {
 				sawAssistant1 = true
 			}
-			if ev.Payload["text"] == "Follow-up complete." {
+			if ev.Payload["text"] == "Follow-up complete." && ev.Payload["cli_adapter"] == "claude-code" {
 				sawAssistant2 = true
 			}
 		case aprotocol.EventToolCall:
@@ -303,9 +307,9 @@ done
 		}
 	}
 
-	if !sawPlan || !sawAssistant1 || !sawAssistant2 || !sawToolCall || !sawToolResult {
-		t.Fatalf("missing expected events: plan=%v assistant1=%v assistant2=%v toolCall=%v toolResult=%v (all=%+v)",
-			sawPlan, sawAssistant1, sawAssistant2, sawToolCall, sawToolResult, events)
+	if !sawInitLog || !sawPlan || !sawAssistant1 || !sawAssistant2 || !sawToolCall || !sawToolResult {
+		t.Fatalf("missing expected events: init=%v plan=%v assistant1=%v assistant2=%v toolCall=%v toolResult=%v (all=%+v)",
+			sawInitLog, sawPlan, sawAssistant1, sawAssistant2, sawToolCall, sawToolResult, events)
 	}
 
 	// Verify temporary MCP config file was cleaned up on exit.

@@ -8,6 +8,9 @@ export const PROVIDER_SECRET_KEYS = [
   'GOOGLE_CLOUD_QUOTA_PROJECT',
   'GOOGLE_CLOUD_LOCATION',
   'GITHUB_TOKEN',
+  'GIT_USER_NAME',
+  'GIT_USER_EMAIL',
+  'GIT_SSH_SIGNING_KEY',
   'TYPESAFE_API_KEY',
 ] as const;
 
@@ -25,10 +28,14 @@ export const PROVIDER_KEY_OWNER: Record<string, string> = {
   GOOGLE_CLOUD_QUOTA_PROJECT: 'Google Antigravity',
   GOOGLE_CLOUD_LOCATION: 'Google Antigravity',
   GITHUB_TOKEN: 'GitHub',
+  GIT_USER_NAME: 'Git Identity',
+  GIT_USER_EMAIL: 'Git Identity',
+  GIT_SSH_SIGNING_KEY: 'Git Identity',
   TYPESAFE_API_KEY: 'TypeSafe Jev',
 };
 
-// JSON blob secrets (CODEX_AUTH_JSON, GOOGLE_APPLICATION_CREDENTIALS_JSON) are excluded so JSON structure stays intact.
+// Multi-line secrets (GIT_SSH_SIGNING_KEY) and JSON blobs (CODEX_AUTH_JSON, GOOGLE_APPLICATION_CREDENTIALS_JSON)
+// are excluded so line breaks and JSON structure stay intact.
 export const SINGLE_TOKEN_PROVIDER_KEYS = new Set<string>([
   'CLAUDE_CODE_OAUTH_TOKEN',
   'ANTHROPIC_API_KEY',

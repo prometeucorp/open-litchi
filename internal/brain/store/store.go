@@ -210,6 +210,11 @@ CREATE TABLE IF NOT EXISTS brain_thread_workspaces (
 	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE INDEX IF NOT EXISTS idx_brain_thread_workspaces_env
+	ON brain_thread_workspaces(environment_id);
+CREATE INDEX IF NOT EXISTS idx_brain_thread_workspaces_run
+	ON brain_thread_workspaces(last_run_id);
+
 CREATE TABLE IF NOT EXISTS brain_calibration_cases (
 	id TEXT PRIMARY KEY,
 	thread_id TEXT NOT NULL DEFAULT '',
@@ -260,6 +265,39 @@ CREATE TABLE IF NOT EXISTS brain_chat_messages (
 
 CREATE INDEX IF NOT EXISTS idx_brain_chat_messages_session
 	ON brain_chat_messages(session_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS brain_github_accounts (
+	profile TEXT PRIMARY KEY,
+	login TEXT NOT NULL DEFAULT '',
+	name TEXT NOT NULL DEFAULT '',
+	api_base TEXT NOT NULL DEFAULT 'https://api.github.com',
+	auth_source TEXT NOT NULL DEFAULT 'auto',
+	enabled INTEGER NOT NULL DEFAULT 0,
+	poll_interval_sec INTEGER NOT NULL DEFAULT 30,
+	capture_notifications INTEGER NOT NULL DEFAULT 1,
+	capture_authored_prs INTEGER NOT NULL DEFAULT 1,
+	capture_review_requests INTEGER NOT NULL DEFAULT 1,
+	capture_ci_events INTEGER NOT NULL DEFAULT 1,
+	capture_branches INTEGER NOT NULL DEFAULT 1,
+	watched_repos_json TEXT NOT NULL DEFAULT '[]',
+	ignored_repos_json TEXT NOT NULL DEFAULT '[]',
+	mark_read_on_github INTEGER NOT NULL DEFAULT 0,
+	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS brain_dismissed_threads (
+	profile TEXT NOT NULL,
+	channel_id TEXT NOT NULL,
+	thread_ts TEXT NOT NULL,
+	source TEXT NOT NULL DEFAULT 'slack',
+	dismissed_last_ts TEXT NOT NULL DEFAULT '',
+	dismissed_event_ns INTEGER NOT NULL DEFAULT 0,
+	gh_head_sha TEXT NOT NULL DEFAULT '',
+	gh_ci_status TEXT NOT NULL DEFAULT '',
+	dismissed_at DATETIME NOT NULL,
+	PRIMARY KEY (profile, channel_id, thread_ts)
+);
 `
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -274,6 +312,8 @@ func (s *Store) migrate(ctx context.Context) error {
 			return err
 		}
 		hasUnixNs := false
+		hasSource := false
+		hasGitHubMeta := false
 		for colRows.Next() {
 			var (
 				cid       int
@@ -287,8 +327,13 @@ func (s *Store) migrate(ctx context.Context) error {
 				_ = colRows.Close()
 				return sErr
 			}
-			if name == "last_event_unix_ns" {
+			switch name {
+			case "last_event_unix_ns":
 				hasUnixNs = true
+			case "source":
+				hasSource = true
+			case "github_meta_json":
+				hasGitHubMeta = true
 			}
 		}
 		_ = colRows.Close()
@@ -298,10 +343,26 @@ func (s *Store) migrate(ctx context.Context) error {
 				return err
 			}
 		}
+		if !hasSource {
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE brain_slack_threads ADD COLUMN source TEXT NOT NULL DEFAULT 'slack'`); err != nil {
+				return err
+			}
+		}
+		if !hasGitHubMeta {
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE brain_slack_threads ADD COLUMN github_meta_json TEXT NOT NULL DEFAULT '{}'`); err != nil {
+				return err
+			}
+		}
 
 		if _, err := tx.ExecContext(ctx, `
 			CREATE INDEX IF NOT EXISTS idx_brain_slack_threads_cursor
 				ON brain_slack_threads(last_event_unix_ns DESC, id DESC)
+		`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+			CREATE INDEX IF NOT EXISTS idx_brain_slack_threads_source_cursor
+				ON brain_slack_threads(source, last_event_unix_ns DESC, id DESC)
 		`); err != nil {
 			return err
 		}

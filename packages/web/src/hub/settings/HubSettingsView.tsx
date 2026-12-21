@@ -74,13 +74,20 @@ export function HubSettingsView({
   }, [customSecretCount, extraTabs]);
 
   const validTabIds = useMemo(() => new Set(tabs.map((t) => t.id)), [tabs]);
+  const resolveTabId = (candidate?: string): string | undefined => {
+    if (!candidate) return undefined;
+    if (validTabIds.has(candidate)) return candidate;
+    if (
+      (candidate === 'slack' || candidate === 'github') &&
+      validTabIds.has('sources')
+    ) {
+      return 'sources';
+    }
+    return undefined;
+  };
   const [internalTab, setInternalTab] = useState<string>(initialTab || 'vault');
   const activeTab =
-    initialTab && validTabIds.has(initialTab)
-      ? initialTab
-      : validTabIds.has(internalTab)
-        ? internalTab
-        : 'vault';
+    resolveTabId(initialTab) ?? resolveTabId(internalTab) ?? 'vault';
 
   const handleSelectTab = (next: string) => {
     setInternalTab(next);
@@ -148,6 +155,7 @@ export function HubSettingsView({
               nowMs={nowMs}
               onCreateSecret={onCreateSecret}
               onDeleteSecret={onDeleteSecret}
+              onRefreshSecrets={onRefresh}
             />
           )}
 

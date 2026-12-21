@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/prometeucorp/open-litchi/internal/brain/agents"
+	braingithub "github.com/prometeucorp/open-litchi/internal/brain/github"
 	"github.com/prometeucorp/open-litchi/internal/brain/jev"
 	brainslack "github.com/prometeucorp/open-litchi/internal/brain/slack"
 	brainstore "github.com/prometeucorp/open-litchi/internal/brain/store"
@@ -25,6 +26,7 @@ type EngineConfig struct {
 	JevClient       *jev.Client
 	AgentRunner     *agents.Runner
 	SlackClient     *brainslack.Client
+	GitHubClient    *braingithub.Client
 	WorkspaceBridge WorkspaceBridge
 	LookupSecret    func(ctx context.Context, key string) (string, bool)
 }
@@ -38,6 +40,7 @@ type Engine struct {
 	jevClient      *jev.Client
 	agentRunner    *agents.Runner
 	slackClient    *brainslack.Client
+	githubClient   *braingithub.Client
 	bridge         WorkspaceBridge
 	lookupSecret   func(ctx context.Context, key string) (string, bool)
 	persistTimeout time.Duration
@@ -74,6 +77,7 @@ func NewEngine(cfg EngineConfig) *Engine {
 		jevClient:     jevCli,
 		agentRunner:   runner,
 		slackClient:   cfg.SlackClient,
+		githubClient:  cfg.GitHubClient,
 		bridge:        cfg.WorkspaceBridge,
 		lookupSecret:  cfg.LookupSecret,
 		threadWSLocks: make(map[string]*sync.Mutex),
@@ -550,6 +554,8 @@ func resolvedDraftDedupeKey(
 	switch d.Kind {
 	case brainstore.ActionKindSlackReply:
 		return brainstore.ActionKindSlackReply
+	case brainstore.ActionKindGitHubComment:
+		return brainstore.ActionKindGitHubComment
 	case brainstore.ActionKindResolveItems:
 		return brainstore.ActionKindResolveItems
 	case brainstore.ActionKindLitchiWorkspace:
@@ -617,6 +623,30 @@ func (e *Engine) executeSingleNode(
 				lastAuthor = firstNonEmpty(lastMsg.AuthorName, lastMsg.AuthorID)
 			}
 		}
+		trgIn := map[string]any{
+			"source":        effectiveThreadSource(in.Thread),
+			"workspace":     firstNonEmpty(in.Thread.WorkspaceName, in.Thread.Profile),
+			"channel":       firstNonEmpty(in.Thread.ChannelName, in.Thread.ChannelID),
+			"channel_kind":  in.Thread.ChannelKind,
+			"mentions_self": in.Thread.MentionsSelf,
+			"author":        lastAuthor,
+			"message_count": len(in.Messages),
+			"text":          previewText,
+			"messages":      msgSummaries,
+		}
+		trgOut := map[string]any{
+			"matched":       matched,
+			"summary":       summary,
+			"source":        effectiveThreadSource(in.Thread),
+			"channel":       firstNonEmpty(in.Thread.ChannelName, in.Thread.ChannelID),
+			"channel_kind":  in.Thread.ChannelKind,
+			"workspace":     firstNonEmpty(in.Thread.WorkspaceName, in.Thread.Profile),
+			"mentions_self": in.Thread.MentionsSelf,
+		}
+		if in.Thread.GitHub != nil {
+			trgIn["github"] = in.Thread.GitHub
+			trgOut["github"] = in.Thread.GitHub
+		}
 		return waveNodeOutcome{
 			nodeID: node.ID,
 			status: status,
@@ -627,24 +657,8 @@ func (e *Engine) executeSingleNode(
 				Status:     status,
 				DurationMs: dur,
 				Summary:    summary,
-				Input: map[string]any{
-					"workspace":     firstNonEmpty(in.Thread.WorkspaceName, in.Thread.Profile),
-					"channel":       firstNonEmpty(in.Thread.ChannelName, in.Thread.ChannelID),
-					"channel_kind":  in.Thread.ChannelKind,
-					"mentions_self": in.Thread.MentionsSelf,
-					"author":        lastAuthor,
-					"message_count": len(in.Messages),
-					"text":          previewText,
-					"messages":      msgSummaries,
-				},
-				Output: map[string]any{
-					"matched":       matched,
-					"summary":       summary,
-					"channel":       firstNonEmpty(in.Thread.ChannelName, in.Thread.ChannelID),
-					"channel_kind":  in.Thread.ChannelKind,
-					"workspace":     firstNonEmpty(in.Thread.WorkspaceName, in.Thread.Profile),
-					"mentions_self": in.Thread.MentionsSelf,
-				},
+				Input:      trgIn,
+				Output:     trgOut,
 			},
 		}
 
@@ -1377,6 +1391,126 @@ func (e *Engine) ExecuteActionItem(
 			"message_ts": postedTS,
 		}
 
+	case brainstore.ActionKindGitHubComment:
+		text := firstNonEmpty(
+			cfgString(finalPayload, "text", ""),
+			cfgString(finalPayload, "body", ""),
+			cfgString(finalPayload, "draft_text", ""),
+			cfgString(finalPayload, "message", ""),
+		)
+		if text == "" {
+			execErr = errors.New("github_comment requires non-empty text")
+			break
+		}
+		if e.githubClient == nil {
+			execErr = errors.New("github client is not configured")
+			break
+		}
+
+		repoFull := firstNonEmpty(
+			cfgString(finalPayload, "repo_full_name", ""),
+			cfgString(finalPayload, "repo", ""),
+		)
+		if ownerArg := cfgString(finalPayload, "owner", ""); ownerArg != "" && repoFull != "" && !strings.Contains(repoFull, "/") {
+			repoFull = ownerArg + "/" + repoFull
+		}
+		if repoFull == "" && th != nil {
+			repoFull = githubThreadRepoFullName(*th)
+		}
+		owner, repo := splitOwnerRepo(repoFull)
+
+		number := cfgInt(finalPayload, "number", 0)
+		if number <= 0 {
+			number = cfgInt(finalPayload, "pr_number", 0)
+		}
+		if number <= 0 {
+			number = cfgInt(finalPayload, "issue_number", 0)
+		}
+		if number <= 0 && th != nil {
+			number = githubThreadNumber(*th)
+		}
+		if owner == "" || repo == "" || number <= 0 {
+			execErr = errors.New("github_comment requires owner/repo and a positive PR/Issue number")
+			break
+		}
+
+		inReplyToID := cfgInt64(finalPayload, "in_reply_to_comment_id", 0)
+
+		apiBase := ""
+		authSource := "auto"
+		if e.store != nil {
+			pCtx, pCancel := newPersistCtx()
+			if profile != "" {
+				if acct, gErr := e.store.GetGitHubAccountConfig(pCtx, profile); gErr == nil && acct != nil {
+					apiBase = acct.APIBase
+					if strings.TrimSpace(acct.AuthSource) != "" {
+						authSource = acct.AuthSource
+					}
+				}
+			} else if accts, lErr := e.store.ListGitHubAccountConfigs(pCtx); lErr == nil && len(accts) > 0 {
+				apiBase = accts[0].APIBase
+				if strings.TrimSpace(accts[0].AuthSource) != "" {
+					authSource = accts[0].AuthSource
+				}
+			}
+			pCancel()
+		}
+
+		posted, err := e.githubClient.PostComment(ctx, apiBase, authSource, owner, repo, number, text, inReplyToID)
+		if err != nil {
+			execErr = err
+			break
+		}
+
+		if e.store != nil && th != nil {
+			now := posted.CreatedAt.UTC()
+			if now.IsZero() {
+				now = time.Now().UTC()
+			}
+			msgTS := brainstore.FormatGitHubEventTS(now, fmt.Sprintf("gh:self_comment:%d", posted.ID))
+			authorLogin := strings.TrimSpace(posted.User.Login)
+			pCtx, pCancel := newPersistCtx()
+			_, _ = e.store.UpsertThreadWithMessages(pCtx, brainstore.UpsertThreadInput{
+				Source:          firstNonEmpty(th.Source, brainstore.ThreadSourceGitHub),
+				Profile:         th.Profile,
+				WorkspaceID:     th.WorkspaceID,
+				WorkspaceName:   th.WorkspaceName,
+				ChannelID:       firstNonEmpty(th.ChannelID, owner+"/"+repo),
+				ChannelName:     th.ChannelName,
+				ChannelKind:     th.ChannelKind,
+				ThreadTS:        th.ThreadTS,
+				IsActualThread:  th.IsActualThread,
+				CaptureReason:   th.CaptureReason,
+				MentionsSelf:    th.MentionsSelf,
+				Permalink:       th.Permalink,
+				GitHub:          th.GitHub,
+				MarkHydrated:    th.HydratedAt != nil,
+				IncrementUnread: false,
+				Messages: []brainstore.ThreadMessage{{
+					ThreadID:     th.ID,
+					Profile:      th.Profile,
+					ChannelID:    firstNonEmpty(th.ChannelID, owner+"/"+repo),
+					MessageTS:    msgTS,
+					ThreadTS:     th.ThreadTS,
+					AuthorID:     firstNonEmpty(authorLogin, "self"),
+					AuthorName:   firstNonEmpty(authorLogin, "You"),
+					IsSelf:       true,
+					RawText:      text,
+					RenderedText: text,
+					Source:       "brain_oversee",
+					MessageTime:  now,
+				}},
+			})
+			pCancel()
+		}
+
+		result = map[string]any{
+			"repo":       owner + "/" + repo,
+			"number":     number,
+			"comment_id": posted.ID,
+			"html_url":   posted.HTMLURL,
+		}
+
 	case brainstore.ActionKindMemoryFact:
 		if e.workspace == nil {
 			execErr = errors.New("brain workspace manager is not configured")
@@ -1431,6 +1565,23 @@ func (e *Engine) ExecuteActionItem(
 				}
 			}
 
+			repoURL := cfgString(finalPayload, "repo_url", "")
+			branch := cfgString(finalPayload, "branch", "")
+			prURL := cfgString(finalPayload, "pr_url", "")
+			if th != nil && th.GitHub != nil {
+				if _, hasRepo := finalPayload["repo_url"]; !hasRepo && repoURL == "" {
+					if rf := githubThreadRepoFullName(*th); rf != "" {
+						repoURL = "https://github.com/" + rf + ".git"
+					}
+				}
+				if _, hasBranch := finalPayload["branch"]; !hasBranch && branch == "" {
+					branch = strings.TrimSpace(th.GitHub.HeadBranch)
+				}
+				if _, hasPR := finalPayload["pr_url"]; !hasPR && prURL == "" && strings.EqualFold(strings.TrimSpace(th.GitHub.SubjectType), "PullRequest") {
+					prURL = strings.TrimSpace(th.Permalink)
+				}
+			}
+
 			launchRes, err := e.bridge.LaunchWorkspace(ctx, WorkspaceLaunchInput{
 				ThreadID:              item.ThreadID,
 				ProjectSlug:           cfgString(finalPayload, "project_slug", "auto"),
@@ -1438,6 +1589,9 @@ func (e *Engine) ExecuteActionItem(
 				Prompt:                firstNonEmpty(cfgString(finalPayload, "prompt", ""), cfgString(finalPayload, "prompt_text", "")),
 				CLIAdapter:            firstNonEmpty(cfgString(finalPayload, "cli_adapter", ""), cfgString(finalPayload, "cli_harness", ""), "claude"),
 				RunMode:               cfgString(finalPayload, "run_mode", "agent_run"),
+				RepoURL:               repoURL,
+				Branch:                branch,
+				PRURL:                 prURL,
 				ExistingEnvironmentID: existingEnvID,
 				ExistingRunID:         existingRunID,
 				ReuseWorkspace:        reuse,

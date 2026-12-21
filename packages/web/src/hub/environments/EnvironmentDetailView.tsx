@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowRight,
   Bot,
   Check,
   FileText,
@@ -408,48 +409,105 @@ export function EnvironmentDetailView({
 
   const isRunning = env.state === 'running';
   const isHibernated = env.state === 'hibernated';
+  const canWake = isHibernated || env.state === 'error';
   const isCreating = env.state === 'creating' || env.state === 'resuming';
+  const isTransitional =
+    env.state === 'creating' ||
+    env.state === 'resuming' ||
+    env.state === 'hibernating' ||
+    env.state === 'destroying' ||
+    Boolean(busyAction);
   const provisionStep = inferProvisionStep(env, events);
 
-  const activeRun = runBridge?.activeRunByEnvId?.[env.id];
+  const linkedRun = runBridge?.activeRunByEnvId?.[env.id];
   const hasExclusiveAutoLease =
     env.lease?.mode === 'exclusive' &&
     (env.lease.owner_type === 'autonomous' || env.lease.owner_type === 'automation');
-  const activeRunId = activeRun?.runId || (hasExclusiveAutoLease ? env.lease?.owner_id : '');
+  const linkedRunId =
+    linkedRun?.runId || (hasExclusiveAutoLease ? env.lease?.owner_id : '') || '';
+  const hasLinkedRun = Boolean(runBridge && linkedRunId);
+  const hasActiveRun = Boolean(linkedRun?.isActive || hasExclusiveAutoLease);
+  const runNeedsHuman = Boolean(linkedRun?.needsAttention);
 
-  const overflowItems: DropdownMenuItem[] = [];
-  if (runBridge) {
-    if (activeRunId) {
+  const overflowItems: DropdownMenuItem[] = [
+    {
+      id: 'connect',
+      label: 'Connect',
+      icon: <Plug className="h-3.5 w-3.5" />,
+      disabled: env.state === 'destroying',
+      onSelect: () => onOpenConnect(env),
+    },
+    {
+      id: 'terminal',
+      label: 'Web Terminal',
+      icon: <TerminalIcon className="h-3.5 w-3.5" />,
+      disabled: env.state === 'destroying' || normalizedTab === 'terminal',
+      onSelect: () => onTabChange('terminal'),
+    },
+  ];
+
+  if (isRunning || env.state === 'hibernating') {
+    overflowItems.push({
+      id: 'hibernate',
+      label:
+        env.state === 'hibernating' || busyAction === 'hibernate'
+          ? 'Hibernating…'
+          : 'Hibernate (0 MB RAM)',
+      icon: <Pause className="h-3.5 w-3.5" />,
+      separatorBefore: true,
+      disabled: isTransitional,
+      onSelect: () => void runAction('hibernate', () => onHibernate(env.id, false)),
+    });
+    if (isRunning) {
       overflowItems.push({
-        id: 'inspect-run',
-        label: 'Inspect Active Run →',
-        icon: <Bot className="h-3.5 w-3.5" />,
-        onSelect: () => runBridge.onInspectRun(activeRunId),
-      });
-    } else {
-      overflowItems.push({
-        id: 'launch-run',
-        label: 'Launch Autonomous Run…',
-        icon: <Bot className="h-3.5 w-3.5" />,
-        onSelect: () => runBridge.onLaunchRun(env.id),
+        id: 'force-stop',
+        label: busyAction === 'stop' ? 'Stopping…' : 'Force Stop (to Hibernated)',
+        icon: <Square className="h-3.5 w-3.5" />,
+        disabled: isTransitional,
+        onSelect: () => void runAction('stop', () => onForceStop(env.id)),
       });
     }
-  }
-  if (isRunning) {
+  } else if (canWake || env.state === 'resuming') {
     overflowItems.push({
-      id: 'force-stop',
-      label: 'Force Stop (to Hibernated)',
-      icon: <Square className="h-3.5 w-3.5" />,
-      separatorBefore: overflowItems.length > 0,
-      onSelect: () => void runAction('stop', () => onForceStop(env.id)),
+      id: 'resume',
+      label:
+        env.state === 'resuming' || busyAction === 'resume'
+          ? 'Resuming…'
+          : 'Resume environment',
+      icon: <Play className="h-3.5 w-3.5" />,
+      separatorBefore: true,
+      disabled: isTransitional,
+      onSelect: () => void runAction('resume', () => onResume(env.id)),
+    });
+  } else if (env.state === 'creating') {
+    overflowItems.push({
+      id: 'provisioning',
+      label: 'Provisioning…',
+      icon: <Loader2 className="h-3.5 w-3.5 animate-spin" />,
+      separatorBefore: true,
+      disabled: true,
+      onSelect: () => undefined,
     });
   }
+
+  if (runBridge && !hasActiveRun) {
+    overflowItems.push({
+      id: 'launch-run',
+      label: hasLinkedRun ? 'New Autonomous Run…' : 'Launch Autonomous Run…',
+      icon: <Bot className="h-3.5 w-3.5" />,
+      separatorBefore: true,
+      disabled: env.state === 'destroying',
+      onSelect: () => runBridge.onLaunchRun(env.id),
+    });
+  }
+
   overflowItems.push({
     id: 'destroy',
     label: 'Destroy environment',
     icon: <Trash2 className="h-3.5 w-3.5" />,
     danger: true,
-    separatorBefore: overflowItems.length > 0,
+    separatorBefore: true,
+    disabled: env.state === 'destroying' || Boolean(busyAction),
     onSelect: () => {
       setDestroyConflict(null);
       setDestroyOpen(true);
@@ -495,9 +553,36 @@ export function EnvironmentDetailView({
               <LeaseBadge
                 lease={env.lease}
                 onClick={
-                  activeRunId && runBridge ? () => runBridge.onInspectRun(activeRunId) : undefined
+                  hasLinkedRun && runBridge
+                    ? () => runBridge.onInspectRun(linkedRunId)
+                    : undefined
                 }
               />
+              {linkedRun && runBridge && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    runBridge.onInspectRun(linkedRun.runId);
+                  }}
+                  title={
+                    runNeedsHuman
+                      ? `Respond in Run (${linkedRun.label})`
+                      : `Open Run (${linkedRun.label})`
+                  }
+                  className="inline-flex rounded-full transition-all cursor-pointer hover:opacity-90 hover:ring-2 hover:ring-accent/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
+                >
+                  <Badge
+                    tone={linkedRun.tone}
+                    size="sm"
+                    dot
+                    pulse={Boolean(linkedRun.needsAttention)}
+                    className="transition-colors hover:border-line-strong"
+                  >
+                    Run · {linkedRun.label}
+                  </Badge>
+                </button>
+              )}
               {node && (
                 <Badge tone="neutral" size="sm" mono>
                   <Server className="h-3 w-3" />
@@ -508,30 +593,50 @@ export function EnvironmentDetailView({
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
-            {isRunning && (
-              <>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  onClick={() => onOpenConnect(env)}
-                  icon={<Plug className="h-3.5 w-3.5" />}
-                >
-                  Connect
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  loading={busyAction === 'hibernate'}
-                  disabled={Boolean(busyAction)}
-                  onClick={() => void runAction('hibernate', () => onHibernate(env.id, false))}
-                  icon={<Pause className="h-3.5 w-3.5" />}
-                >
-                  Hibernate
-                </Button>
-              </>
+            {busyAction && hasLinkedRun && (
+              <span
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11.5px] font-medium text-ink-muted"
+                aria-live="polite"
+              >
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <span>
+                  {busyAction === 'hibernate'
+                    ? 'Hibernating…'
+                    : busyAction === 'resume'
+                      ? 'Resuming…'
+                      : 'Stopping…'}
+                </span>
+              </span>
             )}
 
-            {(isHibernated || env.state === 'error') && (
+            {hasLinkedRun && runBridge ? (
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  runBridge.onInspectRun(linkedRunId);
+                }}
+                icon={<Bot className="h-3.5 w-3.5" />}
+                title={
+                  linkedRun
+                    ? `${runNeedsHuman ? 'Respond in Run' : 'Open Run'} (${linkedRun.label})`
+                    : 'Open Run'
+                }
+              >
+                <span>{runNeedsHuman ? 'Respond in Run' : 'Open Run'}</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Button>
+            ) : isRunning ? (
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => onOpenConnect(env)}
+                icon={<Plug className="h-3.5 w-3.5" />}
+              >
+                Connect
+              </Button>
+            ) : canWake ? (
               <Button
                 variant="primary"
                 size="sm"
@@ -542,7 +647,7 @@ export function EnvironmentDetailView({
               >
                 Resume
               </Button>
-            )}
+            ) : null}
 
             <DropdownMenu items={overflowItems} ariaLabel="Environment actions" />
           </div>

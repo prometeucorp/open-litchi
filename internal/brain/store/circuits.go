@@ -89,6 +89,7 @@ const (
 	ActionKindSlackReply      = "slack_reply"
 	ActionKindSlackReaction   = "slack_reaction"
 	ActionKindSlackOutreach   = "slack_outreach"
+	ActionKindGitHubComment   = "github_comment"
 	ActionKindMemoryFact      = "memory_fact"
 	ActionKindLitchiWorkspace = "litchi_workspace"
 	ActionKindOrganize        = "organize"
@@ -565,8 +566,12 @@ type ThreadBrainSummary struct {
 	PendingOverseeCount int    `json:"pending_oversee_count"`
 	FailedActionCount   int    `json:"failed_action_count,omitempty"`
 	BrainStatus         string `json:"brain_status"`
+	FallbackBrainStatus string `json:"-"`
+	HasWorkspaceLink    bool   `json:"-"`
+	LinkedProjectID     string `json:"linked_project_id,omitempty"`
 	LinkedEnvironmentID string `json:"linked_environment_id,omitempty"`
 	LinkedProjectSlug   string `json:"linked_project_slug,omitempty"`
+	LinkedRunID         string `json:"linked_run_id,omitempty"`
 }
 
 const actionItemSelectCols = `
@@ -1319,7 +1324,7 @@ func (s *Store) ReplacePendingActionsForThread(
 		// 3. Insert surviving replacement items in this same transaction.
 		persisted = make([]ActionItem, 0, len(newItems))
 		for _, item := range newItems {
-			if skipStaleReplies && (item.Kind == ActionKindSlackReply || item.Kind == ActionKindSlackReaction) {
+			if skipStaleReplies && (item.Kind == ActionKindSlackReply || item.Kind == ActionKindSlackReaction || item.Kind == ActionKindGitHubComment) {
 				continue
 			}
 			saved, iErr := insertActionItemTx(ctx, tx, item)
@@ -1749,11 +1754,14 @@ func (s *Store) ThreadBrainSummaries(ctx context.Context, threadIDs []string) (m
 		pendingOversee       int
 		failedCount          int
 		hasActiveWorkspace   bool
+		hasWorkspaceRow      bool
 		hasWatching          bool
 		hasResolvedOrHandled bool
 		hasLiveRun           bool
+		linkedProjectID      string
 		linkedEnvID          string
 		linkedProjectSlug    string
+		linkedRunID          string
 	}
 	flagsByThread := make(map[string]*threadFlags, len(uniqueIDs))
 	for _, tid := range uniqueIDs {
@@ -1778,22 +1786,25 @@ func (s *Store) ThreadBrainSummaries(ctx context.Context, threadIDs []string) (m
 		// 1. Linked 1:1 Thread Workspaces.
 		wsRows, err := s.base.DB().QueryContext(
 			ctx,
-			`SELECT thread_id, project_slug, environment_id FROM brain_thread_workspaces WHERE thread_id IN (`+inClause+`)`,
+			`SELECT thread_id, project_id, project_slug, environment_id, last_run_id FROM brain_thread_workspaces WHERE thread_id IN (`+inClause+`)`,
 			args...,
 		)
 		if err != nil {
 			return nil, err
 		}
 		for wsRows.Next() {
-			var tid, slug, envID string
-			if err := wsRows.Scan(&tid, &slug, &envID); err != nil {
+			var tid, projID, slug, envID, lastRunID string
+			if err := wsRows.Scan(&tid, &projID, &slug, &envID, &lastRunID); err != nil {
 				_ = wsRows.Close()
 				return nil, err
 			}
 			if fl := flagsByThread[tid]; fl != nil {
+				fl.hasWorkspaceRow = true
+				fl.linkedProjectID = strings.TrimSpace(projID)
 				fl.linkedEnvID = strings.TrimSpace(envID)
 				fl.linkedProjectSlug = strings.TrimSpace(slug)
-				if fl.linkedEnvID != "" {
+				fl.linkedRunID = strings.TrimSpace(lastRunID)
+				if fl.linkedEnvID != "" || fl.linkedRunID != "" {
 					fl.hasActiveWorkspace = true
 				}
 			}
@@ -1899,12 +1910,27 @@ func (s *Store) ThreadBrainSummaries(ctx context.Context, threadIDs []string) (m
 		case fl.hasLiveRun:
 			status = BrainThreadStatusIgnored
 		}
+		fallback := BrainThreadStatusNone
+		switch {
+		case fl.pendingOversee > 0:
+			fallback = BrainThreadStatusPendingOversee
+		case fl.failedCount > 0:
+			fallback = BrainThreadStatusFailed
+		case fl.hasWatching:
+			fallback = BrainThreadStatusWatching
+		case fl.hasResolvedOrHandled:
+			fallback = BrainThreadStatusResolved
+		}
 		out[tid] = ThreadBrainSummary{
 			PendingOverseeCount: fl.pendingOversee,
 			FailedActionCount:   fl.failedCount,
 			BrainStatus:         status,
+			FallbackBrainStatus: fallback,
+			HasWorkspaceLink:    fl.hasWorkspaceRow,
+			LinkedProjectID:     fl.linkedProjectID,
 			LinkedEnvironmentID: fl.linkedEnvID,
 			LinkedProjectSlug:   fl.linkedProjectSlug,
+			LinkedRunID:         fl.linkedRunID,
 		}
 	}
 	return out, nil
@@ -2013,6 +2039,122 @@ func (s *Store) UpsertThreadWorkspace(ctx context.Context, ws ThreadWorkspace) (
 		return nil, err
 	}
 	return s.GetThreadWorkspace(ctx, ws.ThreadID)
+}
+
+// DeleteThreadWorkspace removes the 1:1 Open Litchi workspace binding for threadID idempotently.
+func (s *Store) DeleteThreadWorkspace(ctx context.Context, threadID string) error {
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return nil
+	}
+	return s.base.WithWriteLock(func() error {
+		_, err := s.base.DB().ExecContext(
+			ctx,
+			`DELETE FROM brain_thread_workspaces WHERE thread_id = ?`,
+			threadID,
+		)
+		return err
+	})
+}
+
+// ListThreadWorkspaces returns all 1:1 thread workspace bindings whose parent thread
+// currently exists in brain_slack_threads, ordered newest-updated first.
+func (s *Store) ListThreadWorkspaces(ctx context.Context) ([]ThreadWorkspace, error) {
+	return s.ListThreadWorkspacesByScope(ctx, "", "")
+}
+
+// ListThreadWorkspacesByScope returns 1:1 thread workspace bindings for active threads,
+// optionally constrained by thread profile and/or source ("slack" | "github").
+func (s *Store) ListThreadWorkspacesByScope(ctx context.Context, profile, source string) ([]ThreadWorkspace, error) {
+	var clauses []string
+	var args []any
+
+	src := strings.ToLower(strings.TrimSpace(source))
+	if src != "" && src != "all" {
+		clauses = append(clauses, "t.source = ?")
+		args = append(args, src)
+	}
+	prof := strings.TrimSpace(profile)
+	if strings.HasPrefix(strings.ToLower(prof), "source:") {
+		sub := strings.ToLower(strings.TrimSpace(prof[len("source:"):]))
+		if sub == ThreadSourceSlack || sub == ThreadSourceGitHub {
+			clauses = append(clauses, "t.source = ?")
+			args = append(args, sub)
+		}
+	} else if prof != "" && prof != "all" {
+		clauses = append(clauses, "t.profile = ?")
+		args = append(args, prof)
+	}
+
+	query := `
+		SELECT w.thread_id, w.project_id, w.project_slug, w.environment_id, w.last_run_id, w.created_at, w.updated_at
+		FROM brain_thread_workspaces w
+		JOIN brain_slack_threads t ON t.id = w.thread_id
+	`
+	if len(clauses) > 0 {
+		query += ` WHERE ` + strings.Join(clauses, " AND ")
+	}
+	query += ` ORDER BY w.updated_at DESC, w.thread_id ASC`
+
+	rows, err := s.base.DB().QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]ThreadWorkspace, 0)
+	for rows.Next() {
+		ws, err := scanThreadWorkspace(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *ws)
+	}
+	return out, rows.Err()
+}
+
+// FindThreadWorkspacesByEnvOrRun returns all 1:1 thread workspace bindings matching
+// envID (when non-empty) or runID (when non-empty).
+func (s *Store) FindThreadWorkspacesByEnvOrRun(ctx context.Context, envID, runID string) ([]ThreadWorkspace, error) {
+	envID = strings.TrimSpace(envID)
+	runID = strings.TrimSpace(runID)
+	if envID == "" && runID == "" {
+		return []ThreadWorkspace{}, nil
+	}
+	var clauses []string
+	var args []any
+	if envID != "" {
+		clauses = append(clauses, "w.environment_id = ?")
+		args = append(args, envID)
+	}
+	if runID != "" {
+		clauses = append(clauses, "w.last_run_id = ?")
+		args = append(args, runID)
+	}
+
+	rows, err := s.base.DB().QueryContext(
+		ctx,
+		`SELECT w.thread_id, w.project_id, w.project_slug, w.environment_id, w.last_run_id, w.created_at, w.updated_at
+		 FROM brain_thread_workspaces w
+		 JOIN brain_slack_threads t ON t.id = w.thread_id
+		 WHERE `+strings.Join(clauses, " OR ")+`
+		 ORDER BY w.updated_at DESC, w.thread_id ASC`,
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]ThreadWorkspace, 0)
+	for rows.Next() {
+		ws, err := scanThreadWorkspace(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *ws)
+	}
+	return out, rows.Err()
 }
 
 // ---------------------------------------------------------------------------

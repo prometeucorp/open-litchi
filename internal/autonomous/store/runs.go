@@ -332,6 +332,81 @@ func (s *Store) UpdateRunTakeover(ctx context.Context, id string, active bool) e
 	})
 }
 
+// ClearAllRunTakeovers resets takeover_active = 0 for every run where it is
+// currently non-zero. Used during startup recovery when zero VNC WebSocket
+// sessions are connected.
+func (s *Store) ClearAllRunTakeovers(ctx context.Context) (int64, error) {
+	var affected int64
+	err := s.base.WithWriteLock(func() error {
+		res, e := s.base.DB().ExecContext(ctx, `UPDATE agent_runs SET takeover_active = 0 WHERE takeover_active != 0`)
+		if e != nil {
+			return e
+		}
+		affected, _ = res.RowsAffected()
+		return nil
+	})
+	return affected, err
+}
+
+// ClearEnvironmentRunTakeovers finds all runs for envID with takeover_active != 0
+// (regardless of state, including ready_for_review), clears takeover_active = 0,
+// and returns the updated AgentRun rows.
+func (s *Store) ClearEnvironmentRunTakeovers(ctx context.Context, envID string) ([]*AgentRun, error) {
+	envID = strings.TrimSpace(envID)
+	if envID == "" {
+		return nil, nil
+	}
+	var cleared []*AgentRun
+	err := s.base.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		rows, qErr := tx.QueryContext(ctx, `
+			SELECT id
+			FROM agent_runs
+			WHERE environment_id = ? AND takeover_active != 0
+			ORDER BY created_at DESC
+		`, envID)
+		if qErr != nil {
+			return qErr
+		}
+		var ids []string
+		for rows.Next() {
+			var id string
+			if sErr := rows.Scan(&id); sErr != nil {
+				_ = rows.Close()
+				return sErr
+			}
+			ids = append(ids, id)
+		}
+		if rErr := rows.Err(); rErr != nil {
+			_ = rows.Close()
+			return rErr
+		}
+		_ = rows.Close()
+		if len(ids) == 0 {
+			return nil
+		}
+
+		if _, uErr := tx.ExecContext(ctx, `
+			UPDATE agent_runs
+			SET takeover_active = 0
+			WHERE environment_id = ? AND takeover_active != 0
+		`, envID); uErr != nil {
+			return uErr
+		}
+
+		cleared = make([]*AgentRun, 0, len(ids))
+		for _, id := range ids {
+			row := tx.QueryRowContext(ctx, `SELECT `+runSelectCols+` FROM agent_runs WHERE id = ?`, id)
+			r, sErr := scanAgentRun(row)
+			if sErr != nil {
+				return sErr
+			}
+			cleared = append(cleared, r)
+		}
+		return nil
+	})
+	return cleared, err
+}
+
 func (s *Store) UpdateRunPRURL(ctx context.Context, id, prURL string) error {
 	return s.base.WithWriteLock(func() error {
 		res, err := s.base.DB().ExecContext(ctx, `UPDATE agent_runs SET pr_url = ? WHERE id = ?`, prURL, id)

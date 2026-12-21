@@ -6,6 +6,7 @@ export interface ActiveRunBadgeSummary {
   label: string;
   tone: StatusTone;
   needsAttention?: boolean;
+  isActive?: boolean;
 }
 
 /**

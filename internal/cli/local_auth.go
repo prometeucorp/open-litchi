@@ -11,20 +11,29 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
+
+	"golang.org/x/crypto/ssh"
 )
 
 const (
-	maxLocalAuthFiles          = 16
-	maxLocalAuthFileBytes      = 64 * 1024       // 64 KiB cap matching vmagent confinement
-	maxCompactSourceFileBytes  = 8 * 1024 * 1024 // 8 MiB safety cap when compacting ~/.claude.json
-	maxGitIdentityFieldBytes   = 256
-	macOSClaudeKeychainService = "Claude Code-credentials"
-	keychainLookupTimeout      = 5 * time.Second
-	gitConfigLookupTimeout     = 5 * time.Second
-	runtimeGitConfigRelPath    = "git/gitconfig"
-	vmRuntimeGitConfigPath     = "/run/litchi/runtime/git/gitconfig"
+	maxLocalAuthFiles            = 16
+	maxLocalAuthFileBytes        = 64 * 1024       // 64 KiB cap matching vmagent confinement
+	maxCompactSourceFileBytes    = 8 * 1024 * 1024 // 8 MiB safety cap when compacting ~/.claude.json
+	maxGitIdentityFieldBytes     = 256
+	maxSSHSigningKeyConfigBytes  = 8192
+	maxSSHSigningPublicKeyBytes  = 16 * 1024 // 16 KiB
+	maxSSHSigningPrivateKeyBytes = 32 * 1024 // 32 KiB
+	macOSClaudeKeychainService   = "Claude Code-credentials"
+	keychainLookupTimeout        = 5 * time.Second
+	gitConfigLookupTimeout       = 5 * time.Second
+	runtimeGitConfigRelPath      = "git/gitconfig"
+	runtimeGitSigningKeyRelPath  = "git/signing_key"
+	runtimeGitSigningPubRelPath  = "git/signing_key.pub"
+	vmRuntimeGitConfigPath       = "/run/litchi/runtime/git/gitconfig"
+	vmRuntimeGitSigningKeyPath   = "/run/litchi/runtime/git/signing_key"
 )
 
 // Allowlist of small auth/onboarding fields preserved when compacting an
@@ -238,56 +247,97 @@ func compactClaudeJSON(raw []byte) ([]byte, bool) {
 }
 
 // LocalGitIdentity holds the developer's resolved Git author/committer identity
-// (user.name and user.email) to forward transiently to a VM's RAM-only tmpfs.
+// (user.name and user.email) and optional unencrypted SSH commit signing key
+// to forward transiently to a VM's RAM-only tmpfs.
 type LocalGitIdentity struct {
-	Name  string
-	Email string
+	Name                  string
+	Email                 string
+	SigningEnabled        bool
+	SigningKeyFingerprint string
+	SigningPublicKey      string
+	signingPrivateKeyPEM  string
 }
 
-// Empty reports whether both Name and Email are unset.
+type parsedCLISSHSigningKey struct {
+	privateKeyPEM string
+	publicKeyLine string
+	fingerprint   string
+}
+
+// Empty reports whether Name, Email, and SSH commit signing are all unset.
 func (id LocalGitIdentity) Empty() bool {
-	return id.Name == "" && id.Email == ""
+	return id.Name == "" && id.Email == "" && !id.SigningEnabled
 }
 
-// Summary formats a concise human-readable summary for stderr progress logs.
+// Summary formats a concise non-secret summary for stderr progress logs.
 func (id LocalGitIdentity) Summary() string {
+	var base string
 	switch {
 	case id.Name != "" && id.Email != "":
-		return fmt.Sprintf("%s <%s>", id.Name, id.Email)
+		base = fmt.Sprintf("%s <%s>", id.Name, id.Email)
 	case id.Name != "":
-		return id.Name
+		base = id.Name
 	default:
-		return id.Email
+		base = id.Email
 	}
+	if id.SigningEnabled && id.SigningKeyFingerprint != "" {
+		if base != "" {
+			return fmt.Sprintf("%s, ssh signing %s", base, id.SigningKeyFingerprint)
+		}
+		return fmt.Sprintf("ssh signing %s", id.SigningKeyFingerprint)
+	}
+	return base
 }
 
-// CollectLocalGitIdentity resolves local git user.name and user.email.
+// CollectLocalGitIdentity resolves local git user.name, user.email, and any
+// unencrypted local SSH commit signing key (`gpg.format == "ssh"`).
 // When homeDir matches the active OS home directory, git resolves config from
 // workDir (honoring repo .git/config, includeIf rules, ~/.gitconfig, and system
-// config). When homeDir is an isolated directory (e.g. tests), lookup is
-// strictly confined to homeDir (and workDir only if inside homeDir) so the
-// host developer's ~/.gitconfig never leaks into isolated test runs.
+// config). When homeDir is an isolated directory (e.g. tests), lookup and key
+// file reads are strictly confined to homeDir (and workDir only if inside
+// homeDir) so the host developer's ~/.gitconfig and ~/.ssh never leak into
+// isolated test runs.
 func CollectLocalGitIdentity(homeDir, workDir string) LocalGitIdentity {
 	if strings.TrimSpace(homeDir) == "" {
 		return LocalGitIdentity{}
 	}
-	return LocalGitIdentity{
+	out := LocalGitIdentity{
 		Name:  sanitizeGitIdentityField(readLocalGitConfigKey(homeDir, workDir, "user.name")),
 		Email: sanitizeGitIdentityField(readLocalGitConfigKey(homeDir, workDir, "user.email")),
 	}
+	if signing, ok := collectLocalGitSSHSigningKey(homeDir, workDir); ok {
+		out.SigningEnabled = true
+		out.SigningKeyFingerprint = signing.fingerprint
+		out.SigningPublicKey = signing.publicKeyLine
+		out.signingPrivateKeyPEM = signing.privateKeyPEM
+	}
+	return out
 }
 
-// BuildGitIdentityRuntime constructs a minimal RAM-only gitconfig runtime file
-// and its matching GIT_CONFIG_GLOBAL environment variable override.
+// BuildGitIdentityRuntime constructs RAM-only gitconfig (and optional 0600 SSH
+// signing key) runtime files and the matching GIT_CONFIG_GLOBAL environment
+// variable override.
 // Using GIT_CONFIG_GLOBAL ensures both `git commit` and `git config user.*`
-// immediately reflect the developer's identity without ever writing to disk or
-// baking personal info into Golden Snapshots, while still allowing per-repo
-// `git config user.*` overrides.
-func BuildGitIdentityRuntime(id LocalGitIdentity) (file EphemeralRuntimeFile, envKey, envVal string, ok bool) {
+// immediately reflect the developer's identity (and Verified SSH signature)
+// without ever writing to disk or baking personal info into Golden Snapshots,
+// while still allowing per-repo `git config user.*` overrides.
+func BuildGitIdentityRuntime(id LocalGitIdentity) (files []EphemeralRuntimeFile, envKey, envVal string, ok bool) {
 	name := sanitizeGitIdentityField(id.Name)
 	email := sanitizeGitIdentityField(id.Email)
-	if name == "" && email == "" {
-		return EphemeralRuntimeFile{}, "", "", false
+
+	var (
+		parsedSigning parsedCLISSHSigningKey
+		useSigning    bool
+	)
+	if id.SigningEnabled && strings.TrimSpace(id.signingPrivateKeyPEM) != "" {
+		if parsed, err := parseUnencryptedCLISSHSigningKey(id.signingPrivateKeyPEM); err == nil {
+			parsedSigning = parsed
+			useSigning = true
+		}
+	}
+
+	if name == "" && email == "" && !useSigning {
+		return nil, "", "", false
 	}
 
 	var b strings.Builder
@@ -299,12 +349,38 @@ func BuildGitIdentityRuntime(id LocalGitIdentity) (file EphemeralRuntimeFile, en
 	if email != "" {
 		fmt.Fprintf(&b, "\temail = %s\n", quoteGitConfigValue(email))
 	}
+	if useSigning {
+		fmt.Fprintf(&b, "\tsigningkey = %s\n", quoteGitConfigValue(vmRuntimeGitSigningKeyPath))
+		b.WriteString("[gpg]\n")
+		b.WriteString("\tformat = ssh\n")
+		b.WriteString("[commit]\n")
+		b.WriteString("\tgpgsign = true\n")
+	}
 
-	return EphemeralRuntimeFile{
+	gitCfgFile := EphemeralRuntimeFile{
 		Path:    runtimeGitConfigRelPath,
 		Content: b.String(),
 		Mode:    "0600",
-	}, "GIT_CONFIG_GLOBAL", vmRuntimeGitConfigPath, true
+	}
+
+	if !useSigning {
+		return []EphemeralRuntimeFile{gitCfgFile}, "GIT_CONFIG_GLOBAL", vmRuntimeGitConfigPath, true
+	}
+
+	out := []EphemeralRuntimeFile{
+		{
+			Path:    runtimeGitSigningKeyRelPath,
+			Content: parsedSigning.privateKeyPEM,
+			Mode:    "0600",
+		},
+		{
+			Path:    runtimeGitSigningPubRelPath,
+			Content: parsedSigning.publicKeyLine + "\n",
+			Mode:    "0600",
+		},
+		gitCfgFile,
+	}
+	return out, "GIT_CONFIG_GLOBAL", vmRuntimeGitConfigPath, true
 }
 
 func readLocalGitConfigKey(homeDir, workDir, key string) string {
@@ -384,8 +460,12 @@ func isPathWithin(target, root string) bool {
 }
 
 func sanitizeGitIdentityField(raw string) string {
+	return sanitizeSingleLineGitField(raw, maxGitIdentityFieldBytes)
+}
+
+func sanitizeSingleLineGitField(raw string, maxLen int) string {
 	s := strings.TrimSpace(raw)
-	if s == "" || len(s) > maxGitIdentityFieldBytes {
+	if s == "" || len(s) > maxLen {
 		return ""
 	}
 	for _, r := range s {
@@ -394,6 +474,198 @@ func sanitizeGitIdentityField(raw string) string {
 		}
 	}
 	return s
+}
+
+func collectLocalGitSSHSigningKey(homeDir, workDir string) (parsedCLISSHSigningKey, bool) {
+	gpgFormat := strings.TrimSpace(readLocalGitConfigKey(homeDir, workDir, "gpg.format"))
+	signingKey := sanitizeSingleLineGitField(readLocalGitConfigKey(homeDir, workDir, "user.signingkey"), maxSSHSigningKeyConfigBytes)
+	gpgSign := strings.TrimSpace(readLocalGitConfigKey(homeDir, workDir, "commit.gpgsign"))
+
+	if !strings.EqualFold(gpgFormat, "ssh") || signingKey == "" || isExplicitCLIGitFalse(gpgSign) {
+		return parsedCLISSHSigningKey{}, false
+	}
+
+	activeHome := isActiveOSHomeDir(homeDir)
+	sshDir := filepath.Join(homeDir, ".ssh")
+
+	// Case C: inline SSH public key (`key::ssh-ed25519 ...` or `ssh-ed25519 ...` / `ecdsa-sha2-...` / `ssh-rsa ...`).
+	if inlinePub, ok := parseInlineCLISSHSigningPubKey(signingKey); ok {
+		matches, err := filepath.Glob(filepath.Join(sshDir, "*.pub"))
+		if err != nil || len(matches) == 0 {
+			return parsedCLISSHSigningKey{}, false
+		}
+		sort.Strings(matches)
+		for _, pubPath := range matches {
+			if !activeHome && !isPathWithin(pubPath, homeDir) {
+				continue
+			}
+			pubBytes, ok := readBoundedCLIRegularFile(pubPath, maxSSHSigningPublicKeyBytes)
+			if !ok {
+				continue
+			}
+			candPub, _, _, _, err := ssh.ParseAuthorizedKey(pubBytes)
+			if err != nil || !bytes.Equal(candPub.Marshal(), inlinePub.Marshal()) {
+				continue
+			}
+			privPath := strings.TrimSuffix(pubPath, ".pub")
+			if !activeHome && !isPathWithin(privPath, homeDir) {
+				continue
+			}
+			if parsed, ok := loadAndVerifyCLISSHPrivateKeyFile(privPath, inlinePub); ok {
+				return parsed, true
+			}
+		}
+		return parsedCLISSHSigningKey{}, false
+	}
+
+	// Case A (.pub path) & Case B (direct private key path).
+	expanded := expandLocalSigningKeyPath(signingKey, homeDir, workDir, activeHome)
+	if expanded == "" {
+		return parsedCLISSHSigningKey{}, false
+	}
+	if !activeHome && !isPathWithin(expanded, homeDir) {
+		return parsedCLISSHSigningKey{}, false
+	}
+	if strings.HasSuffix(expanded, ".pub") {
+		pubBytes, ok := readBoundedCLIRegularFile(expanded, maxSSHSigningPublicKeyBytes)
+		if !ok {
+			return parsedCLISSHSigningKey{}, false
+		}
+		expectedPub, _, _, _, err := ssh.ParseAuthorizedKey(pubBytes)
+		if err != nil {
+			return parsedCLISSHSigningKey{}, false
+		}
+		privPath := strings.TrimSuffix(expanded, ".pub")
+		if !activeHome && !isPathWithin(privPath, homeDir) {
+			return parsedCLISSHSigningKey{}, false
+		}
+		return loadAndVerifyCLISSHPrivateKeyFile(privPath, expectedPub)
+	}
+	return loadAndVerifyCLISSHPrivateKeyFile(expanded, nil)
+}
+
+func isExplicitCLIGitFalse(val string) bool {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "false", "no", "off", "0":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseInlineCLISSHSigningPubKey(raw string) (ssh.PublicKey, bool) {
+	trimmed := strings.TrimSpace(raw)
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "key::") {
+		trimmed = strings.TrimSpace(trimmed[len("key::"):])
+	} else if !strings.HasPrefix(lower, "ssh-") &&
+		!strings.HasPrefix(lower, "ecdsa-sha2-") &&
+		!strings.HasPrefix(lower, "sk-ssh-") &&
+		!strings.HasPrefix(lower, "sk-ecdsa-") {
+		return nil, false
+	}
+	if trimmed == "" {
+		return nil, false
+	}
+	pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(trimmed))
+	if err != nil {
+		return nil, false
+	}
+	return pub, true
+}
+
+func expandLocalSigningKeyPath(rawPath, homeDir, workDir string, activeHome bool) string {
+	p := strings.TrimSpace(rawPath)
+	if p == "" {
+		return ""
+	}
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		rest := strings.TrimPrefix(strings.TrimPrefix(p[1:], "/"), `\`)
+		if rest == "" {
+			return filepath.Clean(homeDir)
+		}
+		return filepath.Join(homeDir, filepath.FromSlash(rest))
+	}
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	baseDir := homeDir
+	if strings.TrimSpace(workDir) != "" && (activeHome || isPathWithin(workDir, homeDir)) {
+		baseDir = workDir
+	}
+	return filepath.Join(baseDir, filepath.FromSlash(p))
+}
+
+func parseUnencryptedCLISSHSigningKey(raw string) (parsedCLISSHSigningKey, error) {
+	if len(raw) > maxSSHSigningPrivateKeyBytes || strings.IndexByte(raw, 0) >= 0 {
+		return parsedCLISSHSigningKey{}, errors.New("invalid ssh signing key")
+	}
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	trimmed := strings.TrimSpace(normalized)
+	if trimmed == "" {
+		return parsedCLISSHSigningKey{}, errors.New("empty ssh signing key")
+	}
+	pemWithNewline := trimmed + "\n"
+	if len(pemWithNewline) > maxSSHSigningPrivateKeyBytes {
+		return parsedCLISSHSigningKey{}, errors.New("ssh signing key exceeds size limit")
+	}
+	signer, err := ssh.ParsePrivateKey([]byte(pemWithNewline))
+	if err != nil {
+		return parsedCLISSHSigningKey{}, err
+	}
+	pub := signer.PublicKey()
+	return parsedCLISSHSigningKey{
+		privateKeyPEM: pemWithNewline,
+		publicKeyLine: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub))),
+		fingerprint:   ssh.FingerprintSHA256(pub),
+	}, nil
+}
+
+func loadAndVerifyCLISSHPrivateKeyFile(privPath string, expectedPub ssh.PublicKey) (parsedCLISSHSigningKey, bool) {
+	privBytes, ok := readBoundedCLIRegularFile(privPath, maxSSHSigningPrivateKeyBytes)
+	if !ok {
+		return parsedCLISSHSigningKey{}, false
+	}
+	normalized := strings.ReplaceAll(string(privBytes), "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	pemWithNewline := strings.TrimRight(normalized, "\n") + "\n"
+	if strings.TrimSpace(pemWithNewline) == "" {
+		return parsedCLISSHSigningKey{}, false
+	}
+	signer, err := ssh.ParsePrivateKey([]byte(pemWithNewline))
+	if err != nil {
+		return parsedCLISSHSigningKey{}, false
+	}
+	pub := signer.PublicKey()
+	if expectedPub != nil && !bytes.Equal(pub.Marshal(), expectedPub.Marshal()) {
+		return parsedCLISSHSigningKey{}, false
+	}
+	return parsedCLISSHSigningKey{
+		privateKeyPEM: pemWithNewline,
+		publicKeyLine: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(pub))),
+		fingerprint:   ssh.FingerprintSHA256(pub),
+	}, true
+}
+
+func readBoundedCLIRegularFile(path string, maxBytes int64) ([]byte, bool) {
+	if strings.TrimSpace(path) == "" {
+		return nil, false
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxBytes {
+		return nil, false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil || len(data) == 0 || int64(len(data)) > maxBytes || bytes.IndexByte(data, 0) >= 0 {
+		return nil, false
+	}
+	return data, true
 }
 
 func quoteGitConfigValue(val string) string {
@@ -406,17 +678,34 @@ func applyLocalGitIdentity(homeDir, workDir string, files *[]EphemeralRuntimeFil
 	if gitID.Empty() {
 		return
 	}
-	if len(*files) >= maxLocalAuthFiles {
-		if logOut != nil {
-			fmt.Fprintf(logOut, "litchi: warning: skipping local git identity (exceeds %d runtime file limit)\n", maxLocalAuthFiles)
+	rfs, envKey, envVal, ok := BuildGitIdentityRuntime(gitID)
+	if !ok || len(rfs) == 0 {
+		return
+	}
+	if len(*files)+len(rfs) > maxLocalAuthFiles {
+		// If signed identity (3 files) exceeds cap but unsigned (1 file) fits, degrade cleanly to unsigned identity.
+		if gitID.SigningEnabled && len(*files)+1 <= maxLocalAuthFiles {
+			unsigned := LocalGitIdentity{Name: gitID.Name, Email: gitID.Email}
+			if fallbackRFs, fk, fv, fOK := BuildGitIdentityRuntime(unsigned); fOK && len(*files)+len(fallbackRFs) <= maxLocalAuthFiles {
+				if logOut != nil {
+					fmt.Fprintf(logOut, "litchi: warning: skipping local SSH signing key (exceeds %d runtime file limit)\n", maxLocalAuthFiles)
+				}
+				gitID = unsigned
+				rfs, envKey, envVal = fallbackRFs, fk, fv
+			} else {
+				if logOut != nil {
+					fmt.Fprintf(logOut, "litchi: warning: skipping local git identity (exceeds %d runtime file limit)\n", maxLocalAuthFiles)
+				}
+				return
+			}
+		} else {
+			if logOut != nil {
+				fmt.Fprintf(logOut, "litchi: warning: skipping local git identity (exceeds %d runtime file limit)\n", maxLocalAuthFiles)
+			}
+			return
 		}
-		return
 	}
-	rf, envKey, envVal, ok := BuildGitIdentityRuntime(gitID)
-	if !ok {
-		return
-	}
-	*files = append(*files, rf)
+	*files = append(*files, rfs...)
 	if *env == nil {
 		*env = make(map[string]string, 1)
 	}

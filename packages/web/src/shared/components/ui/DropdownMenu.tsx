@@ -58,10 +58,14 @@ export function DropdownMenu({
     <div ref={rootRef} className={`relative inline-flex ${className}`}>
       {trigger ? (
         <div
-          onClick={() => setOpen((prev) => !prev)}
+          onClick={(e) => {
+            e.stopPropagation();
+            setOpen((prev) => !prev);
+          }}
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
+              e.stopPropagation();
               setOpen((prev) => !prev);
             }
           }}
@@ -77,7 +81,11 @@ export function DropdownMenu({
       ) : (
         <button
           type="button"
-          onClick={() => setOpen((prev) => !prev)}
+          onClick={(e) => {
+            e.stopPropagation();
+            setOpen((prev) => !prev);
+          }}
+          onKeyDown={(e) => e.stopPropagation()}
           aria-haspopup="menu"
           aria-expanded={open}
           aria-label={ariaLabel}
@@ -90,6 +98,8 @@ export function DropdownMenu({
       {open && (
         <div
           role="menu"
+          onClick={(e) => e.stopPropagation()}
+          onKeyDown={(e) => e.stopPropagation()}
           className={`absolute top-full z-40 mt-1.5 min-w-[180px] rounded-lg border border-line bg-surface p-1 text-ink shadow-popover ${
             align === 'left' ? 'left-0' : 'right-0'
           }`}
@@ -103,7 +113,8 @@ export function DropdownMenu({
                 type="button"
                 role="menuitem"
                 disabled={item.disabled}
-                onClick={() => {
+                onClick={(e) => {
+                  e.stopPropagation();
                   if (item.disabled) return;
                   setOpen(false);
                   item.onSelect();

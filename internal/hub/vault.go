@@ -148,6 +148,8 @@ func (v *Vault) Decrypt(ciphertext, nonce []byte) ([]byte, error) {
 
 // EnvSecrets resolves decrypted global + project secrets for runtime injection.
 // Project-scoped secrets override global secrets with the same key.
+// File-only secrets (such as GIT_SSH_SIGNING_KEY, which is materialized as a
+// 0600 tmpfs RuntimeFile) are excluded from shell environment injection.
 func (v *Vault) EnvSecrets(ctx context.Context, projectID string) (map[string]string, error) {
 	if v == nil || v.store == nil {
 		return map[string]string{}, nil
@@ -158,6 +160,9 @@ func (v *Vault) EnvSecrets(ctx context.Context, projectID string) (map[string]st
 	}
 	env := make(map[string]string, len(secrets))
 	for _, sec := range secrets {
+		if sec.Key == GitSSHSigningKeySecret {
+			continue
+		}
 		plain, err := v.Decrypt(sec.Ciphertext, sec.Nonce)
 		if err != nil {
 			return nil, fmt.Errorf("decrypt secret %s: %w", sec.Key, err)
@@ -169,12 +174,36 @@ func (v *Vault) EnvSecrets(ctx context.Context, projectID string) (map[string]st
 
 // LookupVaultKey checks only the Vault (project scope first, then global).
 func (v *Vault) LookupVaultKey(ctx context.Context, projectID, key string) (string, bool) {
-	env, err := v.EnvSecrets(ctx, projectID)
+	if v == nil || v.store == nil || strings.TrimSpace(key) == "" {
+		return "", false
+	}
+	secrets, err := v.store.ListSecretsForEnv(ctx, projectID)
 	if err != nil {
 		return "", false
 	}
-	val, ok := env[key]
-	return val, ok && val != ""
+	var globalVal, projVal string
+	for _, sec := range secrets {
+		if sec.Key != key {
+			continue
+		}
+		plain, err := v.Decrypt(sec.Ciphertext, sec.Nonce)
+		if err != nil {
+			return "", false
+		}
+		val := SanitizeSecretValue(sec.Key, string(plain))
+		if sec.Scope == "project" {
+			projVal = val
+		} else {
+			globalVal = val
+		}
+	}
+	if projVal != "" {
+		return projVal, true
+	}
+	if globalVal != "" {
+		return globalVal, true
+	}
+	return "", false
 }
 
 // LookupKey checks Vault (project -> global) and falls back to process environment.

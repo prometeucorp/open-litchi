@@ -164,14 +164,25 @@ func (m *Module) handleRunStateRPC(ctx context.Context, params json.RawMessage) 
 	}
 
 	if p.State != "" {
+		var (
+			envBootSeq int64
+			cliAdapter string
+		)
+		if nextState != autoproto.RunStateFailed && nextState != autoproto.RunStateCancelled {
+			envBootSeq, cliAdapter = m.startingRunInit(cur.EnvironmentID, cur.ID)
+		}
 		payload, _ := json.Marshal(struct {
 			State                 autoproto.RunState `json:"state"`
 			Reason                string             `json:"reason,omitempty"`
 			PendingHumanRequestID string             `json:"pending_human_request_id,omitempty"`
+			EnvBootSeq            int64              `json:"env_boot_seq,omitempty"`
+			CLIAdapter            string             `json:"cli_adapter,omitempty"`
 		}{
 			State:                 nextState,
 			Reason:                p.Reason,
 			PendingHumanRequestID: pendingID,
+			EnvBootSeq:            envBootSeq,
+			CLIAdapter:            cliAdapter,
 		})
 		ev, err := m.store.AppendRunEvent(ctx, cur.ID, autoproto.EventStateChange, payload)
 		if err != nil {
@@ -209,6 +220,17 @@ func (m *Module) handleRunEventRPC(ctx context.Context, params json.RawMessage) 
 	ev, err := m.store.AppendRunEvent(ctx, p.RunID, p.Type, payload)
 	if err != nil {
 		return nil, fmt.Errorf("append run event: %w", err)
+	}
+	if p.Type == autoproto.EventLog {
+		if gotAdapter := detectAdapterInitFromLogPayload(payload); gotAdapter != "" {
+			envID := strings.TrimSpace(p.EnvID)
+			if envID == "" {
+				if curRun, gErr := m.store.GetRun(ctx, p.RunID); gErr == nil && curRun != nil {
+					envID = curRun.EnvironmentID
+				}
+			}
+			m.observeEnvAdapterInitLog(envID, p.RunID, gotAdapter)
+		}
 	}
 	if p.EnvID != "" {
 		m.hub.TouchEnvironmentActivity(p.EnvID)
@@ -449,27 +471,30 @@ func (m *Module) createAndStartRun(
 			return nil, http.StatusBadRequest, nil, "", err
 		}
 
-		repos := req.Repos
-		if len(repos) == 0 && strings.TrimSpace(req.RepoURL) != "" {
-			defBranch := strings.TrimSpace(req.DefaultBranch)
-			if defBranch == "" {
-				defBranch = "main"
-			}
-			repos = []l1store.EnvironmentRepo{{
-				Name:          "workspace",
-				URL:           strings.TrimSpace(req.RepoURL),
-				Branch:        "litchi/" + shortID,
-				DefaultBranch: defBranch,
-				Path:          "/workspace",
-				Primary:       true,
-			}}
-		}
 		branchOverrides := make(map[string]string, len(req.BranchOverrides)+1)
 		for k, v := range req.BranchOverrides {
 			branchOverrides[k] = v
 		}
 		if len(branchOverrides) == 0 {
 			branchOverrides["*"] = "litchi/" + shortID
+		}
+		repos := req.Repos
+		if len(repos) == 0 && strings.TrimSpace(req.RepoURL) != "" {
+			defBranch := firstNonEmpty(strings.TrimSpace(req.DefaultBranch), "main")
+			workBranch := firstNonEmpty(
+				strings.TrimSpace(branchOverrides["workspace"]),
+				strings.TrimSpace(branchOverrides["*"]),
+				strings.TrimSpace(branchOverrides[""]),
+				"litchi/"+shortID,
+			)
+			repos = []l1store.EnvironmentRepo{{
+				Name:          "workspace",
+				URL:           strings.TrimSpace(req.RepoURL),
+				Branch:        workBranch,
+				DefaultBranch: defBranch,
+				Path:          "/workspace",
+				Primary:       true,
+			}}
 		}
 
 		envName := strings.TrimSpace(req.Title)
@@ -673,31 +698,44 @@ func (m *Module) startRunAsync(run autostore.AgentRun, timeoutSec int, extraEnv 
 			runEnv[k] = v
 		}
 	}
+	m.injectRunGitIdentityEnv(ctx, firstNonEmpty(strings.TrimSpace(run.ProjectID), strings.TrimSpace(env.ProjectID)), runEnv)
 	llmCfg := m.buildLLMProxyConfig(ctx, run.ID, env.ID, env.ProjectID, run.CLIAdapter, run.BudgetUSD, runEnv, forceLLMProxy)
 
 	// 3. Dispatch node.run.start to the node's Layer 2 plugin.
+	canonicalAdapter := canonicalCLIAdapter(run.CLIAdapter)
+	bootSeq, _, _, _ := m.inspectEnvBootHistory(runExecCtx, env)
+	for attempt := 0; bootSeq == 0 && attempt < 5 && runExecCtx.Err() == nil; attempt++ {
+		time.Sleep(5 * time.Millisecond)
+		bootSeq, _, _, _ = m.inspectEnvBootHistory(runExecCtx, env)
+	}
+	m.beginEnvRunStart(env.ID, run.ID, bootSeq, canonicalAdapter)
 	startCtx, startCancel := context.WithTimeout(runExecCtx, runStartTimeout)
 	defer startCancel()
 
 	err = m.hub.NodeHub().CallNode(startCtx, env.NodeID, autoproto.RPCNodeRunStart, autoproto.RunStartParams{
 		RunID:      run.ID,
 		EnvID:      env.ID,
-		CLIAdapter: run.CLIAdapter,
+		CLIAdapter: canonicalAdapter,
 		Prompt:     run.Prompt,
 		TimeoutSec: timeoutSec,
 		Env:        runEnv,
 		LLMProxy:   llmCfg,
 	}, nil)
 	if runExecCtx.Err() != nil || m.isProvisioningRunStopped(ctrl) {
+		m.clearEnvRunStarting(env.ID, run.ID)
 		m.sendCompensatingNodeRunStop(env.NodeID, run.ID, env.ID)
 		return
 	}
 	if err != nil {
+		m.clearEnvRunStarting(env.ID, run.ID)
 		tokens := make([]string, 0, len(runEnv)+1)
 		if llmCfg != nil && llmCfg.Token != "" {
 			tokens = append(tokens, llmCfg.Token)
 		}
-		for _, v := range runEnv {
+		for k, v := range runEnv {
+			if hub.IsGitIdentityEnvKey(k) {
+				continue
+			}
 			if len(v) >= 8 {
 				tokens = append(tokens, v)
 			}
@@ -706,13 +744,26 @@ func (m *Module) startRunAsync(run autostore.AgentRun, timeoutSec int, extraEnv 
 		return
 	}
 
+	if freshBootSeq, _, _, _ := m.inspectEnvBootHistory(runExecCtx, env); freshBootSeq > 0 {
+		bootSeq = freshBootSeq
+	}
+	m.markEnvRunInitialized(env.ID, run.ID, bootSeq, canonicalAdapter)
+	m.clearEnvRunStarting(env.ID, run.ID)
+
 	// Mark run as running if the node hasn't already pushed a newer state transition.
 	bgCtx, bgCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer bgCancel()
 	if !m.isProvisioningRunStopped(ctrl) && runExecCtx.Err() == nil {
-		if cur, gErr := m.store.GetRun(bgCtx, run.ID); gErr == nil && cur.State == autoproto.RunStateProvisioning {
+		if cur, gErr := m.store.GetRun(bgCtx, run.ID); gErr == nil && cur != nil && cur.State == autoproto.RunStateProvisioning && cur.PendingHumanRequestID == "" {
 			if uErr := m.store.UpdateRunState(bgCtx, run.ID, autoproto.RunStateRunning, ""); uErr == nil {
-				statePayload, _ := json.Marshal(map[string]any{"state": autoproto.RunStateRunning})
+				payloadMap := map[string]any{
+					"state":       autoproto.RunStateRunning,
+					"cli_adapter": canonicalAdapter,
+				}
+				if bootSeq > 0 {
+					payloadMap["env_boot_seq"] = bootSeq
+				}
+				statePayload, _ := json.Marshal(payloadMap)
 				if ev, aErr := m.store.AppendRunEvent(bgCtx, run.ID, autoproto.EventStateChange, statePayload); aErr == nil {
 					m.broker.PublishEvent(run.ID, ev)
 				}
@@ -758,9 +809,10 @@ func (m *Module) startRunAsync(run autostore.AgentRun, timeoutSec int, extraEnv 
 
 		sendCtx, sendCancel := context.WithTimeout(runExecCtx, runNodeCallTimeout)
 		sendErr := m.hub.NodeHub().CallNode(sendCtx, env.NodeID, autoproto.RPCNodeRunSendMessage, autoproto.RunMessageParams{
-			RunID:   run.ID,
-			EnvID:   env.ID,
-			Message: nextMsg,
+			RunID:      run.ID,
+			EnvID:      env.ID,
+			CLIAdapter: run.CLIAdapter,
+			Message:    nextMsg,
 		}, nil)
 		sendCancel()
 		if runExecCtx.Err() != nil || m.isProvisioningRunStopped(ctrl) {
@@ -1200,7 +1252,8 @@ func (m *Module) deliverMessageToRun(ctx context.Context, runID, msg, reqID stri
 		return nil, fmt.Errorf("%w: run %s is %s", errRunTerminal, run.ID, run.State)
 	}
 
-	if reqID == "" && run.PendingHumanRequestID == "" {
+	if (run.State == autoproto.RunStateProvisioning || run.State == autoproto.RunStateQueued) &&
+		reqID == "" && run.PendingHumanRequestID == "" {
 		ev, queued, qErr := m.enqueueProvisioningFollowupIfNotStarted(ctx, run.ID, run.EnvironmentID, msg)
 		if qErr != nil {
 			return nil, qErr
@@ -1262,12 +1315,17 @@ func (m *Module) deliverMessageToRun(ctx context.Context, runID, msg, reqID stri
 		m.setPriorLease(run.ID, *capturedPrior)
 	}
 
-	// Auto-resume hibernated environment transparently when a follow-up message arrives.
-	// Because ResumeEnvironment boots a fresh VM/vmagent with empty vmrunner in-memory
-	// state, dispatch RPCNodeRunStart so cli_adapter, LLMProxy/budget cap, host Claude
-	// auth, and timeout watchdog are all re-initialized cleanly.
-	wasHibernated := env.State == l1proto.EnvStateHibernated
-	if wasHibernated {
+	if run.TakeoverActive && m.activeRunVNCConnCount(run.ID) == 0 {
+		m.clearRunTakeoverIfNoVNC(ctx, run.ID, "followup_turn", false)
+		run.TakeoverActive = false
+	}
+
+	// Auto-resume hibernated environment transparently when a follow-up message arrives,
+	// AND re-initialize Layer 2 runtime state via RPCNodeRunStart whenever the VM was
+	// already resumed at Layer 1 (e.g. opening the Run/Browser view) without an L2
+	// RPCNodeRunStart in the current VM boot cycle.
+	switch env.State {
+	case l1proto.EnvStateHibernated:
 		if _, rErr := m.hub.ResumeEnvironment(ctx, env.ID, hub.ResumeEnvironmentRequest{WaitReady: true}); rErr != nil {
 			m.releaseRunLease(ctx, run.ID, env.ID, false)
 			return nil, rErr
@@ -1277,123 +1335,121 @@ func (m *Module) deliverMessageToRun(ctx context.Context, runID, msg, reqID stri
 			m.releaseRunLease(ctx, run.ID, env.ID, false)
 			return nil, err
 		}
+		return m.reinitAndStartRunWithPrompt(ctx, env, run, msg, "resumed_from_hibernation", true)
 
-		runEnv, _ := m.hub.Vault().EnvSecrets(ctx, env.ProjectID)
-		if runEnv == nil {
-			runEnv = map[string]string{}
-		}
-		opts := m.getRunRuntimeOpts(run.ID)
-		for k, v := range opts.extraEnv {
-			if strings.TrimSpace(k) != "" {
-				runEnv[k] = v
-			}
-		}
-		llmCfg := m.buildLLMProxyConfig(ctx, run.ID, env.ID, env.ProjectID, run.CLIAdapter, run.BudgetUSD, runEnv, opts.forceLLMProxy)
-		timeoutSec := opts.timeoutSec
-		if timeoutSec <= 0 {
-			timeoutSec = m.resolveRunTimeoutSec(ctx, env)
-		}
-
-		startCtx, startCancel := context.WithTimeout(ctx, runStartTimeout)
-		defer startCancel()
-		if err := m.hub.NodeHub().CallNode(startCtx, env.NodeID, autoproto.RPCNodeRunStart, autoproto.RunStartParams{
-			RunID:      run.ID,
-			EnvID:      env.ID,
-			CLIAdapter: run.CLIAdapter,
-			Prompt:     msg,
-			TimeoutSec: timeoutSec,
-			Env:        runEnv,
-			LLMProxy:   llmCfg,
-		}, nil); err != nil {
-			tokens := make([]string, 0, len(runEnv)+1)
-			if llmCfg != nil && llmCfg.Token != "" {
-				tokens = append(tokens, llmCfg.Token)
-			}
-			for _, v := range runEnv {
-				if len(v) >= 8 {
-					tokens = append(tokens, v)
-				}
-			}
-			m.releaseRunLease(ctx, run.ID, env.ID, false)
-			return nil, errors.New(sanitize.RedactTokens(err.Error(), tokens...))
-		}
-
-		if uErr := m.store.UpdateRunState(ctx, run.ID, autoproto.RunStateRunning, ""); uErr == nil {
-			statePayload, _ := json.Marshal(map[string]any{
-				"state":  autoproto.RunStateRunning,
-				"reason": "resumed_from_hibernation",
-			})
-			if stEv, aErr := m.store.AppendRunEvent(ctx, run.ID, autoproto.EventStateChange, statePayload); aErr == nil {
-				m.broker.PublishEvent(run.ID, stEv)
-			}
-			if updated, gErr := m.store.GetRun(ctx, run.ID); gErr == nil {
-				m.broker.PublishRun(updated)
-			}
-		}
-
-		m.hub.TouchEnvironmentActivity(env.ID)
-		evPayload, _ := json.Marshal(map[string]any{"message": msg})
-		ev, err := m.store.AppendRunEvent(ctx, run.ID, autoproto.EventUserMessage, evPayload)
+	case l1proto.EnvStateCreating, l1proto.EnvStateResuming, l1proto.EnvStateHibernating:
+		env, err = m.waitForEnvironmentRunning(ctx, env.ID)
 		if err != nil {
+			m.releaseRunLease(ctx, run.ID, run.EnvironmentID, false)
 			return nil, err
 		}
-		m.broker.PublishEvent(run.ID, ev)
-		return ev, nil
+		return m.reinitAndStartRunWithPrompt(ctx, env, run, msg, "resumed_from_hibernation", true)
+
+	case l1proto.EnvStateRunning:
+		if m.needsRunStartOnRunningEnv(ctx, env, run) {
+			return m.reinitAndStartRunWithPrompt(ctx, env, run, msg, "resumed_from_hibernation", false)
+		}
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, runNodeCallTimeout)
 	defer cancel()
 
-	if reqID != "" || run.PendingHumanRequestID != "" {
-		if reqID == "" {
-			reqID = run.PendingHumanRequestID
-		}
-		if err := m.hub.NodeHub().CallNode(callCtx, env.NodeID, autoproto.RPCNodeRunHumanReply, autoproto.RunHumanReplyParams{
-			RunID:     run.ID,
-			EnvID:     env.ID,
-			RequestID: reqID,
-			Reply:     msg,
-		}, nil); err != nil {
-			return nil, err
-		}
-
-		evPayload := m.buildHumanReplyEventPayload(ctx, run.ID, reqID, msg)
-		ev, err := m.store.AppendRunEvent(ctx, run.ID, autoproto.EventHumanReply, evPayload)
-		if err != nil {
-			return nil, err
-		}
-		m.broker.PublishEvent(run.ID, ev)
-		m.hub.TouchEnvironmentActivity(env.ID)
-
-		if cur, gErr := m.store.GetRun(ctx, run.ID); gErr == nil {
-			if cur.PendingHumanRequestID == reqID || (cur.PendingHumanRequestID == "" && cur.State == autoproto.RunStateNeedsHuman) {
-				nextState := cur.State
-				if nextState == autoproto.RunStateNeedsHuman {
-					nextState = autoproto.RunStateRunning
-				}
-				if uErr := m.store.UpdateRunState(ctx, run.ID, nextState, ""); uErr == nil {
-					if updated, gErr2 := m.store.GetRun(ctx, run.ID); gErr2 == nil {
-						m.broker.PublishRun(updated)
-					}
+	// Recovery guard for Antigravity runs whose PendingHumanRequestID was previously
+	// clobbered in SQLite while an unanswered auth_login human_request remains active.
+	autoRestoredPendingReq := false
+	prevRunState := run.State
+	if isAgyCLIAdapterName(run.CLIAdapter) && reqID == "" && run.PendingHumanRequestID == "" {
+		if unansweredReqID := m.findUnansweredAuthLoginRequestID(ctx, run.ID); unansweredReqID != "" {
+			if uErr := m.store.UpdateRunState(ctx, run.ID, autoproto.RunStateNeedsHuman, unansweredReqID); uErr == nil {
+				autoRestoredPendingReq = true
+				run.State = autoproto.RunStateNeedsHuman
+				run.PendingHumanRequestID = unansweredReqID
+				if updated, gErr := m.store.GetRun(ctx, run.ID); gErr == nil {
+					m.broker.PublishRun(updated)
 				}
 			}
 		}
-		return ev, nil
 	}
 
-	if err := m.hub.NodeHub().CallNode(callCtx, env.NodeID, autoproto.RPCNodeRunSendMessage, autoproto.RunMessageParams{
-		RunID:   run.ID,
-		EnvID:   env.ID,
-		Message: msg,
-	}, nil); err != nil {
-		return nil, err
-	}
-
-	if run.State == autoproto.RunStateReadyForReview {
-		if uErr := m.store.UpdateRunState(ctx, run.ID, autoproto.RunStateRunning, ""); uErr == nil {
+	if reqID != "" || run.PendingHumanRequestID != "" {
+		targetReqID := reqID
+		if targetReqID == "" {
+			targetReqID = run.PendingHumanRequestID
+		}
+		replyErr := m.hub.NodeHub().CallNode(callCtx, env.NodeID, autoproto.RPCNodeRunHumanReply, autoproto.RunHumanReplyParams{
+			RunID:     run.ID,
+			EnvID:     env.ID,
+			RequestID: targetReqID,
+			Reply:     msg,
+		}, nil)
+		if replyErr == nil {
+			return m.finalizeHumanReply(ctx, env.ID, run.ID, targetReqID, msg)
+		}
+		if autoRestoredPendingReq && strings.Contains(strings.ToLower(replyErr.Error()), "no pending human request") {
+			_ = m.store.UpdateRunState(ctx, run.ID, prevRunState, "")
+			run.State = prevRunState
+			run.PendingHumanRequestID = ""
 			if updated, gErr := m.store.GetRun(ctx, run.ID); gErr == nil {
 				m.broker.PublishRun(updated)
 			}
+		} else {
+			return nil, replyErr
+		}
+	}
+
+	stateSeqBefore := m.latestRunStateEventSeq(ctx, run.ID)
+	if err := m.hub.NodeHub().CallNode(callCtx, env.NodeID, autoproto.RPCNodeRunSendMessage, autoproto.RunMessageParams{
+		RunID:      run.ID,
+		EnvID:      env.ID,
+		CLIAdapter: run.CLIAdapter,
+		Message:    msg,
+	}, nil); err != nil {
+		if isAgyLoginInProgressErr(err) {
+			if !isAgyCLIAdapterName(run.CLIAdapter) {
+				// Self-healing fallback for non-Antigravity runs on v0.4.3+ nodes where
+				// an uninitialized post-resume VM fell back to blueprint default_cli=antigravity:
+				// RPCNodeRunStart cancels the stray agy login, restores ClaudeAuth/LLMProxy/Env,
+				// and runs the configured CLIAdapter with Prompt=msg.
+				return m.reinitAndStartRunWithPrompt(ctx, env, run, msg, "reinitialized_cli_adapter", false)
+			}
+			// Antigravity run with missing PendingHumanRequestID in SQLite: restore
+			// needs_human + latest auth_login request ID so <AuthLoginCard> surfaces cleanly.
+			restoredReqID := m.findLatestAuthLoginRequestID(ctx, run.ID)
+			if uErr := m.store.UpdateRunState(ctx, run.ID, autoproto.RunStateNeedsHuman, restoredReqID); uErr == nil {
+				if updated, gErr := m.store.GetRun(ctx, run.ID); gErr == nil {
+					m.broker.PublishRun(updated)
+				}
+			}
+			if isAuthLoginControlReply(msg) {
+				replyCtx, replyCancel := context.WithTimeout(ctx, runNodeCallTimeout)
+				defer replyCancel()
+				if rErr := m.hub.NodeHub().CallNode(replyCtx, env.NodeID, autoproto.RPCNodeRunHumanReply, autoproto.RunHumanReplyParams{
+					RunID:     run.ID,
+					EnvID:     env.ID,
+					RequestID: restoredReqID,
+					Reply:     msg,
+				}, nil); rErr == nil {
+					return m.finalizeHumanReply(ctx, env.ID, run.ID, restoredReqID, msg)
+				}
+			}
+		}
+		return nil, err
+	}
+
+	stateSeqAfter := m.latestRunStateEventSeq(ctx, run.ID)
+	if cur, gErr := m.store.GetRun(ctx, run.ID); gErr == nil && cur != nil {
+		if stateSeqAfter == stateSeqBefore &&
+			cur.PendingHumanRequestID == "" &&
+			cur.State != autoproto.RunStateNeedsHuman &&
+			!cur.State.IsTerminal() &&
+			cur.State != autoproto.RunStateRunning {
+			if uErr := m.store.UpdateRunState(ctx, run.ID, autoproto.RunStateRunning, ""); uErr == nil {
+				if updated, gErr2 := m.store.GetRun(ctx, run.ID); gErr2 == nil {
+					m.broker.PublishRun(updated)
+				}
+			}
+		} else if stateSeqAfter > stateSeqBefore || cur.State != run.State || cur.PendingHumanRequestID != run.PendingHumanRequestID {
+			m.broker.PublishRun(cur)
 		}
 	}
 
@@ -1405,6 +1461,826 @@ func (m *Module) deliverMessageToRun(ctx context.Context, runID, msg, reqID stri
 	}
 	m.broker.PublishEvent(run.ID, ev)
 	return ev, nil
+}
+
+func (m *Module) finalizeHumanReply(ctx context.Context, envID, runID, reqID, msg string) (*autostore.RunEvent, error) {
+	evPayload := m.buildHumanReplyEventPayload(ctx, runID, reqID, msg)
+	ev, err := m.store.AppendRunEvent(ctx, runID, autoproto.EventHumanReply, evPayload)
+	if err != nil {
+		return nil, err
+	}
+	m.broker.PublishEvent(runID, ev)
+	m.hub.TouchEnvironmentActivity(envID)
+
+	if cur, gErr := m.store.GetRun(ctx, runID); gErr == nil && cur != nil {
+		if (reqID != "" && cur.PendingHumanRequestID == reqID) || (cur.PendingHumanRequestID == "" && cur.State == autoproto.RunStateNeedsHuman) {
+			nextState := cur.State
+			if nextState == autoproto.RunStateNeedsHuman {
+				nextState = autoproto.RunStateRunning
+			}
+			if uErr := m.store.UpdateRunState(ctx, runID, nextState, ""); uErr == nil {
+				if updated, gErr2 := m.store.GetRun(ctx, runID); gErr2 == nil {
+					m.broker.PublishRun(updated)
+				}
+			}
+		} else {
+			m.broker.PublishRun(cur)
+		}
+	}
+	return ev, nil
+}
+
+func (m *Module) reinitAndStartRunWithPrompt(
+	ctx context.Context,
+	env *l1store.Environment,
+	run *autostore.AgentRun,
+	msg string,
+	stateReason string,
+	releaseLeaseOnErr bool,
+) (*autostore.RunEvent, error) {
+	if run != nil && run.TakeoverActive && m.activeRunVNCConnCount(run.ID) == 0 {
+		m.clearRunTakeoverIfNoVNC(ctx, run.ID, "followup_turn", false)
+		run.TakeoverActive = false
+	}
+	canonicalAdapter := canonicalCLIAdapter(run.CLIAdapter)
+	runEnv, _ := m.hub.Vault().EnvSecrets(ctx, env.ProjectID)
+	if runEnv == nil {
+		runEnv = map[string]string{}
+	}
+	opts := m.getRunRuntimeOpts(run.ID)
+	for k, v := range opts.extraEnv {
+		if strings.TrimSpace(k) != "" {
+			runEnv[k] = v
+		}
+	}
+	m.injectRunGitIdentityEnv(ctx, firstNonEmpty(strings.TrimSpace(run.ProjectID), strings.TrimSpace(env.ProjectID)), runEnv)
+	llmCfg := m.buildLLMProxyConfig(ctx, run.ID, env.ID, env.ProjectID, canonicalAdapter, run.BudgetUSD, runEnv, opts.forceLLMProxy)
+	timeoutSec := opts.timeoutSec
+	if timeoutSec <= 0 {
+		timeoutSec = m.resolveRunTimeoutSec(ctx, env)
+	}
+
+	existingEvents, _ := m.store.ListRunEvents(ctx, run.ID, 0)
+	startPrompt := buildResumedRunPrompt(run, existingEvents, msg)
+
+	stateSeqBefore := m.latestRunStateEventSeq(ctx, run.ID)
+	bootSeq, _, _, _ := m.inspectEnvBootHistory(ctx, env)
+	m.beginEnvRunStart(env.ID, run.ID, bootSeq, canonicalAdapter)
+
+	startCtx, startCancel := context.WithTimeout(ctx, runStartTimeout)
+	defer startCancel()
+	callErr := m.hub.NodeHub().CallNode(startCtx, env.NodeID, autoproto.RPCNodeRunStart, autoproto.RunStartParams{
+		RunID:      run.ID,
+		EnvID:      env.ID,
+		CLIAdapter: canonicalAdapter,
+		Prompt:     startPrompt,
+		TimeoutSec: timeoutSec,
+		Env:        runEnv,
+		LLMProxy:   llmCfg,
+	}, nil)
+	m.clearEnvRunStarting(env.ID, run.ID)
+	if callErr != nil {
+		tokens := make([]string, 0, len(runEnv)+1)
+		if llmCfg != nil && llmCfg.Token != "" {
+			tokens = append(tokens, llmCfg.Token)
+		}
+		for k, v := range runEnv {
+			if hub.IsGitIdentityEnvKey(k) {
+				continue
+			}
+			if len(v) >= 8 {
+				tokens = append(tokens, v)
+			}
+		}
+		if releaseLeaseOnErr {
+			m.releaseRunLease(ctx, run.ID, env.ID, false)
+		}
+		return nil, errors.New(sanitize.RedactTokens(callErr.Error(), tokens...))
+	}
+
+	if freshBootSeq, _, _, _ := m.inspectEnvBootHistory(ctx, env); freshBootSeq > 0 {
+		bootSeq = freshBootSeq
+	}
+	m.markEnvRunInitialized(env.ID, run.ID, bootSeq, canonicalAdapter)
+
+	stateSeqAfter := m.latestRunStateEventSeq(ctx, run.ID)
+	if cur, gErr := m.store.GetRun(ctx, run.ID); gErr == nil && cur != nil {
+		if stateSeqAfter == stateSeqBefore &&
+			cur.PendingHumanRequestID == "" &&
+			cur.State != autoproto.RunStateNeedsHuman &&
+			!cur.State.IsTerminal() &&
+			cur.State != autoproto.RunStateRunning {
+			if uErr := m.store.UpdateRunState(ctx, run.ID, autoproto.RunStateRunning, ""); uErr == nil {
+				payloadMap := map[string]any{
+					"state":       autoproto.RunStateRunning,
+					"reason":      stateReason,
+					"cli_adapter": canonicalAdapter,
+				}
+				if bootSeq > 0 {
+					payloadMap["env_boot_seq"] = bootSeq
+				}
+				statePayload, _ := json.Marshal(payloadMap)
+				if stEv, aErr := m.store.AppendRunEvent(ctx, run.ID, autoproto.EventStateChange, statePayload); aErr == nil {
+					m.broker.PublishEvent(run.ID, stEv)
+				}
+				if updated, gErr2 := m.store.GetRun(ctx, run.ID); gErr2 == nil {
+					m.broker.PublishRun(updated)
+				}
+			}
+		} else {
+			m.broker.PublishRun(cur)
+			if stateSeqAfter == stateSeqBefore && cur.State == autoproto.RunStateRunning && cur.PendingHumanRequestID == "" {
+				payloadMap := map[string]any{
+					"state":       autoproto.RunStateRunning,
+					"reason":      stateReason,
+					"cli_adapter": canonicalAdapter,
+				}
+				if bootSeq > 0 {
+					payloadMap["env_boot_seq"] = bootSeq
+				}
+				statePayload, _ := json.Marshal(payloadMap)
+				if stEv, aErr := m.store.AppendRunEvent(ctx, run.ID, autoproto.EventStateChange, statePayload); aErr == nil {
+					m.broker.PublishEvent(run.ID, stEv)
+				}
+			}
+		}
+	}
+
+	m.hub.TouchEnvironmentActivity(env.ID)
+	userPayload := map[string]any{
+		"message":     msg,
+		"cli_adapter": canonicalAdapter,
+	}
+	if bootSeq > 0 {
+		userPayload["env_boot_seq"] = bootSeq
+	}
+	evPayload, _ := json.Marshal(userPayload)
+	ev, err := m.store.AppendRunEvent(ctx, run.ID, autoproto.EventUserMessage, evPayload)
+	if err != nil {
+		return nil, err
+	}
+	m.broker.PublishEvent(run.ID, ev)
+	return ev, nil
+}
+
+const (
+	maxResumedPromptTotalRunes      = 16000
+	maxResumedGoalRunes             = 3000
+	defaultResumedConversationRunes = 11000
+	minResumedConversationRunes     = 2500
+	maxResumedTurnEntryRunes        = 2800
+	maxResumedToolBurstRunes        = 500
+)
+
+func truncatePromptRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	const suffix = " … [truncated]"
+	suffixLen := utf8.RuneCountInString(suffix)
+	runes := []rune(s)
+	if maxRunes <= suffixLen {
+		return string(runes[:maxRunes])
+	}
+	return strings.TrimRight(string(runes[:maxRunes-suffixLen]), " \t") + suffix
+}
+
+func summarizeToolCallForContinuity(raw json.RawMessage) string {
+	var p struct {
+		Name  string          `json:"name"`
+		Input json.RawMessage `json:"input"`
+	}
+	if json.Unmarshal(raw, &p) != nil {
+		return ""
+	}
+	name := strings.TrimSpace(p.Name)
+	if name == "" {
+		return ""
+	}
+	var inMap map[string]any
+	if len(p.Input) > 0 && json.Unmarshal(p.Input, &inMap) == nil {
+		for _, key := range []string{"command", "cmd", "file_path", "path", "Path", "TargetFile", "url", "query"} {
+			if v, ok := inMap[key].(string); ok && strings.TrimSpace(v) != "" {
+				clean := strings.Join(strings.Fields(v), " ")
+				return fmt.Sprintf("%s(%s)", name, truncatePromptRunes(clean, 140))
+			}
+		}
+	}
+	return truncatePromptRunes(name, 80)
+}
+
+// buildResumedRunPrompt constructs a clean, token-bounded (~16,000 chars max)
+// Session Continuity Prompt whenever RPCNodeRunStart re-initializes an existing
+// AgentRun after VM hibernate/resume or CLI adapter re-init.
+func buildResumedRunPrompt(run *autostore.AgentRun, events []autostore.RunEvent, msg string) string {
+	hasPriorTurns := false
+	for _, ev := range events {
+		switch ev.Type {
+		case autoproto.EventAssistantMessage, autoproto.EventUserMessage, autoproto.EventToolCall:
+			hasPriorTurns = true
+		}
+		if hasPriorTurns {
+			break
+		}
+	}
+
+	origTitle := ""
+	origPrompt := ""
+	if run != nil {
+		origTitle = strings.TrimSpace(run.Title)
+		origPrompt = strings.TrimSpace(run.Prompt)
+	}
+	trimmedMsg := strings.TrimSpace(msg)
+
+	if !hasPriorTurns {
+		if origPrompt != "" && origPrompt != trimmedMsg {
+			if trimmedMsg == "" {
+				return origPrompt
+			}
+			return origPrompt + "\n\nFollow-up instruction from user:\n" + msg
+		}
+		return msg
+	}
+
+	var entries []string
+	var pendingTools []string
+	flushPendingTools := func() {
+		if len(pendingTools) == 0 {
+			return
+		}
+		total := len(pendingTools)
+		show := pendingTools
+		prefix := ""
+		if total > 5 {
+			show = pendingTools[total-5:]
+			prefix = fmt.Sprintf("(%d earlier tool calls) -> ", total-5)
+		}
+		joined := prefix + strings.Join(show, "; ")
+		entries = append(entries, "[Actions]: "+truncatePromptRunes(joined, maxResumedToolBurstRunes))
+		pendingTools = nil
+	}
+
+	for _, ev := range events {
+		switch ev.Type {
+		case autoproto.EventToolCall:
+			if summary := summarizeToolCallForContinuity(ev.Payload); summary != "" {
+				pendingTools = append(pendingTools, summary)
+			}
+		case autoproto.EventUserMessage:
+			var p struct {
+				Message string `json:"message"`
+			}
+			if json.Unmarshal(ev.Payload, &p) == nil && strings.TrimSpace(p.Message) != "" {
+				flushPendingTools()
+				entries = append(entries, "[User]: "+truncatePromptRunes(strings.TrimSpace(p.Message), maxResumedTurnEntryRunes))
+			}
+		case autoproto.EventAssistantMessage:
+			var p struct {
+				Text    string `json:"text"`
+				Message string `json:"message"`
+			}
+			if json.Unmarshal(ev.Payload, &p) == nil {
+				text := strings.TrimSpace(p.Text)
+				if text == "" {
+					text = strings.TrimSpace(p.Message)
+				}
+				if text != "" {
+					flushPendingTools()
+					entries = append(entries, "[Assistant]: "+truncatePromptRunes(text, maxResumedTurnEntryRunes))
+				}
+			}
+		case autoproto.EventProgress:
+			if isAuthProgressEvent(ev.Payload) {
+				continue
+			}
+			var p struct {
+				Phase   string `json:"phase"`
+				Summary string `json:"summary"`
+			}
+			if json.Unmarshal(ev.Payload, &p) == nil && strings.TrimSpace(p.Summary) != "" {
+				flushPendingTools()
+				phase := strings.TrimSpace(p.Phase)
+				if phase != "" {
+					entries = append(entries, fmt.Sprintf("[Progress (%s)]: %s", phase, truncatePromptRunes(strings.TrimSpace(p.Summary), 400)))
+				} else {
+					entries = append(entries, "[Progress]: "+truncatePromptRunes(strings.TrimSpace(p.Summary), 400))
+				}
+			}
+		case autoproto.EventHumanRequest:
+			var p struct {
+				Kind     string `json:"kind"`
+				Question string `json:"question"`
+			}
+			if json.Unmarshal(ev.Payload, &p) == nil && p.Kind != "auth_login" && strings.TrimSpace(p.Question) != "" {
+				flushPendingTools()
+				entries = append(entries, "[Agent Question]: "+truncatePromptRunes(strings.TrimSpace(p.Question), 600))
+			}
+		case autoproto.EventHumanReply:
+			var p struct {
+				Kind     string `json:"kind"`
+				Redacted bool   `json:"redacted"`
+				Reply    string `json:"reply"`
+				Message  string `json:"message"`
+			}
+			if json.Unmarshal(ev.Payload, &p) == nil && !p.Redacted && p.Kind != "auth_login" {
+				rep := strings.TrimSpace(p.Reply)
+				if rep == "" {
+					rep = strings.TrimSpace(p.Message)
+				}
+				if rep != "" && !strings.Contains(strings.ToLower(rep), "(redacted)") {
+					flushPendingTools()
+					entries = append(entries, "[User Reply]: "+truncatePromptRunes(rep, 1500))
+				}
+			}
+		}
+	}
+	flushPendingTools()
+
+	header := "[OPEN LITCHI SESSION CONTINUITY — RESUMED AGENT RUN]\n" +
+		"You are resuming an ongoing Open Litchi Agent Run in the same /workspace directory after a VM resume or CLI session restart.\n" +
+		"The filesystem state, branches, and git commits from earlier turns are already present in /workspace (run `git status` / `git log -n 5` if helpful to verify current workspace state).\n" +
+		"Use the original run goal and prior conversation transcript below for continuity, and respond directly to the Current User Message at the end without redoing already-completed work."
+
+	var goalBuilder strings.Builder
+	goalBuilder.WriteString("## Original Run Goal\n")
+	if origTitle != "" {
+		goalBuilder.WriteString("Title: ")
+		goalBuilder.WriteString(truncatePromptRunes(origTitle, 240))
+		goalBuilder.WriteString("\n")
+	}
+	if origPrompt != "" {
+		goalBuilder.WriteString(truncatePromptRunes(origPrompt, maxResumedGoalRunes))
+	} else {
+		goalBuilder.WriteString("(none)")
+	}
+	goalSection := goalBuilder.String()
+
+	currentSectionHeader := "## Current User Message (respond to this now)\n"
+	msgRunes := utf8.RuneCountInString(msg)
+	fixedOverhead := utf8.RuneCountInString(header) + utf8.RuneCountInString(goalSection) + utf8.RuneCountInString(currentSectionHeader) + 64
+
+	convBudget := defaultResumedConversationRunes
+	if avail := maxResumedPromptTotalRunes - fixedOverhead - msgRunes; avail < convBudget {
+		convBudget = avail
+	}
+	if convBudget < minResumedConversationRunes {
+		convBudget = minResumedConversationRunes
+	}
+
+	transcript := formatBoundedTranscriptEntries(entries, convBudget)
+	var out strings.Builder
+	out.WriteString(header)
+	out.WriteString("\n\n")
+	out.WriteString(goalSection)
+	if transcript != "" {
+		out.WriteString("\n\n## Prior Conversation & Key Actions\n")
+		out.WriteString(transcript)
+	}
+	out.WriteString("\n\n")
+	out.WriteString(currentSectionHeader)
+	maxMsgBudget := maxResumedPromptTotalRunes - utf8.RuneCountInString(out.String())
+	if maxMsgBudget < 1000 {
+		maxMsgBudget = 1000
+	}
+	out.WriteString(truncatePromptRunes(msg, maxMsgBudget))
+	return out.String()
+}
+
+func formatBoundedTranscriptEntries(entries []string, maxRunes int) string {
+	if len(entries) == 0 || maxRunes <= 0 {
+		return ""
+	}
+	totalRunes := 0
+	for i, e := range entries {
+		if i > 0 {
+			totalRunes += 2
+		}
+		totalRunes += utf8.RuneCountInString(e)
+	}
+	if totalRunes <= maxRunes {
+		return strings.Join(entries, "\n\n")
+	}
+
+	const marker = "[... earlier middle turns trimmed for context window ...]"
+	markerRunes := utf8.RuneCountInString(marker) + 4
+
+	// Always prioritize preserving the most recent user/assistant exchanges (~88% of budget),
+	// while keeping the earliest entry (~12% of budget) when space permits so oldest middle is trimmed.
+	tailBudget := maxRunes - markerRunes
+	headBudget := 0
+	if tailBudget > 1600 {
+		headBudget = tailBudget / 8
+		if headBudget > 1200 {
+			headBudget = 1200
+		}
+		tailBudget -= headBudget
+	}
+
+	var tail []string
+	usedTail := 0
+	lastTailIdx := len(entries)
+	for i := len(entries) - 1; i >= 0; i-- {
+		cost := utf8.RuneCountInString(entries[i])
+		if len(tail) > 0 {
+			cost += 2
+		}
+		if usedTail+cost > tailBudget {
+			if len(tail) == 0 {
+				tail = append(tail, truncatePromptRunes(entries[i], tailBudget))
+				lastTailIdx = i
+			}
+			break
+		}
+		tail = append(tail, entries[i])
+		usedTail += cost
+		lastTailIdx = i
+	}
+	for l, r := 0, len(tail)-1; l < r; l, r = l+1, r-1 {
+		tail[l], tail[r] = tail[r], tail[l]
+	}
+
+	var head []string
+	usedHead := 0
+	for i := 0; i < lastTailIdx && headBudget > 0; i++ {
+		cost := utf8.RuneCountInString(entries[i])
+		if len(head) > 0 {
+			cost += 2
+		}
+		if usedHead+cost > headBudget {
+			break
+		}
+		head = append(head, entries[i])
+		usedHead += cost
+	}
+
+	var parts []string
+	if len(head) > 0 {
+		parts = append(parts, head...)
+	}
+	if len(head)+len(tail) < len(entries) {
+		parts = append(parts, fmt.Sprintf("[... %d earlier turn items omitted for brevity ...]", len(entries)-len(head)-len(tail)))
+	}
+	parts = append(parts, tail...)
+	return strings.Join(parts, "\n\n")
+}
+
+func isAgyCLIAdapterName(adapter string) bool {
+	switch strings.ToLower(strings.TrimSpace(adapter)) {
+	case "antigravity", "agy":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAgyLoginInProgressErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "google antigravity login is in progress")
+}
+
+func isAuthLoginControlReply(msg string) bool {
+	trimmed := strings.TrimSpace(msg)
+	lower := strings.ToLower(trimmed)
+	switch lower {
+	case "retry", "new link", "generate new link", "novo link", "gerar novo link", "cancel", "cancelar":
+		return true
+	}
+	if strings.HasPrefix(lower, "http://localhost") || strings.HasPrefix(lower, "https://localhost") || strings.HasPrefix(lower, "http://127.0.0.1") {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "4/") && !strings.ContainsAny(trimmed, " \t\r\n") {
+		return true
+	}
+	return false
+}
+
+func (m *Module) inspectEnvBootHistory(ctx context.Context, env *l1store.Environment) (latestRunningSeq int64, latestRunningAt time.Time, latestRunningReason string, sawHibernated bool) {
+	if env == nil || m == nil || m.hub == nil {
+		return 0, time.Time{}, "", false
+	}
+	events, err := m.hub.Store().ListEnvironmentEvents(ctx, env.ID, 0)
+	if err != nil {
+		return 0, time.Time{}, "", false
+	}
+	for _, ev := range events {
+		if ev.Type != l1proto.EnvEventStateChange {
+			continue
+		}
+		var payload struct {
+			State  l1proto.EnvState `json:"state"`
+			Reason string           `json:"reason"`
+		}
+		if json.Unmarshal(ev.Payload, &payload) != nil {
+			continue
+		}
+		switch payload.State {
+		case l1proto.EnvStateHibernating, l1proto.EnvStateHibernated, l1proto.EnvStateResuming:
+			sawHibernated = true
+		case l1proto.EnvStateRunning:
+			latestRunningSeq = ev.Seq
+			latestRunningAt = ev.CreatedAt.UTC()
+			latestRunningReason = strings.TrimSpace(payload.Reason)
+		}
+	}
+	return latestRunningSeq, latestRunningAt, latestRunningReason, sawHibernated
+}
+
+func detectAdapterInitFromLogPayload(raw json.RawMessage) string {
+	var p struct {
+		Subtype        string `json:"subtype"`
+		CLIAdapter     string `json:"cli_adapter"`
+		ConversationID string `json:"conversation_id"`
+		ThreadID       string `json:"thread_id"`
+		SessionIDCamel string `json:"sessionID"`
+		SessionIDSnake string `json:"session_id"`
+	}
+	if json.Unmarshal(raw, &p) != nil {
+		return ""
+	}
+	if strings.TrimSpace(p.CLIAdapter) != "" {
+		return canonicalCLIAdapter(p.CLIAdapter)
+	}
+	if strings.TrimSpace(p.ConversationID) != "" {
+		return "antigravity"
+	}
+	if strings.TrimSpace(p.ThreadID) != "" {
+		return "codex"
+	}
+	if strings.TrimSpace(p.SessionIDCamel) != "" {
+		return "opencode"
+	}
+	if strings.TrimSpace(p.Subtype) == "init" && strings.TrimSpace(p.SessionIDSnake) != "" {
+		return "claude-code"
+	}
+	return ""
+}
+
+func isAuthProgressEvent(raw json.RawMessage) bool {
+	var p struct {
+		Phase   string `json:"phase"`
+		Summary string `json:"summary"`
+	}
+	if json.Unmarshal(raw, &p) != nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(p.Phase), "auth") {
+		return true
+	}
+	lower := strings.ToLower(p.Summary)
+	return strings.Contains(lower, "sign-in link expired") ||
+		strings.Contains(lower, "antigravity sign-in") ||
+		strings.Contains(lower, "authentication expired")
+}
+
+func isAuthOrExpiredStateReason(reason string) bool {
+	lower := strings.ToLower(strings.TrimSpace(reason))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "sign-in") ||
+		strings.Contains(lower, "signin") ||
+		strings.Contains(lower, "auth") ||
+		strings.Contains(lower, "oauth") ||
+		strings.Contains(lower, "login") ||
+		strings.Contains(lower, "expired")
+}
+
+func (m *Module) needsRunStartOnRunningEnv(ctx context.Context, env *l1store.Environment, run *autostore.AgentRun) bool {
+	if env == nil || run == nil {
+		return false
+	}
+	wantAdapter := canonicalCLIAdapter(run.CLIAdapter)
+	curBootSeq, bootAt, bootReason, sawHibernated := m.inspectEnvBootHistory(ctx, env)
+
+	events, err := m.store.ListRunEvents(ctx, run.ID, 0)
+	if err != nil {
+		if m.isEnvRunInitialized(env.ID, run.ID, curBootSeq, wantAdapter) {
+			return false
+		}
+		return m.isEnvFlaggedForReinit(env.ID)
+	}
+
+	var (
+		lastRunExecAt         time.Time
+		lastCheckpointBootSeq int64
+		lastCheckpointAdapter string
+		lastCheckpointSeq     int64
+		hasMatchingCheckpoint bool
+		latestBootInitAdapter string
+		latestBootInitSeq     int64
+	)
+	for _, ev := range events {
+		evAt := ev.CreatedAt.UTC()
+		switch ev.Type {
+		case autoproto.EventLog:
+			if bootAt.IsZero() || !evAt.Before(bootAt) {
+				if gotAdapter := detectAdapterInitFromLogPayload(ev.Payload); gotAdapter != "" {
+					latestBootInitAdapter = gotAdapter
+					latestBootInitSeq = ev.Seq
+					if gotAdapter == wantAdapter {
+						lastRunExecAt = evAt
+					}
+				}
+			}
+		case autoproto.EventAssistantMessage,
+			autoproto.EventToolCall,
+			autoproto.EventToolResult,
+			autoproto.EventPlan:
+			lastRunExecAt = evAt
+		case autoproto.EventProgress:
+			if !isAuthProgressEvent(ev.Payload) {
+				lastRunExecAt = evAt
+			}
+		case autoproto.EventUserMessage:
+			var payload struct {
+				EnvBootSeq int64  `json:"env_boot_seq"`
+				CLIAdapter string `json:"cli_adapter"`
+			}
+			if json.Unmarshal(ev.Payload, &payload) == nil && payload.EnvBootSeq > 0 {
+				lastCheckpointBootSeq = payload.EnvBootSeq
+				if strings.TrimSpace(payload.CLIAdapter) != "" {
+					lastCheckpointAdapter = canonicalCLIAdapter(payload.CLIAdapter)
+				} else {
+					lastCheckpointAdapter = ""
+				}
+				lastCheckpointSeq = ev.Seq
+				if curBootSeq > 0 && payload.EnvBootSeq == curBootSeq &&
+					(lastCheckpointAdapter == "" || lastCheckpointAdapter == wantAdapter) {
+					hasMatchingCheckpoint = true
+				}
+			}
+		case autoproto.EventStateChange:
+			var payload struct {
+				State      autoproto.RunState `json:"state"`
+				Reason     string             `json:"reason"`
+				EnvBootSeq int64              `json:"env_boot_seq"`
+				CLIAdapter string             `json:"cli_adapter"`
+			}
+			if json.Unmarshal(ev.Payload, &payload) == nil {
+				if payload.EnvBootSeq > 0 && payload.State != autoproto.RunStateFailed && payload.State != autoproto.RunStateCancelled {
+					lastCheckpointBootSeq = payload.EnvBootSeq
+					if strings.TrimSpace(payload.CLIAdapter) != "" {
+						lastCheckpointAdapter = canonicalCLIAdapter(payload.CLIAdapter)
+					} else {
+						lastCheckpointAdapter = ""
+					}
+					lastCheckpointSeq = ev.Seq
+					if curBootSeq > 0 && payload.EnvBootSeq == curBootSeq &&
+						(lastCheckpointAdapter == "" || lastCheckpointAdapter == wantAdapter) {
+						hasMatchingCheckpoint = true
+					}
+				}
+				if !isAuthOrExpiredStateReason(payload.Reason) {
+					switch payload.State {
+					case autoproto.RunStateRunning, autoproto.RunStateVerifying, autoproto.RunStateReadyForReview:
+						lastRunExecAt = evAt
+					}
+				}
+			}
+		}
+	}
+
+	// If the latest adapter init log in the current boot (>= bootAt) came from a
+	// different adapter than canonicalCLIAdapter(run.CLIAdapter), and has not been
+	// superseded by a newer explicit checkpoint for wantAdapter in curBootSeq,
+	// we MUST dispatch RPCNodeRunStart to heal the adapter mismatch!
+	if latestBootInitAdapter != "" && latestBootInitAdapter != wantAdapter {
+		supersededByExplicitReinit := lastCheckpointSeq > latestBootInitSeq &&
+			(curBootSeq == 0 || lastCheckpointBootSeq == curBootSeq) &&
+			lastCheckpointAdapter == wantAdapter
+		if !supersededByExplicitReinit {
+			return true
+		}
+	}
+
+	if m.isEnvRunInitialized(env.ID, run.ID, curBootSeq, wantAdapter) {
+		return false
+	}
+	if m.isEnvFlaggedForReinit(env.ID) {
+		return true
+	}
+
+	if curBootSeq > 0 {
+		checkpointMatchesNow := lastCheckpointBootSeq == curBootSeq &&
+			(lastCheckpointAdapter == "" || lastCheckpointAdapter == wantAdapter) &&
+			hasMatchingCheckpoint
+		initLogMatchesNow := latestBootInitAdapter == wantAdapter
+		if !checkpointMatchesNow && !initLogMatchesNow {
+			return true
+		}
+		return false
+	}
+
+	if !bootAt.IsZero() {
+		if lastRunExecAt.IsZero() {
+			if strings.EqualFold(bootReason, "resumed") || sawHibernated {
+				return true
+			}
+			if !run.CreatedAt.IsZero() && bootAt.After(run.CreatedAt.UTC()) {
+				return true
+			}
+			return false
+		}
+		if bootAt.After(lastRunExecAt) {
+			return true
+		}
+		if (strings.EqualFold(bootReason, "resumed") || sawHibernated) && !lastRunExecAt.After(bootAt) && lastCheckpointBootSeq == 0 {
+			return true
+		}
+		return false
+	}
+	if env.StartedAt != nil && !lastRunExecAt.IsZero() && env.StartedAt.UTC().After(lastRunExecAt) {
+		return true
+	}
+	return false
+}
+
+func (m *Module) latestRunStateEventSeq(ctx context.Context, runID string) int64 {
+	events, err := m.store.ListRunEvents(ctx, runID, 0)
+	if err != nil {
+		return 0
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Type == autoproto.EventStateChange {
+			return events[i].Seq
+		}
+	}
+	return 0
+}
+
+func (m *Module) findLatestAuthLoginRequestID(ctx context.Context, runID string) string {
+	events, err := m.store.ListRunEvents(ctx, runID, 0)
+	if err != nil {
+		return ""
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		ev := events[i]
+		if ev.Type != autoproto.EventHumanRequest {
+			continue
+		}
+		var payload struct {
+			RequestID string `json:"request_id"`
+			Kind      string `json:"kind"`
+		}
+		if json.Unmarshal(ev.Payload, &payload) == nil && payload.Kind == "auth_login" && strings.TrimSpace(payload.RequestID) != "" {
+			return strings.TrimSpace(payload.RequestID)
+		}
+	}
+	return ""
+}
+
+func (m *Module) findUnansweredAuthLoginRequestID(ctx context.Context, runID string) string {
+	events, err := m.store.ListRunEvents(ctx, runID, 0)
+	if err != nil || len(events) == 0 {
+		return ""
+	}
+	for i := len(events) - 1; i >= 0; i-- {
+		ev := events[i]
+		switch ev.Type {
+		case autoproto.EventHumanRequest:
+			var payload struct {
+				RequestID string `json:"request_id"`
+				Kind      string `json:"kind"`
+			}
+			if json.Unmarshal(ev.Payload, &payload) == nil && payload.Kind == "auth_login" && strings.TrimSpace(payload.RequestID) != "" {
+				return strings.TrimSpace(payload.RequestID)
+			}
+			return ""
+		case autoproto.EventHumanReply,
+			autoproto.EventAssistantMessage,
+			autoproto.EventToolCall,
+			autoproto.EventToolResult,
+			autoproto.EventPlan,
+			autoproto.EventProgress:
+			return ""
+		case autoproto.EventStateChange:
+			var payload struct {
+				State  autoproto.RunState `json:"state"`
+				Reason string             `json:"reason"`
+			}
+			if json.Unmarshal(ev.Payload, &payload) == nil {
+				switch payload.State {
+				case autoproto.RunStateReadyForReview,
+					autoproto.RunStateCompleted,
+					autoproto.RunStateFailed,
+					autoproto.RunStateCancelled,
+					autoproto.RunStateVerifying:
+					return ""
+				case autoproto.RunStateRunning:
+					switch strings.TrimSpace(payload.Reason) {
+					case "human replied", "agent starting", "processing follow-up message":
+						return ""
+					}
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func (m *Module) isAuthLoginHumanRequest(ctx context.Context, runID, reqID string) bool {
@@ -1908,6 +2784,19 @@ func (m *Module) handleRunVNCWS(w http.ResponseWriter, r *http.Request) {
 	}
 	ws.SetReadLimit(16 << 20)
 
+	m.acquireRunVNCConn(run.ID)
+	defer func() {
+		if m.releaseRunVNCConn(run.ID) == 0 {
+			baseCtx := m.hub.Context()
+			if baseCtx == nil || baseCtx.Err() != nil {
+				baseCtx = context.Background()
+			}
+			cleanupCtx, cleanupCancel := context.WithTimeout(baseCtx, 5*time.Second)
+			defer cleanupCancel()
+			m.clearRunTakeoverIfNoVNC(cleanupCtx, run.ID, "vnc_disconnected", true)
+		}
+	}()
+
 	ctx, cancel := context.WithCancel(m.hub.Context())
 	defer cancel()
 
@@ -1915,6 +2804,90 @@ func (m *Module) handleRunVNCWS(w http.ResponseWriter, r *http.Request) {
 	defer wsConn.Close()
 
 	spliceBidirectional(ctx, cancel, wsConn, stream)
+}
+
+func (m *Module) acquireRunVNCConn(runID string) int {
+	runID = strings.TrimSpace(runID)
+	if m == nil || runID == "" {
+		return 0
+	}
+	m.vncMu.Lock()
+	defer m.vncMu.Unlock()
+	m.activeVNCConns[runID]++
+	return m.activeVNCConns[runID]
+}
+
+func (m *Module) releaseRunVNCConn(runID string) int {
+	runID = strings.TrimSpace(runID)
+	if m == nil || runID == "" {
+		return 0
+	}
+	m.vncMu.Lock()
+	defer m.vncMu.Unlock()
+	cur := m.activeVNCConns[runID] - 1
+	if cur <= 0 {
+		delete(m.activeVNCConns, runID)
+		return 0
+	}
+	m.activeVNCConns[runID] = cur
+	return cur
+}
+
+func (m *Module) activeRunVNCConnCount(runID string) int {
+	runID = strings.TrimSpace(runID)
+	if m == nil || runID == "" {
+		return 0
+	}
+	m.vncMu.Lock()
+	defer m.vncMu.Unlock()
+	return m.activeVNCConns[runID]
+}
+
+func (m *Module) clearRunTakeoverIfNoVNC(ctx context.Context, runID, reason string, preserveNeedsHuman bool) {
+	runID = strings.TrimSpace(runID)
+	if m == nil || m.store == nil || runID == "" {
+		return
+	}
+	if m.activeRunVNCConnCount(runID) > 0 {
+		return
+	}
+	cur, err := m.store.GetRun(ctx, runID)
+	if err != nil || cur == nil || !cur.TakeoverActive {
+		return
+	}
+	if preserveNeedsHuman && cur.State == autoproto.RunStateNeedsHuman {
+		return
+	}
+	if m.activeRunVNCConnCount(runID) > 0 {
+		return
+	}
+	if err := m.store.UpdateRunTakeover(ctx, cur.ID, false); err != nil {
+		return
+	}
+
+	if m.hub != nil && strings.TrimSpace(cur.EnvironmentID) != "" {
+		if env, eErr := m.hub.GetEnvironment(ctx, cur.EnvironmentID); eErr == nil && env != nil &&
+			env.State == l1proto.EnvStateRunning && env.NodeID != "" && m.hub.NodeHub().IsNodeOnline(env.NodeID) {
+			rpcCtx, rpcCancel := context.WithTimeout(ctx, 3*time.Second)
+			_ = m.hub.NodeHub().CallNode(rpcCtx, env.NodeID, autoproto.RPCNodeRunTakeover, autoproto.RunTakeoverParams{
+				RunID:  cur.ID,
+				EnvID:  env.ID,
+				Active: false,
+			}, nil)
+			rpcCancel()
+		}
+	}
+
+	evPayload, _ := json.Marshal(map[string]any{
+		"active": false,
+		"reason": reason,
+	})
+	if ev, aErr := m.store.AppendRunEvent(ctx, cur.ID, autoproto.EventTakeoverChange, evPayload); aErr == nil {
+		m.broker.PublishEvent(cur.ID, ev)
+	}
+	if updated, gErr := m.store.GetRun(ctx, cur.ID); gErr == nil && updated != nil {
+		m.broker.PublishRun(updated)
+	}
 }
 
 // --- Helpers ---
@@ -2044,6 +3017,25 @@ func decodeBase64Flexible(s string) ([]byte, error) {
 		return b, nil
 	}
 	return base64.RawStdEncoding.DecodeString(cleaned)
+}
+
+func (m *Module) injectRunGitIdentityEnv(ctx context.Context, projectID string, runEnv map[string]string) {
+	if m == nil || m.hub == nil || runEnv == nil {
+		return
+	}
+	id := m.hub.ResolveGitIdentity(ctx, projectID)
+	if strings.TrimSpace(runEnv["GIT_AUTHOR_NAME"]) == "" && strings.TrimSpace(id.EffectiveName) != "" {
+		runEnv["GIT_AUTHOR_NAME"] = id.EffectiveName
+	}
+	if strings.TrimSpace(runEnv["GIT_AUTHOR_EMAIL"]) == "" && strings.TrimSpace(id.EffectiveEmail) != "" {
+		runEnv["GIT_AUTHOR_EMAIL"] = id.EffectiveEmail
+	}
+	if strings.TrimSpace(runEnv["GIT_COMMITTER_NAME"]) == "" && strings.TrimSpace(id.EffectiveName) != "" {
+		runEnv["GIT_COMMITTER_NAME"] = id.EffectiveName
+	}
+	if strings.TrimSpace(runEnv["GIT_COMMITTER_EMAIL"]) == "" && strings.TrimSpace(id.EffectiveEmail) != "" {
+		runEnv["GIT_COMMITTER_EMAIL"] = id.EffectiveEmail
+	}
 }
 
 func spliceBidirectional(ctx context.Context, cancel context.CancelFunc, a, b io.ReadWriteCloser) {

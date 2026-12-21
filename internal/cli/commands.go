@@ -174,7 +174,8 @@ func runEnvCreate(ctx context.Context, rt Runtime, overrides ConfigOverrides, ar
 	jsonOut := fs.Bool("json", false, "Emit machine-readable environment + SSH connection JSON on stdout (logs to stderr)")
 	forwardPorts := fs.Bool("forward-ports", false, "Include collision-free SSH port_forwards in --json output")
 	syncLocalAuth := fs.Bool("sync-local-auth", false, "Forward local CLI auth credentials transiently to VM tmpfs")
-	syncGitIdentity := fs.Bool("sync-git-identity", true, "Forward local git user.name and user.email transiently to VM tmpfs")
+	syncGitIdentity := fs.Bool("sync-git-identity", true, "Forward local git user.name, user.email, and SSH signing key transiently to VM tmpfs")
+	noGitIdentity := fs.Bool("no-git-identity", false, "Disable forwarding local git identity and SSH signing key")
 	publicPreviews := fs.Bool("public-previews", false, "Opt in to unauthenticated Review App previews (default false)")
 	persistent := fs.Bool("persistent", false, "Disable automatic idle hibernation for this environment")
 	waitTimeout := fs.Duration("wait-timeout", defaultWaitTimeout, "Maximum wait duration for environment readiness")
@@ -259,7 +260,7 @@ func runEnvCreate(ctx context.Context, rt Runtime, overrides ConfigOverrides, ar
 		}
 	}
 
-	if *syncGitIdentity {
+	if *syncGitIdentity && !*noGitIdentity {
 		workDir, _ := rt.WorkDir()
 		applyLocalGitIdentity(homeDir, workDir, &req.EphemeralRuntimeFiles, &req.Env, rt.Stderr)
 	}
@@ -404,7 +405,8 @@ func runEnvResume(ctx context.Context, rt Runtime, overrides ConfigOverrides, ar
 	jsonOut := fs.Bool("json", false, "Emit machine-readable environment + SSH connection JSON on stdout")
 	forwardPorts := fs.Bool("forward-ports", false, "Include collision-free SSH port_forwards in --json output")
 	syncLocalAuth := fs.Bool("sync-local-auth", false, "Re-send local CLI auth credentials transiently to VM tmpfs")
-	syncGitIdentity := fs.Bool("sync-git-identity", true, "Re-send local git user.name and user.email transiently to VM tmpfs")
+	syncGitIdentity := fs.Bool("sync-git-identity", true, "Re-send local git user.name, user.email, and SSH signing key transiently to VM tmpfs")
+	noGitIdentity := fs.Bool("no-git-identity", false, "Disable forwarding local git identity and SSH signing key")
 	waitTimeout := fs.Duration("wait-timeout", defaultWaitTimeout, "Maximum wait duration for resume readiness")
 	posID, _, err := parseFlagsWithOptionalPositional(fs, args)
 	if err != nil {
@@ -457,7 +459,7 @@ func runEnvResume(ctx context.Context, rt Runtime, overrides ConfigOverrides, ar
 		}
 	}
 
-	if *syncGitIdentity {
+	if *syncGitIdentity && !*noGitIdentity {
 		workDir, _ := rt.WorkDir()
 		applyLocalGitIdentity(homeDir, workDir, &req.EphemeralRuntimeFiles, &req.Env, rt.Stderr)
 	}

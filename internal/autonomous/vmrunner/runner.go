@@ -673,24 +673,50 @@ func (r *Runner) rpcAgentStart(ctx context.Context, raw json.RawMessage) (any, e
 	return map[string]any{"ok": true}, nil
 }
 
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
 func (r *Runner) rpcAgentSendMessage(ctx context.Context, raw json.RawMessage) (any, error) {
 	var params aprotocol.RunMessageParams
 	if err := json.Unmarshal(raw, &params); err != nil {
 		return nil, fmt.Errorf("invalid vm.agent.send_message params: %w", err)
 	}
 	targetRunID := strings.TrimSpace(params.RunID)
+	paramAdapter := strings.TrimSpace(params.CLIAdapter)
 
 	r.mu.Lock()
 	if targetRunID != "" && (r.isRunStoppedLocked(targetRunID) || (r.runID != "" && r.runID != targetRunID)) {
 		r.mu.Unlock()
 		return nil, fmt.Errorf("run %s is not active on this environment", targetRunID)
 	}
+	cancelStaleAgyLogin := false
 	if r.agyLoginActive {
+		if paramAdapter != "" && !isAgyCLIAdapter(paramAdapter) {
+			cancelStaleAgyLogin = true
+		} else {
+			r.mu.Unlock()
+			return nil, errors.New("google antigravity login is in progress; reply to the pending login request with the authorization code, 'retry', or 'cancel'")
+		}
+	}
+	r.mu.Unlock()
+
+	if cancelStaleAgyLogin {
+		r.cancelAgyLogin()
+	}
+
+	r.mu.Lock()
+	if targetRunID != "" && (r.isRunStoppedLocked(targetRunID) || (r.runID != "" && r.runID != targetRunID)) {
 		r.mu.Unlock()
-		return nil, errors.New("google antigravity login is in progress; reply to the pending login request with the authorization code, 'retry', or 'cancel'")
+		return nil, fmt.Errorf("run %s is not active on this environment", targetRunID)
 	}
 	adapter := r.adapter
-	cliAdapter := r.cliAdapter
+	cliAdapter := firstNonEmpty(paramAdapter, r.cliAdapter)
 	runID := r.runID
 	r.lastPrompt = params.Message
 	r.mu.Unlock()

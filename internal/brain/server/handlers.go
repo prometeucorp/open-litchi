@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	braingithub "github.com/prometeucorp/open-litchi/internal/brain/github"
 	brainslack "github.com/prometeucorp/open-litchi/internal/brain/slack"
 	brainstore "github.com/prometeucorp/open-litchi/internal/brain/store"
 	"github.com/prometeucorp/open-litchi/internal/hub"
@@ -202,6 +203,7 @@ func (m *Module) runStatusBroadcastLoop() {
 			default:
 			}
 			m.broadcastSlackStatusNow()
+			m.broadcastGitHubStatusNow()
 		}
 	}
 }
@@ -696,6 +698,7 @@ func (m *Module) handleUpdateChannelFollow(w http.ResponseWriter, r *http.Reques
 
 func (m *Module) handleSyncRecent(w http.ResponseWriter, r *http.Request) {
 	var body struct {
+		Source    string `json:"source"`
 		Profile   string `json:"profile"`
 		ChannelID string `json:"channel_id"`
 		Limit     int    `json:"limit"`
@@ -704,11 +707,53 @@ func (m *Module) handleSyncRecent(w http.ResponseWriter, r *http.Request) {
 		hub.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	touched, err := m.slackMgr.SyncRecent(r.Context(), body.Profile, body.ChannelID, body.Limit)
+
+	source := strings.ToLower(strings.TrimSpace(body.Source))
+	prof := strings.TrimSpace(body.Profile)
+	chID := strings.TrimSpace(body.ChannelID)
+
+	if source == brainstore.ThreadSourceGitHub || (source == "" && strings.HasPrefix(strings.ToLower(prof), "github")) {
+		touched, err := m.githubMgr.SyncRecent(r.Context(), prof, body.Limit)
+		if err != nil {
+			hub.WriteJSONError(w, http.StatusBadGateway, braingithub.RedactSecrets(err.Error()))
+			return
+		}
+		m.requestStatusBroadcast()
+		hub.WriteJSON(w, http.StatusOK, map[string]any{
+			"ok":             true,
+			"threads_synced": touched,
+		})
+		return
+	}
+
+	touched, err := m.slackMgr.SyncRecent(r.Context(), prof, chID, body.Limit)
 	if err != nil {
 		hub.WriteJSONError(w, http.StatusBadGateway, brainslack.RedactSecrets(err.Error()))
 		return
 	}
+
+	if source == "" && (prof == "" || prof == "all") && chID == "" {
+		ghTouched, ghErr := m.githubMgr.SyncRecent(r.Context(), "", body.Limit)
+		if ghErr == nil {
+			touched += ghTouched
+			m.requestStatusBroadcast()
+		} else if !errors.Is(ghErr, braingithub.ErrNoGitHubCredentials) {
+			hasEnabledGH := false
+			if ghConfigs, lErr := m.store.ListGitHubAccountConfigs(r.Context()); lErr == nil {
+				for _, gc := range ghConfigs {
+					if gc.Enabled {
+						hasEnabledGH = true
+						break
+					}
+				}
+			}
+			if hasEnabledGH && touched == 0 {
+				hub.WriteJSONError(w, http.StatusBadGateway, braingithub.RedactSecrets(ghErr.Error()))
+				return
+			}
+		}
+	}
+
 	hub.WriteJSON(w, http.StatusOK, map[string]any{
 		"ok":             true,
 		"threads_synced": touched,
@@ -770,16 +815,27 @@ func (m *Module) handleListThreads(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	rawKind := strings.TrimSpace(q.Get("kind"))
+	activeOnly := q.Get("active_only") == "true" || strings.EqualFold(rawKind, "active")
 
-	pageRes, err := m.store.ListThreadsCursor(r.Context(), brainstore.ThreadFilter{
-		Profile:    q.Get("profile"),
-		Kind:       rawKind,
-		UnreadOnly: q.Get("unread_only") == "true" || strings.EqualFold(rawKind, "unread"),
-		Query:      q.Get("q"),
-		Cursor:     q.Get("cursor"),
-		Limit:      limit,
-		Offset:     offset,
-	})
+	activeIDs, activeTotal, preloadedWS := m.resolveActiveWorkspaces(r.Context(), "", "")
+
+	filter := brainstore.ThreadFilter{
+		Source:      q.Get("source"),
+		Profile:     q.Get("profile"),
+		Kind:        rawKind,
+		UnreadOnly:  q.Get("unread_only") == "true" || strings.EqualFold(rawKind, "unread"),
+		OverseeOnly: q.Get("oversee_only") == "true" || strings.EqualFold(rawKind, "oversee"),
+		Query:       q.Get("q"),
+		Cursor:      q.Get("cursor"),
+		Limit:       limit,
+		Offset:      offset,
+	}
+	if activeOnly {
+		filter.FilterByThreadIDs = true
+		filter.ActiveThreadIDs = activeIDs
+	}
+
+	pageRes, err := m.store.ListThreadsCursor(r.Context(), filter)
 	if errors.Is(err, brainstore.ErrInvalidCursor) {
 		hub.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -789,18 +845,19 @@ func (m *Module) handleListThreads(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	views := m.enrichThreads(r.Context(), pageRes.Threads)
+	views := m.enrichThreadsWithPreloaded(r.Context(), pageRes.Threads, preloadedWS)
 	hasMore := pageRes.HasMore
 	nextCursor := pageRes.NextCursor
 
 	unread, _ := m.store.TotalUnreadCount(r.Context())
 	pendingOversee, _ := m.store.PendingOverseeCount(r.Context())
 	hub.WriteJSON(w, http.StatusOK, map[string]any{
-		"threads":               views,
-		"has_more":              hasMore,
-		"next_cursor":           nextCursor,
-		"unread_total":          unread,
-		"pending_oversee_total": pendingOversee,
+		"threads":                 views,
+		"has_more":                hasMore,
+		"next_cursor":             nextCursor,
+		"unread_total":            unread,
+		"pending_oversee_total":   pendingOversee,
+		"active_workspaces_total": activeTotal,
 	})
 }
 
@@ -820,16 +877,39 @@ func (m *Module) handleGetThread(w http.ResponseWriter, r *http.Request) {
 
 func (m *Module) handleHydrateThread(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
-	res, err := m.slackMgr.HydrateThreadEx(r.Context(), id)
+	th, err := m.store.GetThread(r.Context(), id)
 	if errors.Is(err, l1store.ErrNotFound) {
 		hub.WriteJSONError(w, http.StatusNotFound, "thread not found")
 		return
 	}
 	if err != nil {
-		hub.WriteJSONError(w, http.StatusBadGateway, brainslack.RedactSecrets(err.Error()))
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if res.Thread == nil {
+
+	var res *brainstore.UpsertThreadResult
+	if th.Source == brainstore.ThreadSourceGitHub {
+		res, err = m.githubMgr.HydrateThreadEx(r.Context(), id)
+		if errors.Is(err, l1store.ErrNotFound) {
+			hub.WriteJSONError(w, http.StatusNotFound, "thread not found")
+			return
+		}
+		if err != nil {
+			hub.WriteJSONError(w, http.StatusBadGateway, braingithub.RedactSecrets(err.Error()))
+			return
+		}
+	} else {
+		res, err = m.slackMgr.HydrateThreadEx(r.Context(), id)
+		if errors.Is(err, l1store.ErrNotFound) {
+			hub.WriteJSONError(w, http.StatusNotFound, "thread not found")
+			return
+		}
+		if err != nil {
+			hub.WriteJSONError(w, http.StatusBadGateway, brainslack.RedactSecrets(err.Error()))
+			return
+		}
+	}
+	if res == nil || res.Thread == nil {
 		hub.WriteJSONError(w, http.StatusNotFound, "thread not found")
 		return
 	}
@@ -847,6 +927,22 @@ func (m *Module) handleMarkThreadRead(w http.ResponseWriter, r *http.Request) {
 		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+
+	if th.Source == brainstore.ThreadSourceGitHub && th.GitHub != nil && strings.TrimSpace(th.GitHub.NotificationID) != "" {
+		if cfg, cfgErr := m.store.GetGitHubAccountConfig(r.Context(), th.Profile); cfgErr == nil && cfg != nil && cfg.MarkReadOnGitHub {
+			notifID := strings.TrimSpace(th.GitHub.NotificationID)
+			apiBase := cfg.APIBase
+			authSrc := cfg.AuthSource
+			m.hub.SpawnBackground(func() {
+				bgCtx, cancel := context.WithTimeout(m.hub.Context(), 10*time.Second)
+				defer cancel()
+				if mErr := m.githubMgr.Client().MarkNotificationThreadRead(bgCtx, apiBase, authSrc, notifID); mErr != nil && m.hub.Context().Err() == nil {
+					log.Printf("[brain-github] mark notification %s read failed: %s", notifID, braingithub.RedactSecrets(mErr.Error()))
+				}
+			})
+		}
+	}
+
 	tv := m.enrichSingleThread(r.Context(), *th)
 	unread, _ := m.store.TotalUnreadCount(r.Context())
 	pending, _ := m.store.PendingOverseeCount(r.Context())
@@ -863,15 +959,32 @@ func (m *Module) handleMarkThreadRead(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func normalizeThreadScope(profile, source string) string {
+	src := strings.ToLower(strings.TrimSpace(source))
+	if src == brainstore.ThreadSourceSlack || src == brainstore.ThreadSourceGitHub {
+		return "source:" + src
+	}
+	prof := strings.TrimSpace(profile)
+	if prof == "all" {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(prof), "source:") {
+		sub := strings.ToLower(strings.TrimSpace(prof[len("source:"):]))
+		if sub == brainstore.ThreadSourceSlack || sub == brainstore.ThreadSourceGitHub {
+			return "source:" + sub
+		}
+		return ""
+	}
+	return prof
+}
+
 func (m *Module) handleMarkAllThreadsRead(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Profile string `json:"profile"`
+		Source  string `json:"source"`
 	}
 	_ = hub.DecodeJSONOptional(r, &body)
-	scopeProfile := strings.TrimSpace(body.Profile)
-	if scopeProfile == "all" {
-		scopeProfile = ""
-	}
+	scopeProfile := normalizeThreadScope(body.Profile, body.Source)
 	if err := m.store.MarkAllThreadsRead(r.Context(), scopeProfile); err != nil {
 		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -891,28 +1004,90 @@ func (m *Module) handleMarkAllThreadsRead(w http.ResponseWriter, r *http.Request
 	})
 }
 
-func (m *Module) handleClearThreads(w http.ResponseWriter, r *http.Request) {
-	profile := strings.TrimSpace(r.URL.Query().Get("profile"))
-	if profile == "all" {
-		profile = ""
+func (m *Module) handleDeleteThread(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		hub.WriteJSONError(w, http.StatusBadRequest, "thread id is required")
+		return
 	}
-	if err := m.store.ClearThreads(r.Context(), profile); err != nil {
+	deleted, err := m.store.DeleteThread(r.Context(), id)
+	if errors.Is(err, l1store.ErrNotFound) {
+		hub.WriteJSONError(w, http.StatusNotFound, "thread not found")
+		return
+	}
+	if err != nil {
 		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+
+	m.liveMu.Lock()
+	if job, ok := m.liveThreads[id]; ok {
+		job.dirty = false
+		delete(m.liveThreads, id)
+	}
+	m.liveMu.Unlock()
+
+	if m.githubMgr != nil {
+		m.githubMgr.ForgetThreadWatermark(deleted.Profile, deleted.ChannelID, deleted.ThreadTS)
+		if deleted.GitHub != nil && strings.TrimSpace(deleted.GitHub.HeadBranch) != "" {
+			m.githubMgr.ForgetThreadWatermark(deleted.Profile, deleted.ChannelID, "branch:"+strings.TrimSpace(deleted.GitHub.HeadBranch))
+		}
+	}
+
+	unreadTotal, _ := m.store.TotalUnreadCount(r.Context())
+	pendingTotal, _ := m.store.PendingOverseeCount(r.Context())
+	activeTotal := m.countActiveWorkspaces(r.Context(), "", "")
+	m.broker.Publish(BrainStreamEnvelope{
+		Kind:                  "thread_deleted",
+		Profile:               deleted.Profile,
+		RemovedThreadIDs:      []string{id},
+		UnreadTotal:           unreadTotal,
+		PendingOverseeTotal:   &pendingTotal,
+		ActiveWorkspacesTotal: &activeTotal,
+	})
+	if deleted.Source == brainstore.ThreadSourceGitHub {
+		m.requestStatusBroadcast()
+	}
+	hub.WriteJSON(w, http.StatusOK, map[string]any{
+		"ok":                      true,
+		"deleted_id":              id,
+		"unread_total":            unreadTotal,
+		"pending_oversee_total":   pendingTotal,
+		"active_workspaces_total": activeTotal,
+	})
+}
+
+func (m *Module) handleClearThreads(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	scopeProfile := normalizeThreadScope(q.Get("profile"), q.Get("source"))
+	if err := m.store.ClearThreads(r.Context(), scopeProfile); err != nil {
+		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if m.githubMgr != nil && scopeProfile != "source:slack" {
+		wmScope := scopeProfile
+		if wmScope == "source:github" {
+			wmScope = ""
+		}
+		m.githubMgr.ClearProfileWatermarks(wmScope)
+	}
 	unread, _ := m.store.TotalUnreadCount(r.Context())
 	pending, _ := m.store.PendingOverseeCount(r.Context())
+	activeTotal := m.countActiveWorkspaces(r.Context(), "", "")
 	m.broker.Publish(BrainStreamEnvelope{
-		Kind:                "threads_cleared",
-		Profile:             profile,
-		UnreadTotal:         unread,
-		PendingOverseeTotal: &pending,
+		Kind:                  "threads_cleared",
+		Profile:               scopeProfile,
+		UnreadTotal:           unread,
+		PendingOverseeTotal:   &pending,
+		ActiveWorkspacesTotal: &activeTotal,
 	})
+	m.requestStatusBroadcast()
 	hub.WriteJSON(w, http.StatusOK, map[string]any{
-		"ok":                    true,
-		"profile":               profile,
-		"unread_total":          unread,
-		"pending_oversee_total": pending,
+		"ok":                      true,
+		"profile":                 scopeProfile,
+		"unread_total":            unread,
+		"pending_oversee_total":   pending,
+		"active_workspaces_total": activeTotal,
 	})
 }
 
@@ -955,10 +1130,12 @@ func (m *Module) handleBrainEventsWS(w http.ResponseWriter, r *http.Request) {
 	// check so browser clients unconditionally resynchronize missed inbox threads on reconnect.
 	initialUnread, _ := m.store.TotalUnreadCount(wsCtx)
 	initialPending, _ := m.store.PendingOverseeCount(wsCtx)
+	initialActive := m.countActiveWorkspaces(wsCtx, "", "")
 	if err := writeEnvelope(BrainStreamEnvelope{
-		Kind:                "subscribed",
-		UnreadTotal:         initialUnread,
-		PendingOverseeTotal: &initialPending,
+		Kind:                  "subscribed",
+		UnreadTotal:           initialUnread,
+		PendingOverseeTotal:   &initialPending,
+		ActiveWorkspacesTotal: &initialActive,
 	}); err != nil {
 		return
 	}
@@ -979,6 +1156,17 @@ func (m *Module) handleBrainEventsWS(w http.ResponseWriter, r *http.Request) {
 			Kind:                "slack_status",
 			Status:              st,
 			UnreadTotal:         st.UnreadTotal,
+			PendingOverseeTotal: &initialPending,
+		}); err != nil {
+			return
+		}
+	}
+
+	if ghSt, gErr := m.collectGitHubStatus(wsCtx); gErr == nil {
+		if err := writeEnvelope(BrainStreamEnvelope{
+			Kind:                "github_status",
+			GitHubStatus:        ghSt,
+			UnreadTotal:         ghSt.UnreadTotal,
 			PendingOverseeTotal: &initialPending,
 		}); err != nil {
 			return

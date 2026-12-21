@@ -2,6 +2,9 @@ package circuit
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,21 +13,58 @@ import (
 	"time"
 
 	"github.com/prometeucorp/open-litchi/internal/brain/agents"
+	braingithub "github.com/prometeucorp/open-litchi/internal/brain/github"
 	brainstore "github.com/prometeucorp/open-litchi/internal/brain/store"
 	"github.com/prometeucorp/open-litchi/internal/brain/workspace"
 	l1store "github.com/prometeucorp/open-litchi/internal/store"
 )
 
 type mockWorkspaceBridge struct {
-	mu       sync.Mutex
-	projects []ProjectSummary
-	launches []WorkspaceLaunchInput
+	mu           sync.Mutex
+	projects     []ProjectSummary
+	launches     []WorkspaceLaunchInput
+	destroyedIDs []string
+	statuses     map[string]WorkspaceLiveStatus
+}
+
+func (b *mockWorkspaceBridge) DestroyWorkspace(_ context.Context, environmentID string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if strings.TrimSpace(environmentID) != "" {
+		b.destroyedIDs = append(b.destroyedIDs, strings.TrimSpace(environmentID))
+	}
+	return nil
 }
 
 func (b *mockWorkspaceBridge) ListProjects(_ context.Context) ([]ProjectSummary, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return append([]ProjectSummary(nil), b.projects...), nil
+}
+
+func (b *mockWorkspaceBridge) InspectWorkspaces(_ context.Context, links []WorkspaceLinkRef) (map[string]WorkspaceLiveStatus, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make(map[string]WorkspaceLiveStatus, len(links))
+	for _, l := range links {
+		if st, ok := b.statuses[l.ThreadID]; ok {
+			out[l.ThreadID] = st
+			continue
+		}
+		out[l.ThreadID] = WorkspaceLiveStatus{
+			ThreadID:         l.ThreadID,
+			ProjectID:        firstNonEmpty(l.ProjectID, "proj_1"),
+			ProjectSlug:      firstNonEmpty(l.ProjectSlug, "payments-api"),
+			EnvironmentID:    l.EnvironmentID,
+			EnvironmentState: "running",
+			RunID:            l.RunID,
+			RunState:         "running",
+			Phase:            "running",
+			IsActive:         true,
+			IsWorking:        true,
+		}
+	}
+	return out, nil
 }
 
 func (b *mockWorkspaceBridge) LaunchWorkspace(_ context.Context, in WorkspaceLaunchInput) (*WorkspaceLaunchResult, error) {
@@ -397,5 +437,319 @@ func TestDryRunSkipsAgentSubprocessesByDefaultAndDefaultsWorkdirToTempDir(t *tes
 		if !strings.HasPrefix(base, "litchi-brain-agent-cwd-") {
 			t.Fatalf("expected isolated ephemeral agent workdir prefix litchi-brain-agent-cwd-*, got %q", strings.TrimSpace(line))
 		}
+	}
+}
+
+func TestGitHubStarterFlowSynthesisCommentExecutionAndBranchWorkspaceBridge(t *testing.T) {
+	eng, wsMgr, bs, bridge := newTestCircuitEnv(t)
+	ctx := context.Background()
+
+	// Add a second project so we can prove exact owner/repo (+15 score) beats a first project
+	// even when the first project's name appears in the PR comment text!
+	bridge.mu.Lock()
+	bridge.projects = []ProjectSummary{
+		{
+			ID:            "proj_1",
+			Slug:          "payments-api",
+			Name:          "Payments API",
+			RepoURL:       "https://github.com/acme/payments-api.git",
+			DefaultBranch: "main",
+			RepoURLs:      []string{"https://github.com/acme/payments-api.git"},
+		},
+		{
+			ID:            "proj_2",
+			Slug:          "checkout-worker",
+			Name:          "Checkout Worker",
+			RepoURL:       "https://github.com/acme/checkout-worker.git",
+			DefaultBranch: "main",
+			RepoURLs:      []string{"https://github.com/acme/checkout-worker.git"},
+		},
+	}
+	bridge.mu.Unlock()
+
+	var postedPaths []string
+	var postedBodies []string
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Body string `json:"body"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		postedPaths = append(postedPaths, r.Method+" "+r.URL.Path)
+		postedBodies = append(postedBodies, body.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":         98765,
+			"body":       body.Body,
+			"html_url":   "https://github.com/acme/checkout-worker/pull/55#issuecomment-98765",
+			"created_at": time.Now().UTC().Format(time.RFC3339),
+			"user": map[string]any{
+				"login": "octocat",
+			},
+		})
+	}))
+	defer ghSrv.Close()
+
+	_, err := bs.UpsertGitHubAccountConfig(ctx, brainstore.GitHubAccountConfig{
+		Profile:    "github:octocat",
+		Login:      "octocat",
+		APIBase:    ghSrv.URL,
+		AuthSource: "vault",
+		Enabled:    true,
+	})
+	if err != nil {
+		t.Fatalf("upsert github account config: %v", err)
+	}
+
+	eng.githubClient = braingithub.NewClient(braingithub.ClientOptions{
+		HTTPClient:     ghSrv.Client(),
+		DefaultAPIBase: ghSrv.URL,
+		LookupSecret: func(_ context.Context, key string) (string, bool) {
+			if key == "GITHUB_TOKEN" {
+				return "gh_fake_token_12345", true
+			}
+			return "", false
+		},
+	})
+
+	// Verify 35-github-prs matches GitHub PRs while 10-incidents and 90-default-triage reject them.
+	ghFlow, err := wsMgr.GetFlow("35-github-prs")
+	if err != nil {
+		t.Fatalf("load 35-github-prs starter flow: %v", err)
+	}
+	incFlow, _ := wsMgr.GetFlow("10-incidents")
+	slackFlow, _ := wsMgr.GetFlow("90-default-triage")
+
+	prPermalink := "https://github.com/acme/checkout-worker/pull/55"
+	upPR, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Source:         brainstore.ThreadSourceGitHub,
+		Profile:        "github:octocat",
+		WorkspaceID:    "github:octocat",
+		WorkspaceName:  "GitHub (@octocat)",
+		ChannelID:      "acme/checkout-worker",
+		ChannelName:    "acme/checkout-worker#55",
+		ChannelKind:    brainstore.ChannelKindGitHubPR,
+		ThreadTS:       "pr:55",
+		IsActualThread: true,
+		MentionsSelf:   true,
+		Permalink:      prPermalink,
+		GitHub: &brainstore.GitHubThreadMeta{
+			RepoFullName:   "acme/checkout-worker",
+			SubjectType:    "PullRequest",
+			Number:         55,
+			Title:          "Fix retry backoff in checkout worker",
+			State:          "open",
+			AuthorLogin:    "octocat",
+			IsAuthoredByMe: true,
+			HeadBranch:     "feat/checkout-backoff",
+			BaseBranch:     "main",
+			HeadSHA:        "deadbeef1234",
+			CIStatus:       "failure",
+			ReviewDecision: "CHANGES_REQUESTED",
+			Reason:         "author",
+		},
+		Messages: []brainstore.ThreadMessage{{
+			MessageTS:    "1735100000.000000001",
+			ThreadTS:     "pr:55",
+			AuthorID:     "reviewer1",
+			AuthorName:   "Reviewer",
+			Source:       "gh_review_changes_requested",
+			RenderedText: "CI unit test failed with 500 error when calling payments-api client; please fix the retry bug and add a test?",
+			MessageTime:  time.Now().UTC(),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("seed GitHub PR thread: %v", err)
+	}
+
+	if ok, _ := MatchesFlowTrigger(*incFlow, *upPR.Thread, upPR.Messages); ok {
+		t.Fatalf("expected 10-incidents Slack flow NOT to match github_pr thread")
+	}
+	if ok, _ := MatchesFlowTrigger(*slackFlow, *upPR.Thread, upPR.Messages); ok {
+		t.Fatalf("expected 90-default-triage Slack flow NOT to match github_pr thread")
+	}
+	if ok, reason := MatchesFlowTrigger(*ghFlow, *upPR.Thread, upPR.Messages); !ok {
+		t.Fatalf("expected 35-github-prs flow to match github_pr thread, got: %s", reason)
+	}
+
+	liveRes, err := eng.ExecuteFlow(ctx, RunInput{
+		Flow:          *ghFlow,
+		Thread:        *upPR.Thread,
+		Messages:      upPR.Messages,
+		Mode:          brainstore.FlowRunModeLive,
+		TriggerSource: "gh_poll",
+	})
+	if err != nil {
+		t.Fatalf("ExecuteFlow 35-github-prs live: %v", err)
+	}
+
+	var commentItem, wsItem *brainstore.ActionItem
+	for i := range liveRes.PersistedItems {
+		it := liveRes.PersistedItems[i]
+		switch it.Kind {
+		case brainstore.ActionKindSlackReply, brainstore.ActionKindSlackReaction, brainstore.ActionKindSlackOutreach:
+			t.Fatalf("GitHub PR flow must NEVER synthesize Slack action %q: %+v", it.Kind, it)
+		case brainstore.ActionKindGitHubComment:
+			cp := it
+			commentItem = &cp
+		case brainstore.ActionKindLitchiWorkspace:
+			cp := it
+			wsItem = &cp
+		}
+	}
+	if commentItem == nil {
+		t.Fatalf("expected github_comment action synthesized on PR review/CI failure, got %+v", liveRes.PersistedItems)
+	}
+	if wsItem == nil {
+		t.Fatalf("expected litchi_workspace action synthesized on PR CI failure, got %+v", liveRes.PersistedItems)
+	}
+
+	// Verify +15 exact owner/repo score picked checkout-worker despite "payments-api" appearing in message text!
+	if wsItem.Payload["project_slug"] != "checkout-worker" {
+		t.Fatalf("expected project_slug=checkout-worker via +15 repo match, got %v", wsItem.Payload["project_slug"])
+	}
+	if wsItem.Payload["repo_url"] != "https://github.com/acme/checkout-worker.git" {
+		t.Fatalf("unexpected repo_url: %v", wsItem.Payload["repo_url"])
+	}
+	if wsItem.Payload["branch"] != "feat/checkout-backoff" {
+		t.Fatalf("unexpected branch: %v", wsItem.Payload["branch"])
+	}
+	if wsItem.Payload["pr_url"] != prPermalink {
+		t.Fatalf("unexpected pr_url: %v", wsItem.Payload["pr_url"])
+	}
+	promptStr, _ := wsItem.Payload["prompt"].(string)
+	if !strings.Contains(promptStr, "feat/checkout-backoff") || !strings.Contains(promptStr, "Commit and push") {
+		t.Fatalf("expected surgical PR branch fix prompt, got:\n%s", promptStr)
+	}
+
+	// Execute litchi_workspace action -> verify RepoURL, Branch, and PRURL forwarded to WorkspaceBridge!
+	execWS, _, wErr := eng.ExecuteActionItem(ctx, *wsItem, nil)
+	if wErr != nil || execWS.Status != brainstore.ActionStatusExecuted {
+		t.Fatalf("ExecuteActionItem litchi_workspace failed: err=%v item=%+v", wErr, execWS)
+	}
+	bridge.mu.Lock()
+	if len(bridge.launches) != 1 {
+		bridge.mu.Unlock()
+		t.Fatalf("expected 1 workspace launch, got %d", len(bridge.launches))
+	}
+	launched := bridge.launches[0]
+	bridge.mu.Unlock()
+	if launched.RepoURL != "https://github.com/acme/checkout-worker.git" ||
+		launched.Branch != "feat/checkout-backoff" ||
+		launched.PRURL != prPermalink {
+		t.Fatalf("expected RepoURL/Branch/PRURL forwarded to bridge, got %+v", launched)
+	}
+
+	// Execute github_comment action -> posts to mock GitHub API & persists self comment in thread messages!
+	execComment, _, cErr := eng.ExecuteActionItem(ctx, *commentItem, map[string]any{
+		"text": "Fixed the retry backoff and added a regression test on `feat/checkout-backoff`.",
+	})
+	if cErr != nil || execComment.Status != brainstore.ActionStatusExecuted {
+		t.Fatalf("ExecuteActionItem github_comment failed: err=%v item=%+v", cErr, execComment)
+	}
+	if len(postedPaths) != 1 || postedPaths[0] != "POST /repos/acme/checkout-worker/issues/55/comments" {
+		t.Fatalf("unexpected GitHub API calls: %v", postedPaths)
+	}
+	if execComment.Result["repo"] != "acme/checkout-worker" || cfgInt64(execComment.Result, "comment_id", 0) != 98765 {
+		t.Fatalf("unexpected github_comment result: %+v", execComment.Result)
+	}
+	_, updatedMsgs, gErr := bs.GetThreadDetail(ctx, upPR.Thread.ID)
+	if gErr != nil || len(updatedMsgs) != 2 {
+		t.Fatalf("expected self comment persisted into thread messages, err=%v count=%d", gErr, len(updatedMsgs))
+	}
+	lastMsg := updatedMsgs[len(updatedMsgs)-1]
+	if !lastMsg.IsSelf || lastMsg.Source != "brain_oversee" || lastMsg.AuthorName != "octocat" {
+		t.Fatalf("unexpected persisted self GitHub comment message: %+v", lastMsg)
+	}
+
+	// Verify inline review comment reply endpoint is used when in_reply_to_comment_id > 0.
+	inlineReply, _, irErr := eng.ExecuteActionItem(ctx, brainstore.ActionItem{
+		ThreadID: upPR.Thread.ID,
+		Kind:     brainstore.ActionKindGitHubComment,
+		Title:    "Inline reply",
+		Payload: map[string]any{
+			"text":                   "Done in commit abc123.",
+			"in_reply_to_comment_id": int64(4455),
+		},
+	}, nil)
+	if irErr != nil || inlineReply.Status != brainstore.ActionStatusExecuted {
+		t.Fatalf("inline github_comment reply failed: err=%v item=%+v", irErr, inlineReply)
+	}
+	if len(postedPaths) != 2 || postedPaths[1] != "POST /repos/acme/checkout-worker/pulls/55/comments/4455/replies" {
+		t.Fatalf("expected inline pull comment reply path, got %v", postedPaths)
+	}
+
+	// Standalone github_branch (number == 0) CI failure must synthesize litchi_workspace (without pr_url)
+	// and MUST NOT emit github_comment or slack_reaction!
+	upBranch, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Source:        brainstore.ThreadSourceGitHub,
+		Profile:       "github:octocat",
+		WorkspaceName: "GitHub (@octocat)",
+		ChannelID:     "acme/checkout-worker",
+		ChannelName:   "acme/checkout-worker@feat/new-branch",
+		ChannelKind:   brainstore.ChannelKindGitHubBranch,
+		ThreadTS:      "branch:feat/new-branch",
+		Permalink:     "https://github.com/acme/checkout-worker/tree/feat/new-branch",
+		GitHub: &brainstore.GitHubThreadMeta{
+			RepoFullName:   "acme/checkout-worker",
+			SubjectType:    "Branch",
+			Number:         0,
+			Title:          "feat/new-branch",
+			State:          "active",
+			IsAuthoredByMe: true,
+			HeadBranch:     "feat/new-branch",
+			BaseBranch:     "main",
+			CIStatus:       "failure",
+		},
+		Messages: []brainstore.ThreadMessage{{
+			MessageTS:    "1735100500.000000001",
+			ThreadTS:     "branch:feat/new-branch",
+			AuthorName:   "github-actions[bot]",
+			IsBot:        true,
+			Source:       "gh_ci_failure",
+			RenderedText: "CI failure on branch feat/new-branch: go test build error in worker.go",
+			MessageTime:  time.Now().UTC(),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("seed github_branch thread: %v", err)
+	}
+
+	branchSim, err := eng.ExecuteFlow(ctx, RunInput{
+		Flow:          *ghFlow,
+		Thread:        *upBranch.Thread,
+		Messages:      upBranch.Messages,
+		Mode:          brainstore.FlowRunModeDryRun,
+		TriggerSource: "simulate",
+	})
+	if err != nil {
+		t.Fatalf("ExecuteFlow github_branch dry_run: %v", err)
+	}
+	sawBranchWS := false
+	for _, act := range branchSim.ProposedActions {
+		if act.Kind == brainstore.ActionKindGitHubComment || act.Kind == brainstore.ActionKindSlackReaction || act.Kind == brainstore.ActionKindSlackReply {
+			t.Fatalf("expected zero github_comment / slack actions on number=0 branch thread, got %+v", act)
+		}
+		if act.Kind == brainstore.ActionKindLitchiWorkspace {
+			sawBranchWS = true
+			if act.Payload["branch"] != "feat/new-branch" || act.Payload["pr_url"] != nil {
+				t.Fatalf("expected branch=feat/new-branch and nil pr_url on branch workspace draft, got %+v", act.Payload)
+			}
+		}
+	}
+	if !sawBranchWS {
+		t.Fatalf("expected litchi_workspace proposed action on branch CI failure, got %+v", branchSim.ProposedActions)
+	}
+
+	// Also verify parseSynthesizedActions drops github_comment when number == 0 on github_branch.
+	dropped, pErr := parseSynthesizedActions(
+		"n_synth",
+		`{"actions":[{"kind":"pr_comment","payload":{"text":"Should be omitted when number=0"}}]}`,
+		nil,
+		*upBranch.Thread,
+		upBranch.Messages,
+		"structured_actions",
+	)
+	if pErr != nil || len(dropped) != 0 {
+		t.Fatalf("expected github_comment dropped when branch has number=0, err=%v drafts=%+v", pErr, dropped)
 	}
 }

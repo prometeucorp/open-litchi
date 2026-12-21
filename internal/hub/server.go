@@ -113,6 +113,9 @@ type Hub struct {
 	envWatchers             map[string]chan protocol.EnvStateNotification
 	pendingBaseImageUpdates map[string]pendingBaseImageUpdate
 
+	gitIdentityMu   sync.Mutex
+	ghIdentityCache map[string]cachedGitHubIdentity
+
 	ctx     context.Context
 	cancel  context.CancelFunc
 	closeMu sync.Mutex
@@ -154,6 +157,7 @@ func New(cfg Config) *Hub {
 		snapshotWatchers:        make(map[string]chan protocol.SnapshotStatusNotification),
 		envWatchers:             make(map[string]chan protocol.EnvStateNotification),
 		pendingBaseImageUpdates: make(map[string]pendingBaseImageUpdate),
+		ghIdentityCache:         make(map[string]cachedGitHubIdentity),
 		ctx:                     ctx,
 		cancel:                  cancel,
 	}
@@ -250,10 +254,12 @@ func (h *Hub) registerRoutes() {
 	h.mux.Handle("DELETE /api/v1/environments/{id}/lease", h.RequireAuth(http.HandlerFunc(h.handleReleaseEnvironmentLease)))
 	h.mux.Handle("GET /api/v1/environments/{id}/events", h.RequireAuth(http.HandlerFunc(h.handleListEnvironmentEvents)))
 
-	// Vault Secrets (Layer 1).
+	// Vault Secrets & Git Identity Settings (Layer 1).
 	h.mux.Handle("GET /api/v1/secrets", h.RequireAuth(http.HandlerFunc(h.handleListSecrets)))
 	h.mux.Handle("POST /api/v1/secrets", h.RequireAuth(http.HandlerFunc(h.handleUpsertSecret)))
 	h.mux.Handle("DELETE /api/v1/secrets/{id}", h.RequireAuth(http.HandlerFunc(h.handleDeleteSecret)))
+	h.mux.Handle("GET /api/v1/settings/git-identity", h.RequireAuth(http.HandlerFunc(h.handleGetGitIdentity)))
+	h.mux.Handle("PUT /api/v1/settings/git-identity", h.RequireAuth(http.HandlerFunc(h.handlePutGitIdentity)))
 
 	// Layer 1 WebSocket streams.
 	h.mux.Handle("GET /ws/v1/environments/{id}/events", h.RequireAuth(http.HandlerFunc(h.handleEnvironmentEventsWS)))

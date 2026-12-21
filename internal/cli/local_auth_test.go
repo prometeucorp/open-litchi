@@ -2,11 +2,16 @@ package cli
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/pem"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/crypto/ssh"
 )
 
 func TestCollectLocalAuthFilesAllowlistAndCaps(t *testing.T) {
@@ -179,10 +184,11 @@ func TestCollectAndBuildLocalGitIdentity(t *testing.T) {
 	}
 
 	// 3. BuildGitIdentityRuntime produces valid gitconfig parsed cleanly by real git via GIT_CONFIG_GLOBAL.
-	rf, envKey, envVal, ok := BuildGitIdentityRuntime(got)
-	if !ok {
-		t.Fatalf("expected BuildGitIdentityRuntime ok=true")
+	rfs, envKey, envVal, ok := BuildGitIdentityRuntime(got)
+	if !ok || len(rfs) != 1 {
+		t.Fatalf("expected BuildGitIdentityRuntime ok=true with 1 file, got ok=%v len=%d", ok, len(rfs))
 	}
+	rf := rfs[0]
 	if rf.Path != runtimeGitConfigRelPath || rf.Mode != "0600" || rf.HomeSymlink != "" {
 		t.Fatalf("unexpected runtime file metadata: %+v", rf)
 	}
@@ -239,5 +245,142 @@ func TestCollectAndBuildLocalGitIdentity(t *testing.T) {
 		Email: "bad\x00@example.com",
 	}); ok {
 		t.Fatalf("expected control-character git identity to be rejected")
+	}
+}
+
+func TestCollectAndBuildLocalGitSSHSigningKey(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBlock, err := ssh.MarshalPrivateKey(priv, "cli-signing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	privPEM := string(pem.EncodeToMemory(pemBlock))
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
+	wantFP := ssh.FingerprintSHA256(sshPub)
+
+	privPath := filepath.Join(sshDir, "id_ed25519")
+	pubPath := privPath + ".pub"
+	// Write without trailing newline to verify normalization adds '\n'.
+	if err := os.WriteFile(privPath, []byte(strings.TrimRight(privPEM, "\r\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pubPath, []byte(pubLine+" gus@laptop\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	writeGitConfig := func(signingKey, gpgSign string) {
+		t.Helper()
+		var b strings.Builder
+		b.WriteString("[user]\n\tname = Ada Lovelace\n\temail = ada@example.com\n")
+		if signingKey != "" {
+			b.WriteString("\tsigningkey = " + quoteGitConfigValue(signingKey) + "\n")
+		}
+		b.WriteString("[gpg]\n\tformat = ssh\n")
+		if gpgSign != "" {
+			b.WriteString("[commit]\n\tgpgsign = " + gpgSign + "\n")
+		}
+		if err := os.WriteFile(filepath.Join(home, ".gitconfig"), []byte(b.String()), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name       string
+		signingKey string
+	}{
+		{name: "tilde pub path", signingKey: "~/.ssh/id_ed25519.pub"},
+		{name: "direct priv path", signingKey: "~/.ssh/id_ed25519"},
+		{name: "inline ssh-ed25519 key", signingKey: pubLine},
+		{name: "key:: inline ssh-ed25519 key", signingKey: "key::" + pubLine},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeGitConfig(tc.signingKey, "true")
+			got := CollectLocalGitIdentity(home, "")
+			if !got.SigningEnabled || got.SigningKeyFingerprint != wantFP || got.SigningPublicKey != pubLine {
+				t.Fatalf("expected signing enabled for %s, got enabled=%v fp=%q", tc.name, got.SigningEnabled, got.SigningKeyFingerprint)
+			}
+			if strings.Contains(got.Summary(), "PRIVATE KEY") {
+				t.Fatalf("Summary() must never include private key material: %s", got.Summary())
+			}
+
+			rfs, envKey, envVal, ok := BuildGitIdentityRuntime(got)
+			if !ok || len(rfs) != 3 {
+				t.Fatalf("expected 3 runtime files for signed identity, got ok=%v len=%d", ok, len(rfs))
+			}
+			if envKey != "GIT_CONFIG_GLOBAL" || envVal != vmRuntimeGitConfigPath {
+				t.Fatalf("unexpected env override %s=%s", envKey, envVal)
+			}
+
+			byPath := make(map[string]EphemeralRuntimeFile, len(rfs))
+			for _, f := range rfs {
+				if f.Mode != "0600" {
+					t.Fatalf("runtime file %s mode=%q, want 0600", f.Path, f.Mode)
+				}
+				byPath[f.Path] = f
+			}
+
+			privRF, hasPriv := byPath[runtimeGitSigningKeyRelPath]
+			pubRF, hasPub := byPath[runtimeGitSigningPubRelPath]
+			cfgRF, hasCfg := byPath[runtimeGitConfigRelPath]
+			if !hasPriv || !hasPub || !hasCfg {
+				t.Fatalf("missing expected runtime files: %v", byPath)
+			}
+			if !strings.HasSuffix(privRF.Content, "\n") || privRF.Content != privPEM {
+				t.Fatalf("git/signing_key must end with trailing newline and match normalized PEM")
+			}
+			if pubRF.Content != pubLine+"\n" {
+				t.Fatalf("unexpected git/signing_key.pub content: %q", pubRF.Content)
+			}
+			for _, snippet := range []string{
+				`signingkey = "/run/litchi/runtime/git/signing_key"`,
+				"[gpg]\n\tformat = ssh",
+				"[commit]\n\tgpgsign = true",
+			} {
+				if !strings.Contains(cfgRF.Content, snippet) {
+					t.Fatalf("git/gitconfig missing %q:\n%s", snippet, cfgRF.Content)
+				}
+			}
+		})
+	}
+
+	// Passphrase-protected private key gracefully degrades to unsigned while keeping Name & Email.
+	encBlock, err := ssh.MarshalPrivateKeyWithPassphrase(priv, "enc", []byte("secret-passphrase"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encPath := filepath.Join(sshDir, "id_encrypted")
+	if err := os.WriteFile(encPath, pem.EncodeToMemory(encBlock), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(encPath+".pub", []byte(pubLine+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	writeGitConfig("~/.ssh/id_encrypted.pub", "true")
+	degraded := CollectLocalGitIdentity(home, "")
+	if degraded.SigningEnabled {
+		t.Fatalf("expected encrypted key to degrade to SigningEnabled=false")
+	}
+	if degraded.Name != "Ada Lovelace" || degraded.Email != "ada@example.com" {
+		t.Fatalf("expected Name & Email preserved on fallback, got name=%q email=%q", degraded.Name, degraded.Email)
+	}
+	rfs, _, _, ok := BuildGitIdentityRuntime(degraded)
+	if !ok || len(rfs) != 1 || rfs[0].Path != runtimeGitConfigRelPath {
+		t.Fatalf("expected single unsigned git/gitconfig on fallback, got ok=%v len=%d", ok, len(rfs))
 	}
 }
