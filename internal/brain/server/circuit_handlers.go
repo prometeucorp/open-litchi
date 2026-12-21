@@ -1201,6 +1201,9 @@ func (m *Module) handleWorkspaceFollowup(w http.ResponseWriter, r *http.Request)
 		repoURL        string
 		branch         string
 		prURL          string
+		fetchRef       string
+		headRepoURL    string
+		headSHA        string
 		threadTitle    string
 		actionAdapter  string
 	)
@@ -1218,6 +1221,7 @@ func (m *Module) handleWorkspaceFollowup(w http.ResponseWriter, r *http.Request)
 				RunID:         ws.LastRunID,
 			}}); iErr == nil {
 				if st, ok := inspected[id]; ok && isDestroyedOrMissingWorkspaceState(st) {
+					projectSlug = ""
 					existingEnvID = ""
 					existingRunID = ""
 					reuseWorkspace = false
@@ -1250,6 +1254,15 @@ func (m *Module) handleWorkspaceFollowup(w http.ResponseWriter, r *http.Request)
 			if prURL == "" {
 				prURL = followupPayloadString(pay, "pr_url")
 			}
+			if fetchRef == "" {
+				fetchRef = followupPayloadString(pay, "fetch_ref")
+			}
+			if headRepoURL == "" {
+				headRepoURL = followupPayloadString(pay, "head_repo_url")
+			}
+			if headSHA == "" {
+				headSHA = followupPayloadString(pay, "head_sha")
+			}
 			if actionAdapter == "" {
 				actionAdapter = firstNonEmpty(followupPayloadString(pay, "cli_adapter"), followupPayloadString(pay, "cli_harness"))
 			}
@@ -1271,11 +1284,28 @@ func (m *Module) handleWorkspaceFollowup(w http.ResponseWriter, r *http.Request)
 		if hb := strings.TrimSpace(th.GitHub.HeadBranch); hb != "" && (branch == "" || !reuseWorkspace) {
 			branch = hb
 		}
-		if prURL == "" && strings.EqualFold(strings.TrimSpace(th.GitHub.SubjectType), "PullRequest") {
-			prURL = firstNonEmpty(strings.TrimSpace(th.GitHub.HTMLURL), strings.TrimSpace(th.Permalink))
+		isPR := th.GitHub.Number > 0 && (th.ChannelKind == brainstore.ChannelKindGitHubPR || strings.EqualFold(strings.TrimSpace(th.GitHub.SubjectType), "PullRequest"))
+		if isPR {
+			if prURL == "" {
+				prURL = firstNonEmpty(strings.TrimSpace(th.GitHub.HTMLURL), strings.TrimSpace(th.Permalink))
+			}
+			fetchRef = fmt.Sprintf("refs/pull/%d/head", th.GitHub.Number)
+			if hurl := strings.TrimSpace(th.GitHub.HeadRepoCloneURL); hurl != "" {
+				headRepoURL = hurl
+			} else if hrf := strings.TrimSpace(th.GitHub.HeadRepoFullName); hrf != "" && headRepoURL == "" {
+				headRepoURL = "https://github.com/" + hrf + ".git"
+			}
+			if hsha := strings.TrimSpace(th.GitHub.HeadSHA); hsha != "" {
+				headSHA = hsha
+			}
 		}
 		if threadTitle == "" {
 			threadTitle = strings.TrimSpace(th.GitHub.Title)
+		}
+	}
+	if repoURL == "" {
+		if explicitRepo := circuit.ExtractExplicitRepoForThread(*th, msgs, prompt); explicitRepo != "" {
+			repoURL = "https://github.com/" + explicitRepo + ".git"
 		}
 	}
 
@@ -1290,17 +1320,18 @@ func (m *Module) handleWorkspaceFollowup(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	} else if !reuseWorkspace && (projectSlug == "" || strings.EqualFold(projectSlug, "auto")) {
-		if matched := circuit.ResolveProjectSlugForThread(projects, *th, msgs); matched != "" {
-			projectSlug = matched
+		if repoURL != "" {
+			projectSlug = circuit.MatchProjectByRepo(projects, repoURL)
+		} else {
+			projectSlug = circuit.ResolveProjectSlugForThread(projects, *th, msgs)
 		}
+	} else if strings.EqualFold(projectSlug, "auto") {
+		projectSlug = ""
 	}
 
 	if !reuseWorkspace && projectSlug == "" && repoURL == "" {
 		hub.WriteJSONError(w, http.StatusNotFound, "no project or repository found to launch workspace for thread")
 		return
-	}
-	if projectSlug == "" {
-		projectSlug = "auto"
 	}
 	if threadTitle == "" {
 		threadTitle = firstNonEmpty(
@@ -1321,6 +1352,9 @@ func (m *Module) handleWorkspaceFollowup(w http.ResponseWriter, r *http.Request)
 		RepoURL:               repoURL,
 		Branch:                branch,
 		PRURL:                 prURL,
+		FetchRef:              fetchRef,
+		HeadRepoURL:           headRepoURL,
+		HeadSHA:               headSHA,
 		ExistingEnvironmentID: existingEnvID,
 		ExistingRunID:         existingRunID,
 		ReuseWorkspace:        reuseWorkspace,

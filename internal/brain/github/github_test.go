@@ -1896,3 +1896,999 @@ func jsonNumberStr(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)
 }
+
+func TestClientPaginationNewestWindowAndCheckRunsMultiPage(t *testing.T) {
+	ctx := context.Background()
+	baseT := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+
+	var (
+		deepCommentPagesMu sync.Mutex
+		deepCommentPages   []string
+		evilHostHits       atomic.Int32
+	)
+
+	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		evilHostHits.Add(1)
+		writeJSONResp(w, http.StatusOK, []any{})
+	}))
+	defer evilSrv.Close()
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page := 1
+		if p := strings.TrimSpace(r.URL.Query().Get("page")); p != "" {
+			_ = json.Unmarshal([]byte(p), &page)
+		}
+		switch r.URL.Path {
+		// 1. 3-page sequential Link rel="next" pagination (230 issue comments total).
+		case "/repos/acme/app/issues/1/comments":
+			const total = 230
+			start := (page - 1) * 100
+			end := start + 100
+			if end > total {
+				end = total
+			}
+			var out []map[string]any
+			for i := start; i < end; i++ {
+				id := i + 1
+				out = append(out, map[string]any{
+					"id":         id,
+					"body":       "comment-" + jsonNumberStr(id),
+					"user":       map[string]any{"login": "user"},
+					"created_at": baseT.Add(time.Duration(id) * time.Second).Format(time.RFC3339),
+				})
+			}
+			if end < total {
+				w.Header().Set("Link", `<`+srvURL+`/repos/acme/app/issues/1/comments?per_page=100&page=`+jsonNumberStr(page+1)+`>; rel="next"`)
+			}
+			writeJSONResp(w, http.StatusOK, out)
+
+		// 2. 15-page (>10 maxPages) bounded jump pagination (1,420 comments -> page 1 + pages 7..15 = 10 requests!).
+		case "/repos/acme/app/issues/2/comments":
+			deepCommentPagesMu.Lock()
+			deepCommentPages = append(deepCommentPages, r.URL.Query().Get("page"))
+			deepCommentPagesMu.Unlock()
+
+			const total = 1420
+			const lastPage = 15
+			start := (page - 1) * 100
+			end := start + 100
+			if end > total {
+				end = total
+			}
+			var out []map[string]any
+			for i := start; i < end; i++ {
+				id := i + 1
+				out = append(out, map[string]any{
+					"id":         id,
+					"body":       "deep-comment-" + jsonNumberStr(id),
+					"user":       map[string]any{"login": "user"},
+					"created_at": baseT.Add(time.Duration(id) * time.Second).Format(time.RFC3339),
+				})
+			}
+			if page < lastPage {
+				w.Header().Set("Link",
+					`<`+srvURL+`/repos/acme/app/issues/2/comments?per_page=100&page=`+jsonNumberStr(page+1)+`>; rel="next", `+
+						`<`+srvURL+`/repos/acme/app/issues/2/comments?per_page=100&page=15>; rel="last"`)
+			}
+			writeJSONResp(w, http.StatusOK, out)
+
+		// 3. Reviews & inline review comments across 2 pages (120 items each).
+		case "/repos/acme/app/pulls/3/reviews":
+			var out []map[string]any
+			if page == 1 {
+				for i := 1; i <= 100; i++ {
+					out = append(out, map[string]any{
+						"id":           i,
+						"body":         "review-" + jsonNumberStr(i),
+						"state":        "COMMENTED",
+						"user":         map[string]any{"login": "rev1"},
+						"submitted_at": baseT.Add(time.Duration(i) * time.Second).Format(time.RFC3339),
+					})
+				}
+				w.Header().Set("Link", `<`+srvURL+`/repos/acme/app/pulls/3/reviews?per_page=100&page=2>; rel="next", <`+srvURL+`/repos/acme/app/pulls/3/reviews?per_page=100&page=2>; rel="last"`)
+			} else {
+				out = append(out, map[string]any{
+					"id":           101,
+					"body":         "blocking change request on page 2",
+					"state":        "CHANGES_REQUESTED",
+					"user":         map[string]any{"login": "rev2"},
+					"submitted_at": baseT.Add(200 * time.Second).Format(time.RFC3339),
+				})
+			}
+			writeJSONResp(w, http.StatusOK, out)
+
+		case "/repos/acme/app/pulls/3/comments":
+			var out []map[string]any
+			if page == 1 {
+				for i := 1; i <= 100; i++ {
+					out = append(out, map[string]any{
+						"id":         i,
+						"path":       "main.go",
+						"line":       i,
+						"body":       "inline-" + jsonNumberStr(i),
+						"user":       map[string]any{"login": "rev1"},
+						"created_at": baseT.Add(time.Duration(i) * time.Second).Format(time.RFC3339),
+					})
+				}
+				w.Header().Set("Link", `<`+srvURL+`/repos/acme/app/pulls/3/comments?per_page=100&page=2>; rel="next"`)
+			} else {
+				out = append(out, map[string]any{
+					"id":         101,
+					"path":       "handler.go",
+					"line":       42,
+					"body":       "newest-inline-on-page-2",
+					"user":       map[string]any{"login": "rev2"},
+					"created_at": baseT.Add(200 * time.Second).Format(time.RFC3339),
+				})
+			}
+			writeJSONResp(w, http.StatusOK, out)
+
+		// 4. Cross-origin Link header defense: must NEVER forward bearer token to evilSrv.URL!
+		case "/repos/acme/app/issues/4/comments":
+			w.Header().Set("Link", `<`+evilSrv.URL+`/repos/acme/app/issues/4/comments?page=2>; rel="next"`)
+			writeJSONResp(w, http.StatusOK, []map[string]any{
+				{"id": 1, "body": "safe-page-1", "user": map[string]any{"login": "alice"}, "created_at": baseT.Format(time.RFC3339)},
+			})
+
+		// 5. Multi-page /check-runs: 100 passing checks on page 1, 1 failing check on page 2!
+		case "/repos/acme/app/commits/sha_101_checks/check-runs":
+			if page == 1 {
+				runs := make([]map[string]any, 0, 100)
+				for i := 1; i <= 100; i++ {
+					runs = append(runs, map[string]any{
+						"id":           i,
+						"name":         "job-" + jsonNumberStr(i),
+						"status":       "completed",
+						"conclusion":   "success",
+						"completed_at": baseT.Format(time.RFC3339),
+					})
+				}
+				w.Header().Set("Link", `<`+srvURL+`/repos/acme/app/commits/sha_101_checks/check-runs?per_page=100&page=2>; rel="next"`)
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"total_count": 101,
+					"check_runs":  runs,
+				})
+				return
+			}
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"total_count": 101,
+				"check_runs": []map[string]any{
+					{
+						"id":           101,
+						"name":         "page2-critical-e2e",
+						"status":       "completed",
+						"conclusion":   "failure",
+						"completed_at": baseT.Add(time.Minute).Format(time.RFC3339),
+					},
+				},
+			})
+		case "/repos/acme/app/commits/sha_101_checks/status":
+			writeJSONResp(w, http.StatusOK, map[string]any{"state": "", "statuses": []any{}})
+
+		default:
+			writeJSONResp(w, http.StatusNotFound, map[string]any{"message": "unhandled " + r.URL.Path})
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	cli := braingithub.NewClient(braingithub.ClientOptions{
+		HTTPClient:     srv.Client(),
+		DefaultAPIBase: srv.URL,
+		LookupSecret: func(_ context.Context, key string) (string, bool) {
+			if key == "GITHUB_TOKEN" {
+				return "ghp_pagetoken12345678", true
+			}
+			return "", false
+		},
+	})
+
+	// 1. Requesting limit=50 on a 230-comment issue returns the NEWEST 50 comments (#181..#230)!
+	newest50, err := cli.ListIssueComments(ctx, srv.URL, "vault", "acme", "app", 1, 50)
+	if err != nil || len(newest50) != 50 {
+		t.Fatalf("expected 50 comments, got len=%d err=%v", len(newest50), err)
+	}
+	if newest50[0].ID != 181 || newest50[49].ID != 230 {
+		t.Fatalf("expected newest window [181..230], got first=%d last=%d", newest50[0].ID, newest50[49].ID)
+	}
+
+	// Requesting limit=250 returns all 230 comments.
+	all230, err := cli.ListIssueComments(ctx, srv.URL, "vault", "acme", "app", 1, 250)
+	if err != nil || len(all230) != 230 || all230[0].ID != 1 || all230[229].ID != 230 {
+		t.Fatalf("expected all 230 comments, got len=%d err=%v", len(all230), err)
+	}
+
+	// 2. 15-page thread jumps from page 1 directly to page 7..15 (10 bounded requests) and includes newest comment #1420!
+	deep, err := cli.ListIssueComments(ctx, srv.URL, "vault", "acme", "app", 2, 250)
+	if err != nil || len(deep) != 250 {
+		t.Fatalf("expected 250 newest comments from 15-page thread, got len=%d err=%v", len(deep), err)
+	}
+	if deep[len(deep)-1].ID != 1420 {
+		t.Fatalf("expected newest comment #1420 included, got %d", deep[len(deep)-1].ID)
+	}
+	deepCommentPagesMu.Lock()
+	fetchedPages := append([]string(nil), deepCommentPages...)
+	deepCommentPagesMu.Unlock()
+	if len(fetchedPages) != 10 || fetchedPages[0] != "1" || fetchedPages[1] != "7" || fetchedPages[9] != "15" {
+		t.Fatalf("expected bounded 10-page jump [1, 7..15], got %v", fetchedPages)
+	}
+
+	// 3. Reviews & inline comments fetch page 2 so newest blocking review and inline feedback are included!
+	revs, err := cli.ListPullReviews(ctx, srv.URL, "vault", "acme", "app", 3, 250)
+	if err != nil || len(revs) != 101 || revs[100].State != "CHANGES_REQUESTED" {
+		t.Fatalf("expected 101 reviews including page-2 CHANGES_REQUESTED, got len=%d err=%v", len(revs), err)
+	}
+	rcs, err := cli.ListPullReviewComments(ctx, srv.URL, "vault", "acme", "app", 3, 250)
+	if err != nil || len(rcs) != 101 || rcs[100].Body != "newest-inline-on-page-2" {
+		t.Fatalf("expected 101 inline review comments including page 2, got len=%d err=%v", len(rcs), err)
+	}
+
+	// 4. Cross-origin Link header never receives requests.
+	safeComms, err := cli.ListIssueComments(ctx, srv.URL, "vault", "acme", "app", 4, 50)
+	if err != nil || len(safeComms) != 1 || evilHostHits.Load() != 0 {
+		t.Fatalf("expected cross-origin Link ignored (evilHits=%d), len=%d err=%v", evilHostHits.Load(), len(safeComms), err)
+	}
+
+	// 5. Multi-page /check-runs catches failing job on page 2!
+	ci, err := cli.GetCombinedCIStatus(ctx, srv.URL, "vault", "acme", "app", "sha_101_checks")
+	if err != nil {
+		t.Fatalf("GetCombinedCIStatus multi-page: %v", err)
+	}
+	if ci.State != "failure" || ci.TotalCount != 101 || len(ci.FailedChecks) != 1 || ci.FailedChecks[0].Name != "page2-critical-e2e" {
+		t.Fatalf("expected page-2 failing check captured, got %+v", ci)
+	}
+}
+
+func TestComputeCombinedReviewDecisionAndForkMetadata(t *testing.T) {
+	t0 := time.Date(2026, 11, 2, 12, 0, 0, 0, time.UTC)
+	pr := &braingithub.PullRequest{
+		Number: 42,
+		User:   braingithub.GitHubUser{Login: "author"},
+	}
+
+	// 1. Reviewer A requests changes at t1, Reviewer B approves later at t2 -> MUST stay CHANGES_REQUESTED!
+	got := braingithub.ComputeCombinedReviewDecision(pr, []braingithub.PullReview{
+		{ID: 1, User: braingithub.GitHubUser{Login: "alice"}, State: "CHANGES_REQUESTED", SubmittedAt: t0},
+		{ID: 2, User: braingithub.GitHubUser{Login: "bob"}, State: "APPROVED", SubmittedAt: t0.Add(time.Minute)},
+	})
+	if got != "CHANGES_REQUESTED" {
+		t.Fatalf("expected blocked PR to report CHANGES_REQUESTED, got %q", got)
+	}
+
+	// 2. Reviewer A requests changes, then leaves a COMMENTED review -> MUST NOT overwrite CHANGES_REQUESTED!
+	got = braingithub.ComputeCombinedReviewDecision(pr, []braingithub.PullReview{
+		{ID: 1, User: braingithub.GitHubUser{Login: "alice"}, State: "CHANGES_REQUESTED", SubmittedAt: t0},
+		{ID: 2, User: braingithub.GitHubUser{Login: "alice"}, State: "COMMENTED", Body: "Follow-up note", SubmittedAt: t0.Add(time.Minute)},
+	})
+	if got != "CHANGES_REQUESTED" {
+		t.Fatalf("expected COMMENTED not to clear CHANGES_REQUESTED, got %q", got)
+	}
+
+	// 3. Reviewer A's CHANGES_REQUESTED is DISMISSED, Reviewer B APPROVED -> APPROVED!
+	got = braingithub.ComputeCombinedReviewDecision(pr, []braingithub.PullReview{
+		{ID: 1, User: braingithub.GitHubUser{Login: "alice"}, State: "CHANGES_REQUESTED", SubmittedAt: t0},
+		{ID: 2, User: braingithub.GitHubUser{Login: "alice"}, State: "DISMISSED", SubmittedAt: t0.Add(time.Minute)},
+		{ID: 3, User: braingithub.GitHubUser{Login: "bob"}, State: "APPROVED", SubmittedAt: t0.Add(2 * time.Minute)},
+	})
+	if got != "APPROVED" {
+		t.Fatalf("expected DISMISSED change-request + Bob's approval to yield APPROVED, got %q", got)
+	}
+
+	// 4. Reviewer B APPROVED, then DISMISSED with no other reviewers -> "" (not stale APPROVED!).
+	got = braingithub.ComputeCombinedReviewDecision(pr, []braingithub.PullReview{
+		{ID: 1, User: braingithub.GitHubUser{Login: "bob"}, State: "APPROVED", SubmittedAt: t0},
+		{ID: 2, User: braingithub.GitHubUser{Login: "bob"}, State: "DISMISSED", SubmittedAt: t0.Add(time.Minute)},
+	})
+	if got != "" {
+		t.Fatalf("expected sole dismissed approval to yield empty decision, got %q", got)
+	}
+
+	// 5. Reviewer B APPROVED earlier, then author re-requested review from Bob -> REVIEW_REQUIRED!
+	prReRequested := &braingithub.PullRequest{
+		Number:             42,
+		User:               braingithub.GitHubUser{Login: "author"},
+		RequestedReviewers: []braingithub.GitHubUser{{Login: "bob"}},
+	}
+	got = braingithub.ComputeCombinedReviewDecision(prReRequested, []braingithub.PullReview{
+		{ID: 1, User: braingithub.GitHubUser{Login: "bob"}, State: "APPROVED", SubmittedAt: t0},
+	})
+	if got != "REVIEW_REQUIRED" {
+		t.Fatalf("expected re-requested sole approver to yield REVIEW_REQUIRED, got %q", got)
+	}
+
+	// 6. Reviewer A CHANGES_REQUESTED (and re-requested) + Reviewer B APPROVED -> still CHANGES_REQUESTED!
+	prBlockedReReq := &braingithub.PullRequest{
+		Number:             42,
+		User:               braingithub.GitHubUser{Login: "author"},
+		RequestedReviewers: []braingithub.GitHubUser{{Login: "alice"}},
+	}
+	got = braingithub.ComputeCombinedReviewDecision(prBlockedReReq, []braingithub.PullReview{
+		{ID: 1, User: braingithub.GitHubUser{Login: "alice"}, State: "CHANGES_REQUESTED", SubmittedAt: t0},
+		{ID: 2, User: braingithub.GitHubUser{Login: "bob"}, State: "APPROVED", SubmittedAt: t0.Add(time.Minute)},
+	})
+	if got != "CHANGES_REQUESTED" {
+		t.Fatalf("expected re-requested blocking reviewer to keep CHANGES_REQUESTED, got %q", got)
+	}
+
+	// 7. Requested team with only author self-comment -> REVIEW_REQUIRED!
+	prTeamReq := &braingithub.PullRequest{
+		Number:         42,
+		User:           braingithub.GitHubUser{Login: "author"},
+		RequestedTeams: []braingithub.PullRequestTeam{{ID: 9, Slug: "core-eng", Name: "Core Eng"}},
+	}
+	got = braingithub.ComputeCombinedReviewDecision(prTeamReq, []braingithub.PullReview{
+		{ID: 1, User: braingithub.GitHubUser{Login: "author"}, State: "COMMENTED", Body: "Self note", SubmittedAt: t0},
+	})
+	if got != "REVIEW_REQUIRED" {
+		t.Fatalf("expected requested team to yield REVIEW_REQUIRED, got %q", got)
+	}
+
+	// 8. End-to-end Manager hydration of Fork PR, Same-Repo PR, and Deleted-Fork PR + combined ReviewDecision!
+	ctx := context.Background()
+	bs := openTestStore(t)
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/user":
+			writeJSONResp(w, http.StatusOK, map[string]any{"id": 1, "login": "gusdev"})
+		case "/notifications":
+			writeJSONResp(w, http.StatusOK, []any{})
+		case "/users/gusdev/events":
+			writeJSONResp(w, http.StatusOK, []any{})
+		case "/search/issues":
+			if strings.Contains(r.URL.Query().Get("q"), "author:gusdev") {
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"items": []map[string]any{
+						{
+							"number":         501,
+							"title":          "Fork PR",
+							"state":          "open",
+							"html_url":       "https://github.com/acme/core/pull/501",
+							"repository_url": srvURL + "/repos/acme/core",
+							"user":           map[string]any{"login": "contributor"},
+							"updated_at":     t0,
+							"pull_request":   map[string]any{"html_url": "https://github.com/acme/core/pull/501"},
+						},
+						{
+							"number":         502,
+							"title":          "Deleted fork PR",
+							"state":          "open",
+							"html_url":       "https://github.com/acme/core/pull/502",
+							"repository_url": srvURL + "/repos/acme/core",
+							"user":           map[string]any{"login": "ghost"},
+							"updated_at":     t0,
+							"pull_request":   map[string]any{"html_url": "https://github.com/acme/core/pull/502"},
+						},
+						{
+							"number":         503,
+							"title":          "Same-repo PR",
+							"state":          "open",
+							"html_url":       "https://github.com/acme/core/pull/503",
+							"repository_url": srvURL + "/repos/acme/core",
+							"user":           map[string]any{"login": "gusdev"},
+							"updated_at":     t0,
+							"pull_request":   map[string]any{"html_url": "https://github.com/acme/core/pull/503"},
+						},
+					},
+				})
+				return
+			}
+			writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{}})
+		case "/repos/acme/core/pulls/501":
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"number":     501,
+				"title":      "Fork PR",
+				"state":      "open",
+				"html_url":   "https://github.com/acme/core/pull/501",
+				"user":       map[string]any{"login": "contributor"},
+				"created_at": t0,
+				"updated_at": t0,
+				"head": map[string]any{
+					"ref": "fix/from-fork",
+					"sha": "fork501sha",
+					"repo": map[string]any{
+						"full_name": "contributor/core",
+						"clone_url": "https://github.com/contributor/core.git",
+					},
+				},
+				"base": map[string]any{
+					"ref": "main",
+					"sha": "base000",
+					"repo": map[string]any{
+						"full_name": "acme/core",
+						"clone_url": "https://github.com/acme/core.git",
+					},
+				},
+			})
+		case "/repos/acme/core/pulls/501/reviews":
+			// Alice requested changes first, Bob approved later -> MUST hydrate as CHANGES_REQUESTED!
+			writeJSONResp(w, http.StatusOK, []map[string]any{
+				{"id": 1, "state": "CHANGES_REQUESTED", "body": "Blocking bug", "user": map[string]any{"login": "alice"}, "submitted_at": t0.Add(time.Minute)},
+				{"id": 2, "state": "APPROVED", "body": "Looks good to me", "user": map[string]any{"login": "bob"}, "submitted_at": t0.Add(2 * time.Minute)},
+			})
+		case "/repos/acme/core/pulls/502":
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"number":     502,
+				"title":      "Deleted fork PR",
+				"state":      "open",
+				"html_url":   "https://github.com/acme/core/pull/502",
+				"user":       map[string]any{"login": "ghost"},
+				"created_at": t0,
+				"updated_at": t0,
+				"head":       map[string]any{"ref": "patch-1", "sha": "deleted502sha", "repo": nil},
+				"base":       map[string]any{"ref": "main", "sha": "base000", "repo": map[string]any{"full_name": "acme/core"}},
+			})
+		case "/repos/acme/core/pulls/503":
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"number":     503,
+				"title":      "Same-repo PR",
+				"state":      "open",
+				"html_url":   "https://github.com/acme/core/pull/503",
+				"user":       map[string]any{"login": "gusdev"},
+				"created_at": t0,
+				"updated_at": t0,
+				"head":       map[string]any{"ref": "feat/internal", "sha": "same503sha", "repo": map[string]any{"full_name": "acme/core", "clone_url": "https://github.com/acme/core.git"}},
+				"base":       map[string]any{"ref": "main", "sha": "base000", "repo": map[string]any{"full_name": "acme/core"}},
+			})
+		default:
+			if strings.HasSuffix(r.URL.Path, "/comments") || strings.HasSuffix(r.URL.Path, "/reviews") {
+				writeJSONResp(w, http.StatusOK, []any{})
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/check-runs") {
+				writeJSONResp(w, http.StatusOK, map[string]any{"total_count": 0, "check_runs": []any{}})
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/status") {
+				writeJSONResp(w, http.StatusOK, map[string]any{"state": "", "statuses": []any{}})
+				return
+			}
+			writeJSONResp(w, http.StatusNotFound, map[string]any{"message": "unhandled " + r.URL.Path})
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	cli := braingithub.NewClient(braingithub.ClientOptions{
+		HTTPClient:     srv.Client(),
+		DefaultAPIBase: srv.URL,
+		LookupSecret: func(_ context.Context, key string) (string, bool) {
+			return "ghp_tok1234567890", key == "GITHUB_TOKEN"
+		},
+	})
+	mgr, err := braingithub.NewManager(ctx, braingithub.ManagerOptions{Store: bs, Client: cli})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	cfg := brainstore.DefaultGitHubAccountConfig("github:gusdev", "gusdev", "Gustavo")
+	cfg.APIBase = srv.URL
+	cfg.Enabled = true
+	_, _ = bs.UpsertGitHubAccountConfig(ctx, cfg)
+
+	if synced, err := mgr.ForceSync(ctx, "github:gusdev"); err != nil || synced != 3 {
+		t.Fatalf("expected 3 PRs synced, got %d err=%v", synced, err)
+	}
+	threads, _ := bs.ListThreads(ctx, brainstore.ThreadFilter{Profile: "github:gusdev"})
+	byTS := make(map[string]brainstore.IncomingThread, len(threads))
+	for _, th := range threads {
+		byTS[th.ThreadTS] = th
+	}
+
+	p501 := byTS["pr:501"]
+	if p501.GitHub == nil || !p501.GitHub.IsFork ||
+		p501.GitHub.HeadRepoFullName != "contributor/core" ||
+		p501.GitHub.HeadRepoCloneURL != "https://github.com/contributor/core.git" ||
+		p501.GitHub.ReviewDecision != "CHANGES_REQUESTED" {
+		t.Fatalf("unexpected fork PR #501 meta: %+v", p501.GitHub)
+	}
+	p502 := byTS["pr:502"]
+	if p502.GitHub == nil || !p502.GitHub.IsFork || p502.GitHub.HeadRepoFullName != "" || p502.GitHub.HeadRepoCloneURL != "" {
+		t.Fatalf("unexpected deleted-fork PR #502 meta: %+v", p502.GitHub)
+	}
+	p503 := byTS["pr:503"]
+	if p503.GitHub == nil || p503.GitHub.IsFork || p503.GitHub.HeadRepoFullName != "acme/core" {
+		t.Fatalf("expected same-repo PR #503 IsFork=false, got %+v", p503.GitHub)
+	}
+}
+
+func TestManagerCIRerunPeriodicRecheckOnPRAndBranch(t *testing.T) {
+	ctx := context.Background()
+	bs := openTestStore(t)
+
+	baseT := time.Date(2026, 11, 5, 15, 0, 0, 0, time.UTC)
+	var (
+		mu             sync.Mutex
+		nowClock       = baseT
+		prConclusion   = "failure"
+		prCompletedAt  = baseT.Add(2 * time.Minute)
+		brConclusion   = "failure"
+		brCompletedAt  = baseT.Add(2 * time.Minute)
+		emitBranchEv   = true
+		prCheckCalls   atomic.Int32
+		brCheckCalls   atomic.Int32
+	)
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		pConc := prConclusion
+		pComp := prCompletedAt
+		bConc := brConclusion
+		bComp := brCompletedAt
+		withBrEv := emitBranchEv
+		mu.Unlock()
+
+		switch r.URL.Path {
+		case "/user":
+			writeJSONResp(w, http.StatusOK, map[string]any{"id": 1, "login": "gusdev"})
+		case "/notifications":
+			writeJSONResp(w, http.StatusOK, []any{})
+		case "/search/issues":
+			if strings.Contains(r.URL.Query().Get("q"), "author:gusdev") {
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"items": []map[string]any{{
+						"number":         601,
+						"title":          "Rerun CI PR",
+						"state":          "open",
+						"html_url":       "https://github.com/acme/app/pull/601",
+						"repository_url": srvURL + "/repos/acme/app",
+						"user":           map[string]any{"login": "gusdev"},
+						"created_at":     baseT,
+						"updated_at":     baseT.Add(2 * time.Minute), // NEVER changes across reruns!
+						"pull_request":   map[string]any{"html_url": "https://github.com/acme/app/pull/601"},
+					}},
+				})
+				return
+			}
+			writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{}})
+		case "/repos/acme/app/pulls/601":
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"number":     601,
+				"title":      "Rerun CI PR",
+				"state":      "open",
+				"html_url":   "https://github.com/acme/app/pull/601",
+				"user":       map[string]any{"login": "gusdev"},
+				"created_at": baseT,
+				"updated_at": baseT.Add(2 * time.Minute), // NEVER changes across reruns!
+				"head":       map[string]any{"ref": "feat/rerun-pr", "sha": "sha_pr_rerun_same", "repo": map[string]any{"full_name": "acme/app"}},
+				"base":       map[string]any{"ref": "main", "sha": "0000", "repo": map[string]any{"full_name": "acme/app"}},
+			})
+		case "/repos/acme/app/issues/601/comments",
+			"/repos/acme/app/pulls/601/reviews",
+			"/repos/acme/app/pulls/601/comments":
+			writeJSONResp(w, http.StatusOK, []any{})
+		case "/repos/acme/app/commits/sha_pr_rerun_same/check-runs":
+			prCheckCalls.Add(1)
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"total_count": 1,
+				"check_runs": []map[string]any{{
+					"id":           1,
+					"name":         "flaky-e2e",
+					"status":       "completed",
+					"conclusion":   pConc,
+					"completed_at": pComp.Format(time.RFC3339),
+				}},
+			})
+		case "/repos/acme/app/commits/sha_pr_rerun_same/status":
+			writeJSONResp(w, http.StatusOK, map[string]any{"state": "", "statuses": []any{}})
+
+		case "/users/gusdev/events":
+			if !withBrEv {
+				writeJSONResp(w, http.StatusOK, []any{})
+				return
+			}
+			writeJSONResp(w, http.StatusOK, []map[string]any{{
+				"id":         "ev_br_rerun",
+				"type":       "PushEvent",
+				"created_at": baseT.Add(time.Minute),
+				"repo":       map[string]any{"name": "acme/app"},
+				"payload":    map[string]any{"ref": "refs/heads/feat/rerun-branch", "head": "sha_br_rerun_same"},
+			}})
+		case "/repos/acme/app/pulls":
+			writeJSONResp(w, http.StatusOK, []any{})
+		case "/repos/acme/app":
+			writeJSONResp(w, http.StatusOK, map[string]any{"default_branch": "main", "html_url": "https://github.com/acme/app"})
+		case "/repos/acme/app/branches/feat/rerun-branch":
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"name": "feat/rerun-branch",
+				"commit": map[string]any{
+					"sha":    "sha_br_rerun_same",
+					"author": map[string]any{"login": "gusdev"},
+					"commit": map[string]any{
+						"message": "Branch commit",
+						"author":  map[string]any{"name": "Gustavo", "date": baseT.Add(time.Minute)},
+					},
+				},
+			})
+		case "/repos/acme/app/commits/sha_br_rerun_same/check-runs":
+			brCheckCalls.Add(1)
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"total_count": 1,
+				"check_runs": []map[string]any{{
+					"id":           2,
+					"name":         "unit-suite",
+					"status":       "completed",
+					"conclusion":   bConc,
+					"completed_at": bComp.Format(time.RFC3339),
+				}},
+			})
+		case "/repos/acme/app/commits/sha_br_rerun_same/status":
+			writeJSONResp(w, http.StatusOK, map[string]any{"state": "", "statuses": []any{}})
+		default:
+			writeJSONResp(w, http.StatusNotFound, map[string]any{"message": "unhandled " + r.URL.Path})
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	cli := braingithub.NewClient(braingithub.ClientOptions{
+		HTTPClient:     srv.Client(),
+		DefaultAPIBase: srv.URL,
+		LookupSecret: func(_ context.Context, key string) (string, bool) {
+			return "ghp_tok1234567890", key == "GITHUB_TOKEN"
+		},
+	})
+
+	var stagesMu sync.Mutex
+	var hydratedTS []string
+	mgr, err := braingithub.NewManager(ctx, braingithub.ManagerOptions{
+		Store:                 bs,
+		Client:                cli,
+		CIFailureRecheckTTL:   60 * time.Second,
+		CICompletedRecheckTTL: 180 * time.Second,
+		Now: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return nowClock
+		},
+		OnThreadUpsert: func(th *brainstore.IncomingThread, _ []brainstore.ThreadMessage, _ []string, stage string) {
+			if stage == "hydrated" {
+				stagesMu.Lock()
+				hydratedTS = append(hydratedTS, th.ThreadTS)
+				stagesMu.Unlock()
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	cfg := brainstore.DefaultGitHubAccountConfig("github:gusdev", "gusdev", "Gustavo")
+	cfg.APIBase = srv.URL
+	cfg.Enabled = true
+	_, _ = bs.UpsertGitHubAccountConfig(ctx, cfg)
+
+	// Poll 1 (t=0): Both PR #601 and branch:feat/rerun-branch ingest with CIStatus="failure".
+	if synced, err := mgr.ForceSync(ctx, "github:gusdev"); err != nil || synced != 2 {
+		t.Fatalf("Poll 1 expected 2 synced threads, got %d err=%v", synced, err)
+	}
+
+	// Poll 2 (t+15s, < 60s failure TTL): 0 check-run calls while inside TTL!
+	prCheckCalls.Store(0)
+	brCheckCalls.Store(0)
+	mu.Lock()
+	nowClock = baseT.Add(15 * time.Second)
+	mu.Unlock()
+	if synced, err := mgr.ForceSync(ctx, "github:gusdev"); err != nil || synced != 0 {
+		t.Fatalf("Poll 2 expected 0 synced inside TTL, got %d err=%v", synced, err)
+	}
+	if prCheckCalls.Load() != 0 || brCheckCalls.Load() != 0 {
+		t.Fatalf("expected 0 CI calls inside 60s failure TTL, got pr=%d br=%d", prCheckCalls.Load(), brCheckCalls.Load())
+	}
+
+	// Workflow rerun on the SAME SHA turns both PR #601 and branch green WITHOUT touching UpdatedAt,
+	// AND branch push event ages out of /users/gusdev/events (testing stale watermark CI sweep too!).
+	mu.Lock()
+	prConclusion = "success"
+	prCompletedAt = baseT.Add(5 * time.Minute)
+	brConclusion = "success"
+	brCompletedAt = baseT.Add(5 * time.Minute)
+	emitBranchEv = false
+	nowClock = baseT.Add(65 * time.Second) // >= 60s failure TTL
+	mu.Unlock()
+
+	stagesMu.Lock()
+	hydratedTS = nil
+	stagesMu.Unlock()
+
+	if synced, err := mgr.ForceSync(ctx, "github:gusdev"); err != nil || synced != 2 {
+		t.Fatalf("Poll 3 expected both PR and branch CI reruns detected (synced=2), got %d err=%v", synced, err)
+	}
+	if prCheckCalls.Load() != 1 || brCheckCalls.Load() != 1 {
+		t.Fatalf("expected 1 CI recheck each after 60s TTL, got pr=%d br=%d", prCheckCalls.Load(), brCheckCalls.Load())
+	}
+
+	threads, _ := bs.ListThreads(ctx, brainstore.ThreadFilter{Profile: "github:gusdev"})
+	for _, th := range threads {
+		if th.GitHub == nil || th.GitHub.CIStatus != "success" || th.GitHub.CIFailedCount != 0 || th.GitHub.CIPassedCount != 1 {
+			t.Fatalf("expected %s updated to CIStatus=success after rerun, got %+v", th.ThreadTS, th.GitHub)
+		}
+		_, msgs, _ := bs.GetThreadDetail(ctx, th.ID)
+		last := msgs[len(msgs)-1]
+		if last.Source != "gh_ci_success" || !strings.Contains(last.RenderedText, "✅ CI passed") {
+			t.Fatalf("expected latest message on %s to be gh_ci_success, got %+v", th.ThreadTS, last)
+		}
+	}
+	stagesMu.Lock()
+	gotHydrated := len(hydratedTS)
+	stagesMu.Unlock()
+	if gotHydrated != 2 {
+		t.Fatalf("expected 2 stage='hydrated' notifications on rerun recovery, got %v", hydratedTS)
+	}
+}
+
+func TestManagerDismissedTombstoneWakeupsZeroLoopAndNotificationIDSurvival(t *testing.T) {
+	ctx := context.Background()
+	bs := openTestStore(t)
+
+	baseT := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
+	var (
+		mu             sync.Mutex
+		prTitle        = "Initial PR title"
+		prBody         = "Initial body without handle"
+		prState        = "open"
+		prUpdatedAt    = baseT.Add(2 * time.Minute)
+		reviewReqLogin = ""
+		emitNotifs     = true
+		detailCalls    atomic.Int32
+	)
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		title := prTitle
+		body := prBody
+		state := prState
+		updAt := prUpdatedAt
+		reqRev := reviewReqLogin
+		withNotifs := emitNotifs
+		mu.Unlock()
+
+		switch r.URL.Path {
+		case "/user":
+			writeJSONResp(w, http.StatusOK, map[string]any{"id": 1, "login": "gusdev", "name": "Gustavo"})
+		case "/notifications":
+			if !withNotifs {
+				writeJSONResp(w, http.StatusOK, []any{})
+				return
+			}
+			writeJSONResp(w, http.StatusOK, []map[string]any{{
+				"id":         "notif_pr_707",
+				"unread":     true,
+				"reason":     "comment",
+				"updated_at": updAt.Format(time.RFC3339),
+				"repository": map[string]any{"full_name": "acme/core"},
+				"subject": map[string]any{
+					"title": title,
+					"url":   srvURL + "/repos/acme/core/pulls/707",
+					"type":  "PullRequest",
+				},
+			}})
+		case "/search/issues":
+			q := r.URL.Query().Get("q")
+			if strings.Contains(q, "review-requested:gusdev") {
+				if reqRev == "gusdev" && state == "open" {
+					writeJSONResp(w, http.StatusOK, map[string]any{
+						"items": []map[string]any{{
+							"number":         707,
+							"title":          title,
+							"state":          state,
+							"html_url":       "https://github.com/acme/core/pull/707",
+							"repository_url": srvURL + "/repos/acme/core",
+							"user":           map[string]any{"login": "teammate"},
+							"created_at":     baseT.Format(time.RFC3339),
+							"updated_at":     updAt.Format(time.RFC3339),
+							"pull_request":   map[string]any{"html_url": "https://github.com/acme/core/pull/707"},
+						}},
+					})
+					return
+				}
+				writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{}})
+				return
+			}
+			if strings.Contains(q, "author:gusdev") {
+				// Return PR #707 in search as well so Search-only polls (with notifications empty) exercise discovery!
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"items": []map[string]any{{
+						"number":         707,
+						"title":          title,
+						"state":          state,
+						"html_url":       "https://github.com/acme/core/pull/707",
+						"repository_url": srvURL + "/repos/acme/core",
+						"user":           map[string]any{"login": "teammate"},
+						"created_at":     baseT.Format(time.RFC3339),
+						"updated_at":     updAt.Format(time.RFC3339),
+						"pull_request":   map[string]any{"html_url": "https://github.com/acme/core/pull/707"},
+					}},
+				})
+				return
+			}
+			writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{}})
+		case "/repos/acme/core/pulls/707":
+			detailCalls.Add(1)
+			var reqReviewers []map[string]any
+			if reqRev != "" {
+				reqReviewers = []map[string]any{{"login": reqRev}}
+			}
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"number":              707,
+				"title":               title,
+				"body":                body,
+				"state":               state,
+				"html_url":            "https://github.com/acme/core/pull/707",
+				"user":                map[string]any{"login": "teammate", "name": "Teammate"},
+				"requested_reviewers": reqReviewers,
+				"created_at":          baseT.Format(time.RFC3339),
+				"updated_at":          updAt.Format(time.RFC3339),
+				"head":                map[string]any{"ref": "feat/tombstone", "sha": "sha_707_v1", "repo": map[string]any{"full_name": "acme/core"}},
+				"base":                map[string]any{"ref": "main", "sha": "0000", "repo": map[string]any{"full_name": "acme/core"}},
+			})
+		case "/repos/acme/core/issues/707/comments",
+			"/repos/acme/core/pulls/707/reviews",
+			"/repos/acme/core/pulls/707/comments":
+			detailCalls.Add(1)
+			writeJSONResp(w, http.StatusOK, []any{})
+		case "/repos/acme/core/commits/sha_707_v1/check-runs":
+			detailCalls.Add(1)
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"total_count": 1,
+				"check_runs": []map[string]any{{
+					"id":           1,
+					"name":         "unit",
+					"status":       "completed",
+					"conclusion":   "success",
+					"completed_at": baseT.Add(time.Minute).Format(time.RFC3339),
+				}},
+			})
+		case "/repos/acme/core/commits/sha_707_v1/status":
+			detailCalls.Add(1)
+			writeJSONResp(w, http.StatusOK, map[string]any{"state": "success", "statuses": []any{}})
+		case "/users/gusdev/events":
+			writeJSONResp(w, http.StatusOK, []any{})
+		default:
+			writeJSONResp(w, http.StatusNotFound, map[string]any{"message": "unhandled " + r.URL.Path})
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	cli := braingithub.NewClient(braingithub.ClientOptions{
+		HTTPClient:     srv.Client(),
+		DefaultAPIBase: srv.URL,
+		LookupSecret: func(_ context.Context, key string) (string, bool) {
+			return "ghp_tok1234567890", key == "GITHUB_TOKEN"
+		},
+	})
+	mgr, err := braingithub.NewManager(ctx, braingithub.ManagerOptions{
+		Store:  bs,
+		Client: cli,
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	cfg := brainstore.DefaultGitHubAccountConfig("github:gusdev", "gusdev", "Gustavo")
+	cfg.APIBase = srv.URL
+	cfg.Enabled = true
+	_, _ = bs.UpsertGitHubAccountConfig(ctx, cfg)
+
+	// 1. Initial sync via Notification -> NotificationID="notif_pr_707" stored in SQLite.
+	if synced, err := mgr.ForceSync(ctx, "github:gusdev"); err != nil || synced != 1 {
+		t.Fatalf("Poll 1 expected synced=1, got %d err=%v", synced, err)
+	}
+	threads, _ := bs.ListThreads(ctx, brainstore.ThreadFilter{Profile: "github:gusdev"})
+	if len(threads) != 1 || threads[0].GitHub == nil || threads[0].GitHub.NotificationID != "notif_pr_707" {
+		t.Fatalf("expected PR #707 with NotificationID=notif_pr_707, got %+v", threads)
+	}
+
+	// 2. Subsequent Search-only update (/notifications returns empty, PR title updated):
+	// NotificationID MUST survive in SQLite!
+	mu.Lock()
+	emitNotifs = false
+	prTitle = "Updated PR title via Search"
+	prUpdatedAt = baseT.Add(5 * time.Minute)
+	mu.Unlock()
+	if synced, err := mgr.ForceSync(ctx, "github:gusdev"); err != nil || synced != 1 {
+		t.Fatalf("Poll 2 expected synced=1 on search update, got %d err=%v", synced, err)
+	}
+	threads, _ = bs.ListThreads(ctx, brainstore.ThreadFilter{Profile: "github:gusdev"})
+	if len(threads) != 1 || threads[0].GitHub == nil || threads[0].GitHub.NotificationID != "notif_pr_707" {
+		t.Fatalf("expected NotificationID=notif_pr_707 preserved after search update, got %+v", threads[0].GitHub)
+	}
+
+	// 3. Dismiss PR #707, then trigger a benign title/label bump (UpdatedAt advances, no new comment/SHA/CI/mention/review_request).
+	if _, err := bs.DeleteThread(ctx, threads[0].ID); err != nil {
+		t.Fatalf("DeleteThread: %v", err)
+	}
+	mgr.ForgetThreadWatermark("github:gusdev", "acme/core", "pr:707")
+
+	mu.Lock()
+	prTitle = "Benign label/title edit while dismissed"
+	prUpdatedAt = baseT.Add(10 * time.Minute)
+	mu.Unlock()
+
+	// First poll after benign bump inspects PR once, keeps it suppressed, and advances DismissedEventNs.
+	if synced, err := mgr.ForceSync(ctx, "github:gusdev"); err != nil || synced != 0 {
+		t.Fatalf("expected synced=0 on benign update of dismissed PR, got %d err=%v", synced, err)
+	}
+	if list, _ := bs.ListThreads(ctx, brainstore.ThreadFilter{Profile: "github:gusdev"}); len(list) != 0 {
+		t.Fatalf("expected dismissed PR to stay suppressed after benign bump, got %+v", list)
+	}
+	dAfterBenign, _ := bs.GetDismissedThread(ctx, "github:gusdev", "acme/core", "pr:707")
+	if dAfterBenign == nil || dAfterBenign.DismissedEventNs != baseT.Add(10*time.Minute).UnixNano() {
+		t.Fatalf("expected tombstone DismissedEventNs advanced to 10m, got %+v", dAfterBenign)
+	}
+
+	// Next poll (and even after evicting in-memory watermarks!) MUST make 0 detail API calls!
+	detailCalls.Store(0)
+	if synced, err := mgr.ForceSync(ctx, "github:gusdev"); err != nil || synced != 0 {
+		t.Fatalf("expected synced=0 on repeat poll, got %d err=%v", synced, err)
+	}
+	if got := detailCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 detail API calls on repeat poll after benign bump, got %d", got)
+	}
+	mgr.ClearProfileWatermarks("github:gusdev")
+	if synced, err := mgr.ForceSync(ctx, "github:gusdev"); err != nil || synced != 0 {
+		t.Fatalf("expected synced=0 after watermark clear, got %d err=%v", synced, err)
+	}
+	if got := detailCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 detail API calls via SQLite DismissedEventNs after watermark clear, got %d", got)
+	}
+
+	// 4. Wakeup on review_requested!
+	mu.Lock()
+	reviewReqLogin = "gusdev"
+	prUpdatedAt = baseT.Add(15 * time.Minute)
+	mu.Unlock()
+	if synced, err := mgr.ForceSync(ctx, "github:gusdev"); err != nil || synced != 1 {
+		t.Fatalf("expected dismissed PR to wake on review_requested (synced=1), got %d err=%v", synced, err)
+	}
+	threads, _ = bs.ListThreads(ctx, brainstore.ThreadFilter{Profile: "github:gusdev"})
+	if len(threads) != 1 || threads[0].UnreadCount != 1 || threads[0].GitHub.Reason != "review_requested" {
+		t.Fatalf("unexpected woken PR after review_requested: %+v (gh=%+v)", threads, threads[0].GitHub)
+	}
+
+	// 5. Dismiss again, then edit @gusdev into PR body -> wakes on @mention!
+	_, _ = bs.DeleteThread(ctx, threads[0].ID)
+	mgr.ForgetThreadWatermark("github:gusdev", "acme/core", "pr:707")
+	mu.Lock()
+	prBody = "CC @gusdev please verify edge case"
+	prUpdatedAt = baseT.Add(20 * time.Minute)
+	mu.Unlock()
+	if synced, err := mgr.ForceSync(ctx, "github:gusdev"); err != nil || synced != 1 {
+		t.Fatalf("expected dismissed PR to wake on body @mention (synced=1), got %d err=%v", synced, err)
+	}
+	threads, _ = bs.ListThreads(ctx, brainstore.ThreadFilter{Profile: "github:gusdev"})
+	if len(threads) != 1 || !threads[0].MentionsSelf || threads[0].UnreadCount != 1 {
+		t.Fatalf("unexpected woken PR after @mention: %+v", threads)
+	}
+
+	// 6. Close PR, sync, dismiss while closed, then reopen (closed -> open) -> wakes on reopen!
+	mu.Lock()
+	prState = "closed"
+	prUpdatedAt = baseT.Add(25 * time.Minute)
+	mu.Unlock()
+	if _, err := mgr.ForceSync(ctx, "github:gusdev"); err != nil {
+		t.Fatalf("sync closed PR: %v", err)
+	}
+	threads, _ = bs.ListThreads(ctx, brainstore.ThreadFilter{Profile: "github:gusdev"})
+	_, _ = bs.DeleteThread(ctx, threads[0].ID)
+	mgr.ForgetThreadWatermark("github:gusdev", "acme/core", "pr:707")
+
+	mu.Lock()
+	prState = "open"
+	prUpdatedAt = baseT.Add(30 * time.Minute)
+	mu.Unlock()
+	if synced, err := mgr.ForceSync(ctx, "github:gusdev"); err != nil || synced != 1 {
+		t.Fatalf("expected dismissed closed PR to wake on reopen (synced=1), got %d err=%v", synced, err)
+	}
+	threads, _ = bs.ListThreads(ctx, brainstore.ThreadFilter{Profile: "github:gusdev"})
+	if len(threads) != 1 || threads[0].GitHub.State != "open" || threads[0].UnreadCount != 1 {
+		t.Fatalf("unexpected woken PR after reopen: %+v (gh=%+v)", threads, threads[0].GitHub)
+	}
+}

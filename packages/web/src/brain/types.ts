@@ -726,6 +726,8 @@ export interface BrainProjectOption {
   id: string;
   slug?: string;
   name: string;
+  repo_url?: string;
+  repos?: Array<{ url?: string }>;
 }
 
 export interface BrainDraftDiff {

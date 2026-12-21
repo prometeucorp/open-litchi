@@ -406,3 +406,107 @@ build:
 		t.Fatalf("expected security check error for embedded credentials in .git/config, got: %v", err)
 	}
 }
+
+func TestPrePushHookAndSafeGitPushForkRemoteGuardrails(t *testing.T) {
+	tmp := t.TempDir()
+	bareOrigin := filepath.Join(tmp, "origin.git")
+	bareFork := filepath.Join(tmp, "fork.git")
+	workRepo := filepath.Join(tmp, "workspace")
+
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=tester@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=tester@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	if err := os.MkdirAll(bareOrigin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(bareOrigin, "init", "--bare", "-b", "main")
+	runGit(tmp, "clone", bareOrigin, workRepo)
+	runGit(workRepo, "checkout", "-b", "main")
+	if err := os.WriteFile(filepath.Join(workRepo, "README.md"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(workRepo, "add", ".")
+	runGit(workRepo, "commit", "-m", "initial")
+	runGit(workRepo, "push", "-u", "origin", "main")
+	originMainSHA := runGit(bareOrigin, "rev-parse", "refs/heads/main")
+
+	runGit(tmp, "clone", "--bare", bareOrigin, bareFork)
+	runGit(workRepo, "remote", "add", "fork", bareFork)
+	runGit(workRepo, "config", "branch.main.remote", "fork")
+	runGit(workRepo, "config", "branch.main.pushRemote", "fork")
+	runGit(workRepo, "config", "branch.main.merge", "refs/heads/main")
+
+	if err := InstallPrePushHook(workRepo, []string{"main", "master"}); err != nil {
+		t.Fatalf("InstallPrePushHook: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// 1. SafeGitPush with branch.main.pushRemote=fork defaults Remote to "fork" and allows fast-forward push on fork's main!
+	if err := os.WriteFile(filepath.Join(workRepo, "README.md"), []byte("v2-fork\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pushOut, err := SafeGitPush(ctx, workRepo, GitPushOptions{
+		CommitMessage:     "feat: push to fork main",
+		ProtectedBranches: []string{"main", "master"},
+	})
+	if err != nil {
+		t.Fatalf("SafeGitPush to distinct fork main failed: %v", err)
+	}
+	if gotFork := runGit(bareFork, "rev-parse", "refs/heads/main"); gotFork != pushOut.CommitSHA {
+		t.Fatalf("expected fork main at %s, got %s", pushOut.CommitSHA, gotFork)
+	}
+	if gotOrigin := runGit(bareOrigin, "rev-parse", "refs/heads/main"); gotOrigin != originMainSHA {
+		t.Fatalf("expected origin main untouched at %s, got %s", originMainSHA, gotOrigin)
+	}
+
+	// 2. Force-pushing or deleting `main` on `fork` MUST still be blocked by pre-push hook!
+	cmdDelFork := exec.Command("git", "push", "fork", ":refs/heads/main")
+	cmdDelFork.Dir = workRepo
+	if out, err := cmdDelFork.CombinedOutput(); err == nil {
+		t.Fatalf("expected deleting main on fork to be blocked, succeeded:\n%s", string(out))
+	}
+
+	// Create a divergent history and verify --force to fork main is blocked.
+	runGit(workRepo, "reset", "--hard", "HEAD~1")
+	if err := os.WriteFile(filepath.Join(workRepo, "README.md"), []byte("v2-diverged\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(workRepo, "add", ".")
+	runGit(workRepo, "commit", "-m", "divergent commit")
+	cmdForceFork := exec.Command("git", "push", "--force", "fork", "HEAD:refs/heads/main")
+	cmdForceFork.Dir = workRepo
+	if out, err := cmdForceFork.CombinedOutput(); err == nil {
+		t.Fatalf("expected force-pushing main on fork to be blocked, succeeded:\n%s", string(out))
+	}
+
+	// 3. Bypass check: if someone points `fork` at `origin`'s URL, pushing `main` MUST be blocked by both SafeGitPush and pre-push!
+	runGit(workRepo, "remote", "set-url", "fork", bareOrigin)
+	if _, err := SafeGitPush(ctx, workRepo, GitPushOptions{
+		Remote:            "fork",
+		RemoteBranch:      "main",
+		ProtectedBranches: []string{"main", "master"},
+	}); err == nil || !strings.Contains(err.Error(), "protected branch") {
+		t.Fatalf("expected SafeGitPush to block fork pointing at origin URL, got: %v", err)
+	}
+	cmdSneaky := exec.Command("git", "push", "fork", "HEAD:refs/heads/main")
+	cmdSneaky.Dir = workRepo
+	if out, err := cmdSneaky.CombinedOutput(); err == nil {
+		t.Fatalf("expected pre-push hook to block fork pointing at origin URL, succeeded:\n%s", string(out))
+	}
+}

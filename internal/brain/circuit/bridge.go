@@ -25,6 +25,9 @@ type WorkspaceLaunchInput struct {
 	RepoURL               string `json:"repo_url,omitempty"`
 	Branch                string `json:"branch,omitempty"`
 	PRURL                 string `json:"pr_url,omitempty"`
+	FetchRef              string `json:"fetch_ref,omitempty"`
+	HeadRepoURL           string `json:"head_repo_url,omitempty"`
+	HeadSHA               string `json:"head_sha,omitempty"`
 	ExistingEnvironmentID string `json:"existing_environment_id,omitempty"`
 	ExistingRunID         string `json:"existing_run_id,omitempty"`
 	ReuseWorkspace        bool   `json:"reuse_workspace"`

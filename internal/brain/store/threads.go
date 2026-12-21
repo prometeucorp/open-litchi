@@ -149,6 +149,9 @@ type DismissedThread struct {
 	DismissedEventNs int64     `json:"dismissed_event_ns"`
 	GHHeadSHA        string    `json:"gh_head_sha,omitempty"`
 	GHCIStatus       string    `json:"gh_ci_status,omitempty"`
+	GHState          string    `json:"gh_state,omitempty"`
+	GHReason         string    `json:"gh_reason,omitempty"`
+	MentionsSelf     bool      `json:"mentions_self,omitempty"`
 	DismissedAt      time.Time `json:"dismissed_at"`
 }
 
@@ -408,10 +411,22 @@ func (s *Store) UpsertThreadWithMessages(ctx context.Context, in UpsertThreadInp
 		var resurrectedFrom *DismissedThread
 		wokeByGitHubState := false
 
+		var existingGHMetaJSON string
 		err := tx.QueryRowContext(ctx, `
-			SELECT id, thread_ts FROM brain_slack_threads
+			SELECT id, thread_ts, github_meta_json FROM brain_slack_threads
 			WHERE profile = ? AND channel_id = ? AND thread_ts = ?
-		`, profile, channelID, threadTS).Scan(&threadID, &actualThreadTS)
+		`, profile, channelID, threadTS).Scan(&threadID, &actualThreadTS, &existingGHMetaJSON)
+		if err == nil && in.GitHub != nil && strings.TrimSpace(in.GitHub.NotificationID) == "" {
+			if trimmedPrev := strings.TrimSpace(existingGHMetaJSON); trimmedPrev != "" && trimmedPrev != "{}" && trimmedPrev != "null" {
+				var prevMeta GitHubThreadMeta
+				if json.Unmarshal([]byte(trimmedPrev), &prevMeta) == nil && strings.TrimSpace(prevMeta.NotificationID) != "" {
+					in.GitHub.NotificationID = strings.TrimSpace(prevMeta.NotificationID)
+					if b, mErr := json.Marshal(in.GitHub); mErr == nil && len(b) > 0 {
+						ghMetaJSON = string(b)
+					}
+				}
+			}
+		}
 
 		// If a GitHub Branch event arrives after an open PR thread for that same head_branch
 		// already exists in (profile, channel_id), route the event directly into the PR thread.
@@ -519,21 +534,84 @@ func (s *Store) UpsertThreadWithMessages(ctx context.Context, in UpsertThreadInp
 					hasNewerMsg = incomingEventNs > d.DismissedEventNs
 				}
 
+				inMentions := in.MentionsSelf || strings.EqualFold(strings.TrimSpace(in.CaptureReason), "mention")
+				var inState, inReason string
+				if in.GitHub != nil {
+					inState = strings.ToLower(strings.TrimSpace(in.GitHub.State))
+					inReason = strings.ToLower(strings.TrimSpace(in.GitHub.Reason))
+					if inReason == "" {
+						inReason = strings.ToLower(strings.TrimSpace(in.CaptureReason))
+					}
+					if inReason == "mention" || inReason == "team_mention" {
+						inMentions = true
+					}
+				}
+				hasNewerMention := inMentions && !d.MentionsSelf
+				if sourceType != ThreadSourceGitHub && in.GitHub == nil && hasNewerMention {
+					hasNewerMsg = true
+				}
+
 				hasNewerGH := false
-				if (sourceType == ThreadSourceGitHub || in.GitHub != nil) && in.GitHub != nil {
-					inSHA := strings.TrimSpace(in.GitHub.HeadSHA)
-					inCI := strings.ToLower(strings.TrimSpace(in.GitHub.CIStatus))
-					dSHA := strings.TrimSpace(d.GHHeadSHA)
-					dCI := strings.ToLower(strings.TrimSpace(d.GHCIStatus))
-					if inSHA != "" && !strings.EqualFold(inSHA, dSHA) {
+				if sourceType == ThreadSourceGitHub || in.GitHub != nil {
+					if hasNewerMention {
 						hasNewerGH = true
 					}
-					if inCI != "" && inCI != "pending" && !strings.EqualFold(inCI, dCI) {
-						hasNewerGH = true
+					if in.GitHub != nil {
+						inSHA := strings.TrimSpace(in.GitHub.HeadSHA)
+						inCI := strings.ToLower(strings.TrimSpace(in.GitHub.CIStatus))
+						dSHA := strings.TrimSpace(d.GHHeadSHA)
+						dCI := strings.ToLower(strings.TrimSpace(d.GHCIStatus))
+						dState := strings.ToLower(strings.TrimSpace(d.GHState))
+						dReason := strings.ToLower(strings.TrimSpace(d.GHReason))
+						if inSHA != "" && !strings.EqualFold(inSHA, dSHA) {
+							hasNewerGH = true
+						}
+						if inCI != "" && inCI != "pending" && !strings.EqualFold(inCI, dCI) {
+							hasNewerGH = true
+						}
+						if (inReason == "mention" || inReason == "team_mention") && dReason != "mention" && dReason != "team_mention" {
+							hasNewerGH = true
+						}
+						if inReason == "review_requested" && dReason != "review_requested" {
+							hasNewerGH = true
+						}
+						if inState == "open" && (dState == "closed" || dState == "merged") {
+							hasNewerGH = true
+						}
 					}
 				}
 
 				if !hasNewerMsg && !hasNewerGH {
+					nextEventNs := d.DismissedEventNs
+					if incomingEventNs > nextEventNs {
+						nextEventNs = incomingEventNs
+					}
+					if in.GitHub != nil && in.GitHub.UpdatedAt != nil && !in.GitHub.UpdatedAt.IsZero() {
+						if uNs := in.GitHub.UpdatedAt.UTC().UnixNano(); uNs > nextEventNs {
+							nextEventNs = uNs
+						}
+					}
+					nextState := d.GHState
+					if inState != "" {
+						nextState = inState
+					}
+					nextReason := d.GHReason
+					if inReason != "" {
+						nextReason = inReason
+					}
+					nextMentions := d.MentionsSelf || inMentions
+					if nextEventNs != d.DismissedEventNs || nextState != d.GHState || nextReason != d.GHReason || nextMentions != d.MentionsSelf {
+						if _, uErr := tx.ExecContext(ctx, `
+							UPDATE brain_dismissed_threads
+							SET dismissed_event_ns = ?,
+							    gh_state = ?,
+							    gh_reason = ?,
+							    mentions_self = ?
+							WHERE profile = ? AND channel_id = ? AND thread_ts = ?
+						`, nextEventNs, nextState, nextReason, boolToInt(nextMentions), d.Profile, d.ChannelID, d.ThreadTS); uErr != nil {
+							return uErr
+						}
+					}
 					suppressed = true
 					return nil
 				}
@@ -1400,6 +1478,11 @@ func (s *Store) MarkAllThreadsRead(ctx context.Context, profile string) error {
 	})
 }
 
+const dismissedThreadSelectCols = `
+	profile, channel_id, thread_ts, source, dismissed_last_ts, dismissed_event_ns,
+	gh_head_sha, gh_ci_status, gh_state, gh_reason, mentions_self, dismissed_at
+`
+
 // GetDismissedThread returns the persistent dismissal tombstone for (profile, channelID, threadTS),
 // or (nil, nil) if the thread has not been dismissed.
 func (s *Store) GetDismissedThread(ctx context.Context, profile, channelID, threadTS string) (*DismissedThread, error) {
@@ -1410,7 +1493,7 @@ func (s *Store) GetDismissedThread(ctx context.Context, profile, channelID, thre
 		return nil, nil
 	}
 	row := s.base.DB().QueryRowContext(ctx, `
-		SELECT profile, channel_id, thread_ts, source, dismissed_last_ts, dismissed_event_ns, gh_head_sha, gh_ci_status, dismissed_at
+		SELECT `+dismissedThreadSelectCols+`
 		FROM brain_dismissed_threads
 		WHERE profile = ? AND channel_id = ? AND thread_ts = ?
 	`, profile, channelID, threadTS)
@@ -1423,6 +1506,7 @@ func (s *Store) GetDismissedThread(ctx context.Context, profile, channelID, thre
 
 func scanDismissedThread(scanner interface{ Scan(dest ...any) error }) (*DismissedThread, error) {
 	var d DismissedThread
+	var mentionsInt int
 	var dismissedAtRaw any
 	if err := scanner.Scan(
 		&d.Profile,
@@ -1433,10 +1517,14 @@ func scanDismissedThread(scanner interface{ Scan(dest ...any) error }) (*Dismiss
 		&d.DismissedEventNs,
 		&d.GHHeadSHA,
 		&d.GHCIStatus,
+		&d.GHState,
+		&d.GHReason,
+		&mentionsInt,
 		&dismissedAtRaw,
 	); err != nil {
 		return nil, err
 	}
+	d.MentionsSelf = mentionsInt != 0
 	d.DismissedAt = l1store.ParseSQLiteTime(dismissedAtRaw, time.Now().UTC())
 	return &d, nil
 }
@@ -1495,7 +1583,7 @@ func getDismissedThreadForUpsertTx(
 	matchDMWindow time.Duration,
 ) (*DismissedThread, error) {
 	row := tx.QueryRowContext(ctx, `
-		SELECT profile, channel_id, thread_ts, source, dismissed_last_ts, dismissed_event_ns, gh_head_sha, gh_ci_status, dismissed_at
+		SELECT `+dismissedThreadSelectCols+`
 		FROM brain_dismissed_threads
 		WHERE profile = ? AND channel_id = ? AND thread_ts = ?
 	`, profile, channelID, actualThreadTS)
@@ -1511,7 +1599,7 @@ func getDismissedThreadForUpsertTx(
 		inTime := SlackTSToTime(incomingMaxTS, time.Time{})
 		if !inTime.IsZero() {
 			rows, qErr := tx.QueryContext(ctx, `
-				SELECT profile, channel_id, thread_ts, source, dismissed_last_ts, dismissed_event_ns, gh_head_sha, gh_ci_status, dismissed_at
+				SELECT `+dismissedThreadSelectCols+`
 				FROM brain_dismissed_threads
 				WHERE profile = ? AND channel_id = ?
 				ORDER BY dismissed_event_ns DESC
@@ -1585,10 +1673,19 @@ func upsertDismissedThreadTx(ctx context.Context, tx *sql.Tx, th *IncomingThread
 	if eventNs <= 0 && !th.LastEventAt.IsZero() {
 		eventNs = th.LastEventAt.UnixNano()
 	}
-	var ghSHA, ghCI string
+	var ghSHA, ghCI, ghState, ghReason string
+	mentionsSelf := th.MentionsSelf || strings.EqualFold(strings.TrimSpace(th.CaptureReason), "mention")
 	if th.GitHub != nil {
 		ghSHA = strings.TrimSpace(th.GitHub.HeadSHA)
 		ghCI = strings.ToLower(strings.TrimSpace(th.GitHub.CIStatus))
+		ghState = strings.ToLower(strings.TrimSpace(th.GitHub.State))
+		ghReason = strings.ToLower(strings.TrimSpace(th.GitHub.Reason))
+		if ghReason == "" {
+			ghReason = strings.ToLower(strings.TrimSpace(th.CaptureReason))
+		}
+		if ghReason == "mention" || ghReason == "team_mention" {
+			mentionsSelf = true
+		}
 		if th.GitHub.UpdatedAt != nil && !th.GitHub.UpdatedAt.IsZero() {
 			if uNs := th.GitHub.UpdatedAt.UTC().UnixNano(); uNs > eventNs {
 				eventNs = uNs
@@ -1598,14 +1695,18 @@ func upsertDismissedThreadTx(ctx context.Context, tx *sql.Tx, th *IncomingThread
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO brain_dismissed_threads (
 			profile, channel_id, thread_ts, source,
-			dismissed_last_ts, dismissed_event_ns, gh_head_sha, gh_ci_status, dismissed_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			dismissed_last_ts, dismissed_event_ns, gh_head_sha, gh_ci_status,
+			gh_state, gh_reason, mentions_self, dismissed_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(profile, channel_id, thread_ts) DO UPDATE SET
 			source = excluded.source,
 			dismissed_last_ts = excluded.dismissed_last_ts,
 			dismissed_event_ns = excluded.dismissed_event_ns,
 			gh_head_sha = excluded.gh_head_sha,
 			gh_ci_status = excluded.gh_ci_status,
+			gh_state = excluded.gh_state,
+			gh_reason = excluded.gh_reason,
+			mentions_self = excluded.mentions_self,
 			dismissed_at = excluded.dismissed_at
 	`,
 		strings.TrimSpace(th.Profile),
@@ -1616,6 +1717,9 @@ func upsertDismissedThreadTx(ctx context.Context, tx *sql.Tx, th *IncomingThread
 		eventNs,
 		ghSHA,
 		ghCI,
+		ghState,
+		ghReason,
+		boolToInt(mentionsSelf),
 		now,
 	)
 	return err

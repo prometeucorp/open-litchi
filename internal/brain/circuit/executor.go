@@ -559,7 +559,7 @@ func resolvedDraftDedupeKey(
 	case brainstore.ActionKindResolveItems:
 		return brainstore.ActionKindResolveItems
 	case brainstore.ActionKindLitchiWorkspace:
-		slug := norm(cfgString(d.Payload, "project_slug", "auto"))
+		slug := norm(firstNonEmpty(cfgString(d.Payload, "project_slug", ""), cfgString(d.Payload, "repo_url", ""), "auto"))
 		return brainstore.ActionKindLitchiWorkspace + ":" + slug
 	case brainstore.ActionKindSlackReaction:
 		emoji := norm(firstNonEmpty(cfgString(d.Payload, "emoji", ""), cfgString(d.Payload, "reaction", "")))
@@ -1056,7 +1056,8 @@ func (e *Engine) executeSingleNode(
 			}
 		}
 		isFallbackOnly := providerUsed == "heuristic_planner" || providerUsed == "heuristic_fallback" || providerUsed == "fallback_after_error"
-		wsSummary := fmt.Sprintf("Workspace %v (%v) via %s", draft.Payload["project_slug"], draft.Payload["run_mode"], providerUsed)
+		wsTarget := firstNonEmpty(cfgString(draft.Payload, "project_slug", ""), cfgString(draft.Payload, "repo_url", ""), "auto")
+		wsSummary := fmt.Sprintf("Workspace %s (%v) via %s", wsTarget, draft.Payload["run_mode"], providerUsed)
 		if mode == brainstore.FlowRunModeDryRun && !in.RunAgents {
 			wsSummary += " (saved agent skipped in fast dry-run; enable run_agents to test)"
 		}
@@ -1463,12 +1464,34 @@ func (e *Engine) ExecuteActionItem(
 		}
 
 		if e.store != nil && th != nil {
-			now := posted.CreatedAt.UTC()
-			if now.IsZero() {
-				now = time.Now().UTC()
+			commentTime := posted.CreatedAt.UTC()
+			if commentTime.IsZero() {
+				commentTime = posted.UpdatedAt.UTC()
 			}
-			msgTS := brainstore.FormatGitHubEventTS(now, fmt.Sprintf("gh:self_comment:%d", posted.ID))
+			if commentTime.IsZero() {
+				commentTime = time.Now().UTC()
+			}
+			isReviewReply := posted.IsReviewComment || (inReplyToID > 0 && strings.Contains(posted.HTMLURL, "#discussion_r"))
+			eventKey := fmt.Sprintf("gh:issue_comment:%d", posted.ID)
+			renderedText := text
+			var attachments []brainstore.SlackAttachmentMeta
+			if isReviewReply {
+				eventKey = fmt.Sprintf("gh:review_comment:%d", posted.ID)
+				if p := strings.TrimSpace(posted.Path); p != "" {
+					pathLine := p
+					if posted.Line > 0 {
+						pathLine = fmt.Sprintf("%s:%d", p, posted.Line)
+					}
+					renderedText = "📄 `" + pathLine + "`\n\n" + text
+				}
+				attachments = []brainstore.SlackAttachmentMeta{{
+					Title:   fmt.Sprintf("review_comment:%d", posted.ID),
+					FromURL: strings.TrimSpace(posted.HTMLURL),
+				}}
+			}
+			msgTS := brainstore.FormatGitHubEventTS(commentTime, eventKey)
 			authorLogin := strings.TrimSpace(posted.User.Login)
+			authorName := firstNonEmpty(strings.TrimSpace(posted.User.Name), authorLogin, "You")
 			pCtx, pCancel := newPersistCtx()
 			_, _ = e.store.UpsertThreadWithMessages(pCtx, brainstore.UpsertThreadInput{
 				Source:          firstNonEmpty(th.Source, brainstore.ThreadSourceGitHub),
@@ -1493,12 +1516,13 @@ func (e *Engine) ExecuteActionItem(
 					MessageTS:    msgTS,
 					ThreadTS:     th.ThreadTS,
 					AuthorID:     firstNonEmpty(authorLogin, "self"),
-					AuthorName:   firstNonEmpty(authorLogin, "You"),
+					AuthorName:   authorName,
 					IsSelf:       true,
-					RawText:      text,
-					RenderedText: text,
+					RawText:      renderedText,
+					RenderedText: renderedText,
+					Attachments:  attachments,
 					Source:       "brain_oversee",
-					MessageTime:  now,
+					MessageTime:  commentTime,
 				}},
 			})
 			pCancel()
@@ -1554,8 +1578,10 @@ func (e *Engine) ExecuteActionItem(
 			reuse := cfgBool(finalPayload, "reuse_thread_workspace", true)
 			existingEnvID := cfgString(finalPayload, "existing_environment_id", "")
 			existingRunID := cfgString(finalPayload, "existing_run_id", "")
+			var existingProjectSlug string
 			if e.store != nil && strings.TrimSpace(item.ThreadID) != "" {
 				if ws, gErr := e.store.GetThreadWorkspace(ctx, item.ThreadID); gErr == nil && ws != nil {
+					existingProjectSlug = strings.TrimSpace(ws.ProjectSlug)
 					if existingEnvID == "" {
 						existingEnvID = ws.EnvironmentID
 					}
@@ -1565,33 +1591,74 @@ func (e *Engine) ExecuteActionItem(
 				}
 			}
 
-			repoURL := cfgString(finalPayload, "repo_url", "")
-			branch := cfgString(finalPayload, "branch", "")
-			prURL := cfgString(finalPayload, "pr_url", "")
-			if th != nil && th.GitHub != nil {
+			promptText := firstNonEmpty(cfgString(finalPayload, "prompt", ""), cfgString(finalPayload, "prompt_text", ""))
+			repoURL := strings.TrimSpace(cfgString(finalPayload, "repo_url", ""))
+			branch := strings.TrimSpace(cfgString(finalPayload, "branch", ""))
+			prURL := strings.TrimSpace(cfgString(finalPayload, "pr_url", ""))
+			fetchRef := strings.TrimSpace(cfgString(finalPayload, "fetch_ref", ""))
+			headRepoURL := strings.TrimSpace(cfgString(finalPayload, "head_repo_url", ""))
+			headSHA := strings.TrimSpace(cfgString(finalPayload, "head_sha", ""))
+
+			if th != nil {
 				if _, hasRepo := finalPayload["repo_url"]; !hasRepo && repoURL == "" {
-					if rf := githubThreadRepoFullName(*th); rf != "" {
+					if rf := ExtractExplicitRepoForThread(*th, msgs, promptText); rf != "" {
 						repoURL = "https://github.com/" + rf + ".git"
 					}
 				}
-				if _, hasBranch := finalPayload["branch"]; !hasBranch && branch == "" {
-					branch = strings.TrimSpace(th.GitHub.HeadBranch)
+				if th.GitHub != nil {
+					if _, hasBranch := finalPayload["branch"]; !hasBranch && branch == "" {
+						branch = strings.TrimSpace(th.GitHub.HeadBranch)
+					}
+					if isGitHubPRThread(*th) {
+						if _, hasPR := finalPayload["pr_url"]; !hasPR && prURL == "" {
+							prURL = firstNonEmpty(strings.TrimSpace(th.GitHub.HTMLURL), strings.TrimSpace(th.Permalink))
+						}
+						if _, hasFetch := finalPayload["fetch_ref"]; !hasFetch && fetchRef == "" {
+							if prNum := githubThreadNumber(*th); prNum > 0 {
+								fetchRef = fmt.Sprintf("refs/pull/%d/head", prNum)
+							}
+						}
+						if _, hasHeadURL := finalPayload["head_repo_url"]; !hasHeadURL && headRepoURL == "" {
+							headRepoURL = githubPRHeadRepoURL(th.GitHub)
+						}
+						if _, hasHeadSHA := finalPayload["head_sha"]; !hasHeadSHA && headSHA == "" {
+							headSHA = strings.TrimSpace(th.GitHub.HeadSHA)
+						}
+					}
 				}
-				if _, hasPR := finalPayload["pr_url"]; !hasPR && prURL == "" && strings.EqualFold(strings.TrimSpace(th.GitHub.SubjectType), "PullRequest") {
-					prURL = strings.TrimSpace(th.Permalink)
+			}
+
+			projectSlug := strings.TrimSpace(cfgString(finalPayload, "project_slug", ""))
+			if strings.EqualFold(projectSlug, "auto") {
+				projectSlug = ""
+			}
+			if projectSlug == "" {
+				if reuse && existingEnvID != "" && existingProjectSlug != "" {
+					projectSlug = existingProjectSlug
+				} else if projects, pErr := e.bridge.ListProjects(ctx); pErr == nil && len(projects) > 0 {
+					if repoURL != "" {
+						projectSlug = MatchProjectByRepo(projects, repoURL)
+					} else if th != nil {
+						projectSlug = ResolveProjectSlugForThread(projects, *th, msgs)
+					} else if len(projects) == 1 {
+						projectSlug = firstNonEmpty(projects[0].Slug, projects[0].ID)
+					}
 				}
 			}
 
 			launchRes, err := e.bridge.LaunchWorkspace(ctx, WorkspaceLaunchInput{
 				ThreadID:              item.ThreadID,
-				ProjectSlug:           cfgString(finalPayload, "project_slug", "auto"),
+				ProjectSlug:           projectSlug,
 				Title:                 firstNonEmpty(cfgString(finalPayload, "title", ""), item.Title),
-				Prompt:                firstNonEmpty(cfgString(finalPayload, "prompt", ""), cfgString(finalPayload, "prompt_text", "")),
+				Prompt:                promptText,
 				CLIAdapter:            firstNonEmpty(cfgString(finalPayload, "cli_adapter", ""), cfgString(finalPayload, "cli_harness", ""), "claude"),
 				RunMode:               cfgString(finalPayload, "run_mode", "agent_run"),
 				RepoURL:               repoURL,
 				Branch:                branch,
 				PRURL:                 prURL,
+				FetchRef:              fetchRef,
+				HeadRepoURL:           headRepoURL,
+				HeadSHA:               headSHA,
 				ExistingEnvironmentID: existingEnvID,
 				ExistingRunID:         existingRunID,
 				ReuseWorkspace:        reuse,

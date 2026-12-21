@@ -753,3 +753,397 @@ func TestGitHubStarterFlowSynthesisCommentExecutionAndBranchWorkspaceBridge(t *t
 		t.Fatalf("expected github_comment dropped when branch has number=0, err=%v drafts=%+v", pErr, dropped)
 	}
 }
+
+func TestUnregisteredRepoMultiProjectAndForkPRWorkspaceLaunch(t *testing.T) {
+	eng, wsMgr, bs, bridge := newTestCircuitEnv(t)
+	ctx := context.Background()
+
+	// Register TWO projects so we can verify:
+	// 1. An unregistered GitHub repo (even mentioning "payments" in its PR text!) NEVER falls back to projects[0] ("payments-api").
+	// 2. A Slack thread with an explicit unregistered GitHub repo URL NEVER falls back to projects[0].
+	// 3. A generic Slack thread with NO repo hint and >1 projects returns ProjectSlug == "" (only defaulting when len(projects) == 1).
+	// 4. A Fork PR on a registered repo resolves ProjectSlug AND forwards FetchRef, HeadRepoURL, and HeadSHA.
+	twoProjects := []ProjectSummary{
+		{
+			ID:      "proj_1",
+			Slug:    "payments-api",
+			Name:    "Payments API",
+			RepoURL: "https://github.com/acme/payments-api.git",
+		},
+		{
+			ID:      "proj_2",
+			Slug:    "checkout-worker",
+			Name:    "Checkout Worker",
+			RepoURL: "https://github.com/acme/checkout-worker.git",
+		},
+	}
+	bridge.mu.Lock()
+	bridge.projects = twoProjects
+	bridge.mu.Unlock()
+
+	ghFlow, err := wsMgr.GetFlow("35-github-prs")
+	if err != nil {
+		t.Fatalf("load 35-github-prs: %v", err)
+	}
+
+	// Case 1: Unregistered GitHub PR whose title/body mentions "payments" -> must NOT pick payments-api!
+	unregPR, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Source:         brainstore.ThreadSourceGitHub,
+		Profile:        "github:octocat",
+		ChannelID:      "otherorg/unregistered-repo",
+		ChannelName:    "otherorg/unregistered-repo#88",
+		ChannelKind:    brainstore.ChannelKindGitHubPR,
+		ThreadTS:       "pr:88",
+		IsActualThread: true,
+		Permalink:      "https://github.com/otherorg/unregistered-repo/pull/88",
+		GitHub: &brainstore.GitHubThreadMeta{
+			RepoFullName:     "otherorg/unregistered-repo",
+			SubjectType:      "PullRequest",
+			Number:           88,
+			Title:            "Fix payments retry timeout",
+			State:            "open",
+			HeadBranch:       "fix/timeout",
+			BaseBranch:       "main",
+			HeadSHA:          "sha88unreg",
+			HeadRepoFullName: "otherorg/unregistered-repo",
+			HeadRepoCloneURL: "https://github.com/otherorg/unregistered-repo.git",
+			CIStatus:         "failure",
+		},
+		Messages: []brainstore.ThreadMessage{{
+			MessageTS:    "1735200000.000000001",
+			ThreadTS:     "pr:88",
+			AuthorName:   "GitHub CI",
+			IsBot:        true,
+			Source:       "gh_ci_failure",
+			RenderedText: "CI test failure in payments retry handler: 500 error",
+			MessageTime:  time.Now().UTC(),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("seed unregistered PR: %v", err)
+	}
+
+	if slug := ResolveProjectSlugForThread(twoProjects, *unregPR.Thread, unregPR.Messages); slug != "" {
+		t.Fatalf("expected ResolveProjectSlugForThread=\"\" for unregistered GitHub repo, got %q", slug)
+	}
+
+	unregRun, err := eng.ExecuteFlow(ctx, RunInput{
+		Flow:     *ghFlow,
+		Thread:   *unregPR.Thread,
+		Messages: unregPR.Messages,
+		Mode:     brainstore.FlowRunModeLive,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteFlow unregistered PR: %v", err)
+	}
+	var unregWSItem *brainstore.ActionItem
+	for i := range unregRun.PersistedItems {
+		if unregRun.PersistedItems[i].Kind == brainstore.ActionKindLitchiWorkspace {
+			cp := unregRun.PersistedItems[i]
+			unregWSItem = &cp
+		}
+	}
+	if unregWSItem == nil {
+		t.Fatalf("expected litchi_workspace action on unregistered PR CI failure")
+	}
+	if unregWSItem.Payload["project_slug"] != "" {
+		t.Fatalf("expected empty project_slug on unregistered repo draft, got %q", unregWSItem.Payload["project_slug"])
+	}
+	if _, _, err := eng.ExecuteActionItem(ctx, *unregWSItem, nil); err != nil {
+		t.Fatalf("ExecuteActionItem unregistered workspace: %v", err)
+	}
+	bridge.mu.Lock()
+	gotUnregLaunch := bridge.launches[len(bridge.launches)-1]
+	bridge.mu.Unlock()
+	if gotUnregLaunch.ProjectSlug != "" ||
+		gotUnregLaunch.RepoURL != "https://github.com/otherorg/unregistered-repo.git" ||
+		gotUnregLaunch.FetchRef != "refs/pull/88/head" ||
+		gotUnregLaunch.HeadRepoURL != "https://github.com/otherorg/unregistered-repo.git" ||
+		gotUnregLaunch.HeadSHA != "sha88unreg" {
+		t.Fatalf("unexpected launch input for unregistered PR: %+v", gotUnregLaunch)
+	}
+
+	// Case 2: Slack thread referencing an explicit unregistered repo URL -> ProjectSlug="" and RepoURL populated!
+	slackExplicitRepo := brainstore.IncomingThread{
+		ID:          "thr_slack_unreg",
+		Source:      brainstore.ThreadSourceSlack,
+		Profile:     "T1",
+		ChannelID:   "C1",
+		ChannelName: "incidents",
+		ChannelKind: "public_channel",
+	}
+	slackExplicitMsgs := []brainstore.ThreadMessage{{
+		MessageTS:    "1735200100.000100",
+		AuthorName:   "Alice",
+		RenderedText: "Can we patch https://github.com/externalorg/custom-cli/issues/14 right away?",
+	}}
+	if slug := ResolveProjectSlugForThread(twoProjects, slackExplicitRepo, slackExplicitMsgs); slug != "" {
+		t.Fatalf("expected empty slug for Slack thread targeting unregistered repo URL, got %q", slug)
+	}
+
+	// Case 3: Generic Slack thread with NO repo hint -> "" when len(projects)==2, projects[0].Slug when len(projects)==1!
+	genericSlack := brainstore.IncomingThread{
+		ID:          "thr_slack_generic",
+		Source:      brainstore.ThreadSourceSlack,
+		Profile:     "T1",
+		ChannelID:   "C2",
+		ChannelName: "general",
+		ChannelKind: "public_channel",
+	}
+	genericMsgs := []brainstore.ThreadMessage{{
+		MessageTS:    "1735200200.000100",
+		AuthorName:   "Bob",
+		RenderedText: "Seeing a weird memory spike on staging container",
+	}}
+	if slug := ResolveProjectSlugForThread(twoProjects, genericSlack, genericMsgs); slug != "" {
+		t.Fatalf("expected empty slug on generic Slack thread when 2 projects exist, got %q", slug)
+	}
+	if slug := ResolveProjectSlugForThread(twoProjects[:1], genericSlack, genericMsgs); slug != "payments-api" {
+		t.Fatalf("expected single registered project to default to payments-api, got %q", slug)
+	}
+
+	// Case 4: Fork PR against registered acme/checkout-worker from forkuser/checkout-worker!
+	forkPR, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Source:         brainstore.ThreadSourceGitHub,
+		Profile:        "github:octocat",
+		ChannelID:      "acme/checkout-worker",
+		ChannelName:    "acme/checkout-worker#91",
+		ChannelKind:    brainstore.ChannelKindGitHubPR,
+		ThreadTS:       "pr:91",
+		IsActualThread: true,
+		Permalink:      "https://github.com/acme/checkout-worker/pull/91",
+		GitHub: &brainstore.GitHubThreadMeta{
+			RepoFullName:     "acme/checkout-worker",
+			SubjectType:      "PullRequest",
+			Number:           91,
+			Title:            "Fix nil map panic from fork",
+			State:            "open",
+			HeadBranch:       "fix/fork-nil-map",
+			BaseBranch:       "main",
+			HeadSHA:          "forksha9191",
+			HeadRepoFullName: "forkuser/checkout-worker",
+			HeadRepoCloneURL: "https://github.com/forkuser/checkout-worker.git",
+			IsFork:           true,
+			CIStatus:         "failure",
+		},
+		Messages: []brainstore.ThreadMessage{{
+			MessageTS:    "1735200300.000000001",
+			ThreadTS:     "pr:91",
+			AuthorName:   "GitHub CI",
+			IsBot:        true,
+			Source:       "gh_ci_failure",
+			RenderedText: "CI unit test failed with panic in worker.go",
+			MessageTime:  time.Now().UTC(),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("seed fork PR: %v", err)
+	}
+	forkRun, err := eng.ExecuteFlow(ctx, RunInput{
+		Flow:     *ghFlow,
+		Thread:   *forkPR.Thread,
+		Messages: forkPR.Messages,
+		Mode:     brainstore.FlowRunModeLive,
+	})
+	if err != nil {
+		t.Fatalf("ExecuteFlow fork PR: %v", err)
+	}
+	var forkWSItem *brainstore.ActionItem
+	for i := range forkRun.PersistedItems {
+		if forkRun.PersistedItems[i].Kind == brainstore.ActionKindLitchiWorkspace {
+			cp := forkRun.PersistedItems[i]
+			forkWSItem = &cp
+		}
+	}
+	if forkWSItem == nil {
+		t.Fatalf("expected litchi_workspace action on fork PR")
+	}
+	if _, _, err := eng.ExecuteActionItem(ctx, *forkWSItem, nil); err != nil {
+		t.Fatalf("ExecuteActionItem fork PR workspace: %v", err)
+	}
+	bridge.mu.Lock()
+	gotForkLaunch := bridge.launches[len(bridge.launches)-1]
+	bridge.mu.Unlock()
+	if gotForkLaunch.ProjectSlug != "checkout-worker" ||
+		gotForkLaunch.RepoURL != "https://github.com/acme/checkout-worker.git" ||
+		gotForkLaunch.Branch != "fix/fork-nil-map" ||
+		gotForkLaunch.FetchRef != "refs/pull/91/head" ||
+		gotForkLaunch.HeadRepoURL != "https://github.com/forkuser/checkout-worker.git" ||
+		gotForkLaunch.HeadSHA != "forksha9191" {
+		t.Fatalf("expected fork head repo + refs/pull/91/head forwarded to bridge, got %+v", gotForkLaunch)
+	}
+}
+
+func TestWorkflowGitHubCommentDeduplicatesWithHydration(t *testing.T) {
+	eng, _, bs, _ := newTestCircuitEnv(t)
+	ctx := context.Background()
+	baseT := time.Date(2026, 11, 10, 14, 0, 0, 0, time.UTC)
+
+	var (
+		mu             sync.Mutex
+		issueComments  []map[string]any
+		reviewComments []map[string]any
+	)
+
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/user":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 1, "login": "octocat", "name": "Mona Octocat"})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/payments-api/pulls/12":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number":     12,
+				"title":      "Deduplicate workflow comments",
+				"state":      "open",
+				"html_url":   "https://github.com/acme/payments-api/pull/12",
+				"user":       map[string]any{"login": "octocat"},
+				"created_at": baseT.Format(time.RFC3339),
+				"updated_at": baseT.Add(5 * time.Minute).Format(time.RFC3339),
+				"head":       map[string]any{"ref": "fix/dedup", "sha": "abc1234"},
+				"base":       map[string]any{"ref": "main", "sha": "0000000"},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/payments-api/issues/12/comments":
+			var body struct {
+				Body string `json:"body"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			created := map[string]any{
+				"id":         7001,
+				"body":       body.Body,
+				"html_url":   "https://github.com/acme/payments-api/pull/12#issuecomment-7001",
+				"user":       map[string]any{"login": "octocat", "name": "Mona Octocat"},
+				"created_at": baseT.Add(2 * time.Minute).Format(time.RFC3339),
+				"updated_at": baseT.Add(2 * time.Minute).Format(time.RFC3339),
+			}
+			mu.Lock()
+			issueComments = append(issueComments, created)
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(created)
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/payments-api/pulls/12/comments/500/replies":
+			var body struct {
+				Body string `json:"body"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			created := map[string]any{
+				"id":         8001,
+				"path":       "internal/retry.go",
+				"line":       27,
+				"body":       body.Body,
+				"html_url":   "https://github.com/acme/payments-api/pull/12#discussion_r8001",
+				"user":       map[string]any{"login": "octocat", "name": "Mona Octocat"},
+				"created_at": baseT.Add(3 * time.Minute).Format(time.RFC3339),
+				"updated_at": baseT.Add(3 * time.Minute).Format(time.RFC3339),
+			}
+			mu.Lock()
+			reviewComments = append(reviewComments, created)
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(created)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/payments-api/issues/12/comments":
+			mu.Lock()
+			cp := append([]map[string]any(nil), issueComments...)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(cp)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/payments-api/pulls/12/comments":
+			mu.Lock()
+			cp := append([]map[string]any(nil), reviewComments...)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(cp)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/payments-api/pulls/12/reviews":
+			_ = json.NewEncoder(w).Encode([]any{})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/check-runs"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"total_count": 0, "check_runs": []any{}})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/status"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": "", "statuses": []any{}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ghSrv.Close()
+
+	ghCli := braingithub.NewClient(braingithub.ClientOptions{
+		HTTPClient:     ghSrv.Client(),
+		DefaultAPIBase: ghSrv.URL,
+		LookupSecret: func(_ context.Context, key string) (string, bool) {
+			return "ghp_tok1234567890", key == "GITHUB_TOKEN"
+		},
+	})
+	eng.githubClient = ghCli
+
+	_, _ = bs.UpsertGitHubAccountConfig(ctx, brainstore.GitHubAccountConfig{
+		Profile:    "github:octocat",
+		Login:      "octocat",
+		APIBase:    ghSrv.URL,
+		AuthSource: "vault",
+		Enabled:    true,
+	})
+
+	ghMgr, err := braingithub.NewManager(ctx, braingithub.ManagerOptions{Store: bs, Client: ghCli})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer ghMgr.Close()
+
+	seeded, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Source:         brainstore.ThreadSourceGitHub,
+		Profile:        "github:octocat",
+		ChannelID:      "acme/payments-api",
+		ChannelName:    "payments-api#12",
+		ChannelKind:    brainstore.ChannelKindGitHubPR,
+		ThreadTS:       "pr:12",
+		IsActualThread: true,
+		GitHub: &brainstore.GitHubThreadMeta{
+			RepoFullName: "acme/payments-api",
+			SubjectType:  "PullRequest",
+			Number:       12,
+			State:        "open",
+		},
+		Messages: []brainstore.ThreadMessage{{
+			MessageTS:    brainstore.FormatGitHubEventTS(baseT, "gh:pr:acme/payments-api#12:opened"),
+			ThreadTS:     "pr:12",
+			AuthorID:     "octocat",
+			IsSelf:       true,
+			RenderedText: "[PR #12 · fix/dedup → main] Deduplicate workflow comments",
+			Source:       "gh_pr_opened",
+			MessageTime:  baseT,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("seed PR #12: %v", err)
+	}
+
+	// Execute top-level github_comment action AND inline reply github_comment action.
+	if _, _, err := eng.ExecuteActionItem(ctx, brainstore.ActionItem{
+		ThreadID: seeded.Thread.ID,
+		Kind:     brainstore.ActionKindGitHubComment,
+		Payload:  map[string]any{"text": "Top-level workflow reply"},
+	}, nil); err != nil {
+		t.Fatalf("top-level github_comment: %v", err)
+	}
+	if _, _, err := eng.ExecuteActionItem(ctx, brainstore.ActionItem{
+		ThreadID: seeded.Thread.ID,
+		Kind:     brainstore.ActionKindGitHubComment,
+		Payload: map[string]any{
+			"text":                   "Inline workflow reply",
+			"in_reply_to_comment_id": int64(500),
+		},
+	}, nil); err != nil {
+		t.Fatalf("inline github_comment: %v", err)
+	}
+
+	_, beforeHydrate, _ := bs.GetThreadDetail(ctx, seeded.Thread.ID)
+	if len(beforeHydrate) != 3 {
+		t.Fatalf("expected 3 messages before hydration (opened + 2 workflow comments), got %d", len(beforeHydrate))
+	}
+
+	// Refresh via HydrateThreadEx -> MUST deduplicate in-place with ZERO duplicate messages!
+	hydRes, err := ghMgr.HydrateThreadEx(ctx, seeded.Thread.ID)
+	if err != nil {
+		t.Fatalf("HydrateThreadEx: %v", err)
+	}
+	if len(hydRes.Messages) != 3 {
+		t.Fatalf("expected 3 deduplicated messages after HydrateThreadEx (zero duplicates!), got %d: %+v",
+			len(hydRes.Messages), hydRes.Messages)
+	}
+}

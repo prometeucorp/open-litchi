@@ -326,6 +326,10 @@ func TestEnvironmentCreateAndResumeInjectGitIdentity(t *testing.T) {
 		cp.Env["GIT_COMMITTER_EMAIL"] != wantEmail {
 		t.Fatalf("unexpected injected git env on create: %+v", cp.Env)
 	}
+	if cp.Env[EnvCallerGitIdentityMarker] != "" {
+		t.Fatalf("Hub-default environment without caller gitconfig/env must NOT set %s, got %q",
+			EnvCallerGitIdentityMarker, cp.Env[EnvCallerGitIdentityMarker])
+	}
 
 	var gitCfgFile *protocol.RuntimeFile
 	for i := range cp.RuntimeFiles {
@@ -940,4 +944,232 @@ func extractGitCommitSSHSignatureAndPayload(t *testing.T, rawCommit string) (sig
 		t.Fatalf("no gpgsig header found in commit:\n%s", rawCommit)
 	}
 	return strings.Join(sigLines, "\n") + "\n", strings.Join(payloadLines, "\n") + "\n"
+}
+
+func TestCallerForwardedGitConfigNotOverriddenByHubIdentity(t *testing.T) {
+	env := newTestHub(t, nil)
+	env.hub.discovery.detectLocalGit = func(ctx context.Context) (string, string) {
+		return "Hub Local Fallback", "hub-local@example.com"
+	}
+
+	// Configure a global Hub Vault Git identity so Hub has a strong non-default identity.
+	putResp := env.doJSON(http.MethodPut, "/api/v1/settings/git-identity", map[string]string{
+		"name":  "Hub Vault Identity",
+		"email": "hub-vault@example.com",
+	}, nil)
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT git-identity status=%d", putResp.StatusCode)
+	}
+	putResp.Body.Close()
+
+	fn := env.connectFakeNode("node-caller-git-1", "Caller Git Node", nil, protocol.NodeCapabilities{
+		Driver:            "incus",
+		Provider:          "incus",
+		SupportsHibernate: true,
+		SupportedTypes:    []string{"vm"},
+		CPUCores:          4,
+		MemoryFreeMB:      8192,
+	}, "")
+
+	const callerName = `Alice "CLI" \ Dev #2; Lead`
+	const callerEmail = "alice.cli@example.org"
+	callerGitConfig := strings.Join([]string{
+		"# Forwarded from CLI",
+		`[user "work"]`,
+		`	name = "Ignored Subsection Name"`,
+		`	email = "ignored-subsection@example.org"`,
+		"[user] ; main user section",
+		`	name = "Alice \"CLI\" \\ Dev #2; Lead" # inline comment`,
+		"	email = alice.cli@example.org ; inline comment",
+		"",
+	}, "\n")
+
+	// 1. EphemeralRuntimeFiles (CLI create & resume path, which sets GIT_CONFIG_GLOBAL but not GIT_AUTHOR_*).
+	cResp := env.doJSON(http.MethodPost, "/api/v1/environments", map[string]any{
+		"name":       "CLI Forwarded Git VM",
+		"wait_ready": true,
+		"env": map[string]string{
+			"GIT_CONFIG_GLOBAL": VMRuntimeGitConfigPath,
+		},
+		"ephemeral_runtime_files": []protocol.RuntimeFile{{
+			Path:    RuntimeGitConfigRelPath,
+			Content: callerGitConfig,
+			Mode:    "0600",
+		}},
+	}, nil)
+	if cResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create env status=%d", cResp.StatusCode)
+	}
+	var created EnvironmentResponse
+	decodeRespJSON(t, cResp, &created)
+
+	fn.mu.Lock()
+	cp := fn.creates[len(fn.creates)-1]
+	fn.mu.Unlock()
+
+	if cp.Env["GIT_AUTHOR_NAME"] != callerName ||
+		cp.Env["GIT_COMMITTER_NAME"] != callerName ||
+		cp.Env["GIT_AUTHOR_EMAIL"] != callerEmail ||
+		cp.Env["GIT_COMMITTER_EMAIL"] != callerEmail ||
+		cp.Env[EnvCallerGitIdentityMarker] != "1" {
+		t.Fatalf("expected caller identity + %s=1 in GIT_AUTHOR_*/GIT_COMMITTER_*, got %+v", EnvCallerGitIdentityMarker, cp.Env)
+	}
+	if findRuntimeFile(cp.RuntimeFiles, RuntimeGitConfigRelPath) != nil {
+		t.Fatalf("must not duplicate git/gitconfig in RuntimeFiles when EphemeralRuntimeFiles provides it")
+	}
+
+	// Hibernate & resume with a partial caller git/gitconfig (name only, no email):
+	// email env vars must remain unset so Git uses git/gitconfig without Hub overriding email.
+	env.doJSON(http.MethodPost, "/api/v1/environments/"+created.ID+"/hibernate", nil, nil).Body.Close()
+	rResp := env.doJSON(http.MethodPost, "/api/v1/environments/"+created.ID+"/resume", map[string]any{
+		"ephemeral_runtime_files": []protocol.RuntimeFile{{
+			Path:    RuntimeGitConfigRelPath,
+			Content: "[user]\n\tname = \"Resume Only Name\"\n",
+			Mode:    "0600",
+		}},
+	}, nil)
+	if rResp.StatusCode != http.StatusOK {
+		t.Fatalf("resume env status=%d", rResp.StatusCode)
+	}
+	rResp.Body.Close()
+
+	fn.mu.Lock()
+	rp := fn.resumes[len(fn.resumes)-1]
+	fn.mu.Unlock()
+
+	if rp.RuntimeEnv["GIT_AUTHOR_NAME"] != "Resume Only Name" ||
+		rp.RuntimeEnv["GIT_COMMITTER_NAME"] != "Resume Only Name" ||
+		rp.RuntimeEnv[EnvCallerGitIdentityMarker] != "1" {
+		t.Fatalf("expected partial caller name + %s=1 on resume, got %+v", EnvCallerGitIdentityMarker, rp.RuntimeEnv)
+	}
+	if rp.RuntimeEnv["GIT_AUTHOR_EMAIL"] != "" || rp.RuntimeEnv["GIT_COMMITTER_EMAIL"] != "" {
+		t.Fatalf("expected unset email env vars when caller gitconfig omits email, got %+v", rp.RuntimeEnv)
+	}
+
+	// 2. Caller-forwarded git/gitconfig in runtimeFiles (e.g. prepare hook) -> preserved without Hub override.
+	runtimeEnv2 := map[string]string{}
+	runtimeFiles2 := []protocol.RuntimeFile{{
+		Path:    "./" + RuntimeGitConfigRelPath,
+		Content: "[user]\n\tname = \"Hook Runtime Author\"\n\temail = \"hook@example.org\"\n",
+		Mode:    "0600",
+	}}
+	env.hub.injectEnvironmentGitIdentity(context.Background(), "", runtimeEnv2, &runtimeFiles2, nil)
+	if len(runtimeFiles2) != 1 {
+		t.Fatalf("expected single git/gitconfig in runtimeFiles2, got %d", len(runtimeFiles2))
+	}
+	if runtimeEnv2["GIT_AUTHOR_NAME"] != "Hook Runtime Author" ||
+		runtimeEnv2["GIT_COMMITTER_NAME"] != "Hook Runtime Author" ||
+		runtimeEnv2["GIT_AUTHOR_EMAIL"] != "hook@example.org" ||
+		runtimeEnv2["GIT_COMMITTER_EMAIL"] != "hook@example.org" {
+		t.Fatalf("expected runtimeFiles caller identity, got %+v", runtimeEnv2)
+	}
+
+	// 3. Explicit GIT_AUTHOR_NAME in runtimeEnv is still respected by setEnvIfUnset while other vars come from caller gitconfig.
+	runtimeEnv3 := map[string]string{
+		"GIT_AUTHOR_NAME": "Explicit Env Author",
+	}
+	ephemeral3 := []protocol.RuntimeFile{{
+		Path:    RuntimeGitConfigRelPath,
+		Content: "[user]\n\tname = \"Config Committer\"\n\temail = \"config@example.org\"\n",
+		Mode:    "0600",
+	}}
+	var runtimeFiles3 []protocol.RuntimeFile
+	env.hub.injectEnvironmentGitIdentity(context.Background(), "", runtimeEnv3, &runtimeFiles3, ephemeral3)
+	if runtimeEnv3["GIT_AUTHOR_NAME"] != "Explicit Env Author" {
+		t.Fatalf("expected explicit GIT_AUTHOR_NAME preserved, got %q", runtimeEnv3["GIT_AUTHOR_NAME"])
+	}
+	if runtimeEnv3["GIT_COMMITTER_NAME"] != "Config Committer" ||
+		runtimeEnv3["GIT_AUTHOR_EMAIL"] != "config@example.org" ||
+		runtimeEnv3["GIT_COMMITTER_EMAIL"] != "config@example.org" ||
+		runtimeEnv3[EnvCallerGitIdentityMarker] != "1" {
+		t.Fatalf("expected remaining git env vars + %s=1 from caller gitconfig, got %+v", EnvCallerGitIdentityMarker, runtimeEnv3)
+	}
+
+	// 4. Explicit GIT_AUTHOR_* in runtimeEnv WITHOUT git/gitconfig also sets LITCHI_CALLER_GIT_IDENTITY=1.
+	runtimeEnv4 := map[string]string{
+		"GIT_AUTHOR_NAME":  "Explicit Env Only",
+		"GIT_AUTHOR_EMAIL": "explicit@example.org",
+	}
+	var runtimeFiles4 []protocol.RuntimeFile
+	env.hub.injectEnvironmentGitIdentity(context.Background(), "", runtimeEnv4, &runtimeFiles4, nil)
+	if runtimeEnv4[EnvCallerGitIdentityMarker] != "1" {
+		t.Fatalf("expected %s=1 when caller explicitly supplied GIT_AUTHOR_*, got %+v", EnvCallerGitIdentityMarker, runtimeEnv4)
+	}
+	if !IsGitIdentityEnvKey(EnvCallerGitIdentityMarker) || !IsGitIdentityEnvKey(EnvRunExplicitGitIdentityMarker) {
+		t.Fatalf("expected %s and %s recognized by IsGitIdentityEnvKey", EnvCallerGitIdentityMarker, EnvRunExplicitGitIdentityMarker)
+	}
+}
+
+func TestCreateEnvironmentRefAndHeadRepoURLOverridesRoundTrip(t *testing.T) {
+	env := newTestHub(t, nil)
+	fn := env.connectFakeNode("node-fork-pr-1", "Fork PR Node", nil, protocol.NodeCapabilities{
+		Driver:         "incus",
+		Provider:       "incus",
+		SupportedTypes: []string{"vm"},
+		CPUCores:       4,
+		MemoryFreeMB:   8192,
+	}, "")
+
+	pResp := env.doJSON(http.MethodPost, "/api/v1/projects", map[string]any{
+		"name":           "Open Litchi",
+		"slug":           "open-litchi",
+		"repo_url":       "https://github.com/prometeucorp/open-litchi.git",
+		"default_branch": "main",
+	}, nil)
+	if pResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create project status=%d", pResp.StatusCode)
+	}
+	var proj ProjectResponse
+	decodeRespJSON(t, pResp, &proj)
+
+	const (
+		prBranch    = "feat/fork-pr-42"
+		prRef       = "refs/pull/42/head"
+		forkRepoURL = "https://github.com/contributor/open-litchi.git"
+	)
+	cResp := env.doJSON(http.MethodPost, "/api/v1/environments", map[string]any{
+		"name":       "Fork PR 42 Workspace",
+		"project_id": proj.ID,
+		"wait_ready": true,
+		"branch_overrides": map[string]string{
+			"open-litchi": prBranch,
+		},
+		"ref_overrides": map[string]string{
+			"open-litchi": prRef,
+		},
+		"head_repo_url_overrides": map[string]string{
+			"open-litchi": forkRepoURL,
+		},
+	}, nil)
+	if cResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create env status=%d", cResp.StatusCode)
+	}
+	var created EnvironmentResponse
+	decodeRespJSON(t, cResp, &created)
+
+	fn.mu.Lock()
+	if len(fn.creates) != 1 {
+		fn.mu.Unlock()
+		t.Fatalf("expected 1 create RPC, got %d", len(fn.creates))
+	}
+	cp := fn.creates[0]
+	fn.mu.Unlock()
+
+	if len(cp.Repos) != 1 {
+		t.Fatalf("expected 1 RepoSpec, got %+v", cp.Repos)
+	}
+	if cp.Repos[0].Branch != prBranch || cp.Repos[0].Ref != prRef || cp.Repos[0].HeadRepoURL != forkRepoURL {
+		t.Fatalf("unexpected RepoSpec[0]: %+v", cp.Repos[0])
+	}
+
+	stored, err := env.store.GetEnvironment(context.Background(), created.ID)
+	if err != nil {
+		t.Fatalf("GetEnvironment: %v", err)
+	}
+	if len(stored.Repos) != 1 ||
+		stored.Repos[0].Branch != prBranch ||
+		stored.Repos[0].Ref != prRef ||
+		stored.Repos[0].HeadRepoURL != forkRepoURL {
+		t.Fatalf("expected SQLite repos_json to round-trip Ref and HeadRepoURL, got %+v", stored.Repos)
+	}
 }

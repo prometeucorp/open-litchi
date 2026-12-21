@@ -205,6 +205,7 @@ type NodeHeartbeatParams struct {
 type RepoSpec struct {
 	Name            string   `json:"name"`
 	URL             string   `json:"url"`
+	HeadRepoURL     string   `json:"head_repo_url,omitempty"`    // Optional fork repository clone URL for PR head fetch
 	Branch          string   `json:"branch,omitempty"`           // Resolved checkout branch
 	DefaultBranch   string   `json:"default_branch,omitempty"`   // Upstream default branch
 	Ref             string   `json:"ref,omitempty"`              // Optional commit SHA/tag/ref

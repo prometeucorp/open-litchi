@@ -301,6 +301,9 @@ func (b *litchiWorkspaceBridge) LaunchWorkspace(ctx context.Context, in circuit.
 			RepoURL:               in.RepoURL,
 			Branch:                in.Branch,
 			PRURL:                 in.PRURL,
+			FetchRef:              in.FetchRef,
+			HeadRepoURL:           in.HeadRepoURL,
+			HeadSHA:               in.HeadSHA,
 			ExistingEnvironmentID: in.ExistingEnvironmentID,
 			ExistingRunID:         in.ExistingRunID,
 			ReuseWorkspace:        in.ReuseWorkspace,
@@ -345,84 +348,33 @@ func (b *litchiWorkspaceBridge) LaunchWorkspace(ctx context.Context, in circuit.
 		}
 	}
 
-	var proj *l1store.Project
-	var projID, projSlug string
-	key := strings.TrimSpace(in.ProjectSlug)
 	repoURL := strings.TrimSpace(in.RepoURL)
 	branch := strings.TrimSpace(in.Branch)
-	if key != "" && !strings.EqualFold(key, "auto") {
-		p, err := b.hub.Store().GetProjectByIDOrSlug(ctx, key)
-		if err != nil {
-			return nil, err
-		}
-		proj = p
-	} else if projects, err := b.hub.Store().ListProjects(ctx); err == nil && len(projects) > 0 {
-		if repoURL != "" {
-			if fullName := parseGitHubFullName(repoURL); fullName != "" {
-				for i := range projects {
-					for _, r := range projects[i].EffectiveRepos() {
-						if strings.EqualFold(parseGitHubFullName(r.URL), fullName) {
-							cp := projects[i]
-							proj = &cp
-							break
-						}
-					}
-					if proj != nil {
-						break
-					}
-				}
-			}
-		}
-		if proj == nil {
-			cp := projects[0]
-			proj = &cp
-		}
+	fetchRef := strings.TrimSpace(in.FetchRef)
+	headRepoURL := strings.TrimSpace(in.HeadRepoURL)
+	proj, err := b.resolveLayer1BridgeProject(ctx, in.ProjectSlug, repoURL)
+	if err != nil {
+		return nil, err
 	}
+	var projID, projSlug string
 	if proj != nil {
 		projID = proj.ID
 		projSlug = firstNonEmptyStr(proj.Slug, proj.ID)
 	}
 
-	var branchOverrides map[string]string
+	branchOverrides := buildLayer1RepoOverrides(proj, repoURL, branch)
+	refOverrides := buildLayer1RepoOverrides(proj, repoURL, fetchRef)
+	headRepoOverrides := buildLayer1RepoOverrides(proj, repoURL, headRepoURL)
+
 	var repos []l1store.EnvironmentRepo
-	if branch != "" {
-		branchOverrides = map[string]string{}
-		if proj != nil {
-			eff := proj.EffectiveRepos()
-			targetName := ""
-			wantFull := parseGitHubFullName(repoURL)
-			for _, r := range eff {
-				if wantFull != "" && strings.EqualFold(parseGitHubFullName(r.URL), wantFull) {
-					targetName = strings.TrimSpace(r.Name)
-					break
-				}
-			}
-			if targetName == "" {
-				for _, r := range eff {
-					if r.Primary && strings.TrimSpace(r.Name) != "" {
-						targetName = strings.TrimSpace(r.Name)
-						break
-					}
-				}
-			}
-			if targetName == "" && len(eff) > 0 {
-				targetName = strings.TrimSpace(eff[0].Name)
-			}
-			if targetName != "" {
-				branchOverrides[targetName] = branch
-			} else {
-				branchOverrides["*"] = branch
-			}
-		} else {
-			branchOverrides["*"] = branch
-		}
-	}
-	if proj == nil && repoURL != "" {
+	if (proj == nil || len(proj.EffectiveRepos()) == 0) && repoURL != "" {
 		repos = []l1store.EnvironmentRepo{{
 			Name:          "workspace",
 			URL:           repoURL,
 			Branch:        firstNonEmptyStr(branch, "main"),
 			DefaultBranch: "main",
+			Ref:           fetchRef,
+			HeadRepoURL:   headRepoURL,
 			Path:          "/workspace",
 			Primary:       true,
 		}}
@@ -430,13 +382,15 @@ func (b *litchiWorkspaceBridge) LaunchWorkspace(ctx context.Context, in circuit.
 
 	title := firstNonEmptyStr(strings.TrimSpace(in.Title), "brain-workspace")
 	envResp, _, err := b.hub.CreateEnvironment(ctx, hub.CreateEnvironmentRequest{
-		Name:            title,
-		ProjectID:       projID,
-		ProjectSlug:     projSlug,
-		Repos:           repos,
-		BranchOverrides: branchOverrides,
-		Persistent:      true,
-		WaitReady:       false,
+		Name:                 title,
+		ProjectID:            projID,
+		ProjectSlug:          projSlug,
+		Repos:                repos,
+		BranchOverrides:      branchOverrides,
+		RefOverrides:         refOverrides,
+		HeadRepoURLOverrides: headRepoOverrides,
+		Persistent:           true,
+		WaitReady:            false,
 	})
 	if err != nil {
 		return nil, err
@@ -601,6 +555,109 @@ func (b *litchiWorkspaceBridge) inspectLayer1EnvironmentOnly(
 		st.ActivitySummary = msg
 	}
 	return st
+}
+
+func (b *litchiWorkspaceBridge) resolveLayer1BridgeProject(ctx context.Context, slugOrID, repoURL string) (*l1store.Project, error) {
+	key := strings.TrimSpace(slugOrID)
+	repoURL = strings.TrimSpace(repoURL)
+	if key != "" && !strings.EqualFold(key, "auto") {
+		p, err := b.hub.Store().GetProjectByIDOrSlug(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		if repoURL == "" || len(p.EffectiveRepos()) == 0 || layer1ProjectContainsRepoURL(*p, repoURL) {
+			return p, nil
+		}
+	}
+	projects, err := b.hub.Store().ListProjects(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if repoURL != "" {
+		for i := range projects {
+			if len(projects[i].EffectiveRepos()) > 0 && layer1ProjectContainsRepoURL(projects[i], repoURL) {
+				cp := projects[i]
+				return &cp, nil
+			}
+		}
+		return nil, nil
+	}
+	if len(projects) == 1 {
+		cp := projects[0]
+		return &cp, nil
+	}
+	if len(projects) > 1 {
+		return nil, errors.New("multiple projects registered; specify a project_slug or repo_url")
+	}
+	return nil, nil
+}
+
+func layer1RepoURLMatches(candURL, targetURL string) bool {
+	candURL = strings.TrimSpace(candURL)
+	targetURL = strings.TrimSpace(targetURL)
+	if candURL == "" || targetURL == "" {
+		return false
+	}
+	if tFull := parseGitHubFullName(targetURL); tFull != "" {
+		if cFull := parseGitHubFullName(candURL); cFull != "" {
+			return strings.EqualFold(cFull, tFull)
+		}
+	}
+	normCand := strings.TrimSuffix(strings.TrimRight(candURL, "/"), ".git")
+	normTarget := strings.TrimSuffix(strings.TrimRight(targetURL, "/"), ".git")
+	return normCand != "" && strings.EqualFold(normCand, normTarget)
+}
+
+func layer1ProjectContainsRepoURL(proj l1store.Project, repoURL string) bool {
+	eff := proj.EffectiveRepos()
+	if len(eff) == 0 || strings.TrimSpace(repoURL) == "" {
+		return false
+	}
+	for _, r := range eff {
+		if layer1RepoURLMatches(r.URL, repoURL) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildLayer1RepoOverrides(proj *l1store.Project, repoURL, val string) map[string]string {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return nil
+	}
+	overrides := map[string]string{}
+	if proj != nil {
+		eff := proj.EffectiveRepos()
+		targetName := ""
+		if strings.TrimSpace(repoURL) != "" {
+			for _, r := range eff {
+				if layer1RepoURLMatches(r.URL, repoURL) {
+					targetName = strings.TrimSpace(r.Name)
+					break
+				}
+			}
+		}
+		if targetName == "" {
+			for _, r := range eff {
+				if r.Primary && strings.TrimSpace(r.Name) != "" {
+					targetName = strings.TrimSpace(r.Name)
+					break
+				}
+			}
+		}
+		if targetName == "" && len(eff) > 0 {
+			targetName = strings.TrimSpace(eff[0].Name)
+		}
+		if targetName != "" {
+			overrides[targetName] = val
+		} else {
+			overrides["*"] = val
+		}
+		return overrides
+	}
+	overrides["*"] = val
+	return overrides
 }
 
 func parseGitHubFullName(repoURL string) string {

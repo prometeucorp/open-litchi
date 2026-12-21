@@ -8,7 +8,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -23,6 +27,16 @@ import (
 )
 
 type pipeAddr struct{}
+
+var bridgeNodePTYHandlers sync.Map // map[*fakeAutoNode]func(hdr l1proto.StreamHeader, conn net.Conn)
+
+func setBridgeNodePTYHandler(fn *fakeAutoNode, h func(hdr l1proto.StreamHeader, conn net.Conn)) {
+	if h == nil {
+		bridgeNodePTYHandlers.Delete(fn)
+		return
+	}
+	bridgeNodePTYHandlers.Store(fn, h)
+}
 
 func (pipeAddr) Network() string { return "pipe" }
 func (pipeAddr) String() string  { return "in-memory-pipe" }
@@ -220,6 +234,29 @@ func (s *bridgePipeStack) connectNode(nodeID string) *fakeAutoNode {
 		_ = rpc.Serve()
 	}()
 
+	go func() {
+		for {
+			st, aErr := ymx.AcceptStream()
+			if aErr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				sh, rErr := l1proto.ReadStreamHeader(conn)
+				if rErr != nil {
+					_ = conn.Close()
+					return
+				}
+				if sh.Kind == l1proto.StreamPTY {
+					if v, ok := bridgeNodePTYHandlers.Load(fn); ok && v != nil {
+						v.(func(l1proto.StreamHeader, net.Conn))(sh, conn)
+						return
+					}
+				}
+				_ = conn.Close()
+			}(st)
+		}
+	}()
+
 	var regRes l1proto.NodeRegisterResult
 	if err := rpc.Call(ctx, l1proto.RPCServerNodeRegister, l1proto.NodeRegisterParams{
 		NodeID: nodeID,
@@ -236,6 +273,7 @@ func (s *bridgePipeStack) connectNode(nodeID string) *fakeAutoNode {
 	}
 
 	s.t.Cleanup(func() {
+		bridgeNodePTYHandlers.Delete(fn)
 		cancel()
 		_ = rpc.Close()
 		_ = ymx.Close()
@@ -1444,6 +1482,12 @@ func TestLaunchWorkspacePRBranchGuardrailAndRunGitIdentity(t *testing.T) {
 	ecAdHocEnv := fn.envCreates[2]
 	fn.mu.Unlock()
 
+	if ecAdHocRun.RepoURL != "https://github.com/other-org/unregistered-repo.git" {
+		t.Fatalf("ad-hoc agent_run: expected RepoURL=%q, got %q", "https://github.com/other-org/unregistered-repo.git", ecAdHocRun.RepoURL)
+	}
+	if ecAdHocEnv.RepoURL != "https://github.com/other-org/unregistered-env-repo.git" {
+		t.Fatalf("ad-hoc environment_only: expected RepoURL=%q, got %q", "https://github.com/other-org/unregistered-env-repo.git", ecAdHocEnv.RepoURL)
+	}
 	for label, ec := range map[string]l1proto.EnvCreateParams{
 		"ad-hoc agent_run":        ecAdHocRun,
 		"ad-hoc environment_only": ecAdHocEnv,
@@ -1691,5 +1735,305 @@ func TestInspectWorkspaceLinkStaleNeedsHumanHistoricalRequestHibernatedAndMultiT
 					envSt, rSt, p, act, wrk)
 			}
 		}
+	}
+}
+
+func TestLaunchWorkspaceUnregisteredRepoForkPRAndGitIdentityPreservation(t *testing.T) {
+	s := newBridgePipeStack(t)
+	fn := s.connectNode("node-bridge-greptile")
+	ctx := context.Background()
+
+	// Configure Hub git identity so we can also verify caller GIT_CONFIG_GLOBAL & attached runs are NOT clobbered.
+	s.doJSON(http.MethodPut, "/api/v1/settings/git-identity", map[string]string{
+		"name":  "Hub Default Bot",
+		"email": "bot@hub.litchi.local",
+	}, nil, http.StatusOK)
+
+	// Register two unrelated projects ("legacy-monolith" is projects[0], "capim-backend" is projects[1]).
+	s.doJSON(http.MethodPost, "/api/v1/projects", map[string]any{
+		"name":           "Legacy Monolith",
+		"slug":           "legacy-monolith",
+		"repo_url":       "https://github.com/acme/legacy-monolith.git",
+		"default_branch": "main",
+		"blueprint_yaml": "version: 2\nagent:\n  default_cli: claude-code\n",
+	}, nil, http.StatusCreated)
+	s.doJSON(http.MethodPost, "/api/v1/projects", map[string]any{
+		"name":           "Capim Backend",
+		"slug":           "capim-backend",
+		"repo_url":       "https://github.com/capim/capim-backend.git",
+		"default_branch": "main",
+		"blueprint_yaml": "version: 2\nagent:\n  default_cli: claude-code\n",
+	}, nil, http.StatusCreated)
+
+	waitForRunState := func(runID string, want autoproto.RunState) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if r, rErr := s.mod.GetRun(ctx, runID); rErr == nil && r != nil && r.State == want {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for run %s to reach %s", runID, want)
+	}
+
+	// 1. Ambiguous launch (empty project_slug/auto AND empty repo_url with >1 project) MUST error instead of picking projects[0]!
+	if _, err := s.mod.LaunchWorkspace(ctx, WorkspaceLaunchRequest{
+		ThreadID:    "th_ambiguous",
+		ProjectSlug: "auto",
+		Title:       "Ambiguous Slack Thread",
+		Prompt:      "Do something",
+		RunMode:     "agent_run",
+	}); err == nil || !strings.Contains(err.Error(), "multiple projects registered") {
+		t.Fatalf("expected ambiguous multi-project launch error, got %v", err)
+	}
+
+	// 2. Unregistered RepoURL (both with ProjectSlug="auto" AND with a stale mismatched ProjectSlug="capim-backend")
+	//    MUST NOT fall back to projects[0] or capim-backend — it must launch RepoURL directly!
+	const unregRepo = "https://github.com/external-org/unregistered-service.git"
+	outUnreg, err := s.mod.LaunchWorkspace(ctx, WorkspaceLaunchRequest{
+		ThreadID:    "th_unreg_1",
+		ProjectSlug: "auto",
+		Title:       "Unregistered PR #12",
+		Prompt:      "Fix unregistered repo PR",
+		RunMode:     "agent_run",
+		RepoURL:     unregRepo,
+		Branch:      "feat/external-12",
+		FetchRef:    "refs/pull/12/head",
+		HeadRepoURL: "https://github.com/fork-contributor/unregistered-service.git",
+		HeadSHA:     "1111111222222233333334444444555555566666",
+	})
+	if err != nil {
+		t.Fatalf("LaunchWorkspace(unregistered auto): %v", err)
+	}
+	if outUnreg.ProjectID != "" || outUnreg.ProjectSlug != "" {
+		t.Fatalf("expected empty ProjectID/ProjectSlug for unregistered repo, got %+v", outUnreg)
+	}
+	waitForRunState(outUnreg.RunID, autoproto.RunStateRunning)
+
+	outStaleSlug, err := s.mod.LaunchWorkspace(ctx, WorkspaceLaunchRequest{
+		ThreadID:    "th_unreg_stale_slug",
+		ProjectSlug: "capim-backend", // Mismatched slug from stale action item!
+		Title:       "Unregistered Env Only",
+		RunMode:     "environment_only",
+		RepoURL:     unregRepo,
+		Branch:      "feat/external-13",
+		FetchRef:    "refs/pull/13/head",
+		HeadRepoURL: "https://github.com/fork-contributor/unregistered-service.git",
+	})
+	if err != nil {
+		t.Fatalf("LaunchWorkspace(unregistered stale slug): %v", err)
+	}
+	if outStaleSlug.ProjectID != "" || outStaleSlug.ProjectSlug != "" {
+		t.Fatalf("expected stale mismatched ProjectSlug not to hijack unregistered RepoURL, got %+v", outStaleSlug)
+	}
+
+	// 3. Fork PR on a registered project forwards FetchRef & HeadRepoURL into EnvCreateParams.Repos[0]!
+	outForkProj, err := s.mod.LaunchWorkspace(ctx, WorkspaceLaunchRequest{
+		ThreadID:    "th_fork_proj",
+		ProjectSlug: "auto",
+		Title:       "Capim Fork PR #901",
+		Prompt:      "Review fork PR #901",
+		RunMode:     "agent_run",
+		RepoURL:     "https://github.com/capim/capim-backend.git",
+		Branch:      "feat/fork-901",
+		FetchRef:    "refs/pull/901/head",
+		HeadRepoURL: "https://github.com/external-contributor/capim-backend.git",
+		HeadSHA:     "abcdef1234567890abcdef1234567890abcdef12",
+	})
+	if err != nil {
+		t.Fatalf("LaunchWorkspace(fork registered project): %v", err)
+	}
+	if outForkProj.ProjectSlug != "capim-backend" {
+		t.Fatalf("expected capim-backend project match, got %+v", outForkProj)
+	}
+	waitForRunState(outForkProj.RunID, autoproto.RunStateRunning)
+
+	fn.mu.Lock()
+	if len(fn.envCreates) < 3 {
+		fn.mu.Unlock()
+		t.Fatalf("expected >= 3 envCreates, got %d", len(fn.envCreates))
+	}
+	ecUnreg := fn.envCreates[0]
+	ecStale := fn.envCreates[1]
+	ecForkProj := fn.envCreates[2]
+	fn.mu.Unlock()
+
+	if ecUnreg.RepoURL != unregRepo || len(ecUnreg.Repos) != 1 ||
+		ecUnreg.Repos[0].Ref != "refs/pull/12/head" ||
+		ecUnreg.Repos[0].HeadRepoURL != "https://github.com/fork-contributor/unregistered-service.git" {
+		t.Fatalf("unexpected unregistered agent_run EnvCreateParams: repoURL=%q repos=%+v", ecUnreg.RepoURL, ecUnreg.Repos)
+	}
+	if ecStale.RepoURL != unregRepo || len(ecStale.Repos) != 1 ||
+		ecStale.Repos[0].Ref != "refs/pull/13/head" ||
+		ecStale.Repos[0].HeadRepoURL != "https://github.com/fork-contributor/unregistered-service.git" {
+		t.Fatalf("unexpected stale-slug environment_only EnvCreateParams: repoURL=%q repos=%+v", ecStale.RepoURL, ecStale.Repos)
+	}
+	if ecForkProj.RepoURL != "https://github.com/capim/capim-backend.git" || len(ecForkProj.Repos) != 1 ||
+		ecForkProj.Repos[0].Branch != "feat/fork-901" ||
+		ecForkProj.Repos[0].Ref != "refs/pull/901/head" ||
+		ecForkProj.Repos[0].HeadRepoURL != "https://github.com/external-contributor/capim-backend.git" {
+		t.Fatalf("unexpected registered fork PR EnvCreateParams: repoURL=%q repos=%+v", ecForkProj.RepoURL, ecForkProj.Repos)
+	}
+
+	// 4. Real git verification of ensurePRHeadCheckedOut when attaching/reusing an existing workspace
+	//    (or older VM agent where origin lacks refs/pull/<n>/head and HEAD is still on main):
+	//    create local origin repo (main only) + fork repo (feat/fork-sync commit) + workspace clone of origin.
+	if gitBin, gErr := exec.LookPath("git"); gErr == nil && gitBin != "" {
+		tmp := t.TempDir()
+		originDir := filepath.Join(tmp, "origin.git")
+		forkWork := filepath.Join(tmp, "fork")
+		vmWorkspace := filepath.Join(tmp, "vm-workspace")
+
+		runGit := func(dir string, args ...string) string {
+			t.Helper()
+			cmd := exec.Command(gitBin, args...)
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=Test",
+				"GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test",
+				"GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			out, cErr := cmd.CombinedOutput()
+			if cErr != nil {
+				t.Fatalf("git %v in %s failed: %v\n%s", args, dir, cErr, string(out))
+			}
+			return strings.TrimSpace(string(out))
+		}
+
+		if err := os.MkdirAll(originDir, 0o755); err != nil {
+			t.Fatalf("mkdir origin: %v", err)
+		}
+		runGit(originDir, "init", "--bare", "-b", "main")
+		runGit(tmp, "clone", originDir, vmWorkspace)
+		if err := os.WriteFile(filepath.Join(vmWorkspace, "README.md"), []byte("base\n"), 0o644); err != nil {
+			t.Fatalf("write base: %v", err)
+		}
+		runGit(vmWorkspace, "add", "README.md")
+		runGit(vmWorkspace, "commit", "-m", "base commit")
+		runGit(vmWorkspace, "push", "origin", "main")
+
+		// Clone fork from origin and create a fork-only branch commit NOT present in origin!
+		runGit(tmp, "clone", originDir, forkWork)
+		runGit(forkWork, "checkout", "-b", "feat/fork-sync")
+		if err := os.WriteFile(filepath.Join(forkWork, "FORK_CHANGE.txt"), []byte("from fork\n"), 0o644); err != nil {
+			t.Fatalf("write fork change: %v", err)
+		}
+		runGit(forkWork, "add", "FORK_CHANGE.txt")
+		runGit(forkWork, "commit", "-m", "fork PR commit")
+		forkHeadSHA := runGit(forkWork, "rev-parse", "HEAD")
+
+		// Wire PTY stream handler on fn to execute hdr.Command rewriting "/workspace" -> vmWorkspace!
+		setBridgeNodePTYHandler(fn, func(hdr l1proto.StreamHeader, conn net.Conn) {
+			defer conn.Close()
+			if len(hdr.Command) >= 5 {
+				args := append([]string(nil), hdr.Command[1:]...)
+				for i := range args {
+					if strings.HasPrefix(args[i], "/workspace") {
+						args[i] = vmWorkspace
+					}
+				}
+				c := exec.Command(hdr.Command[0], args...)
+				out, _ := c.CombinedOutput()
+				_, _ = conn.Write(out)
+			}
+		})
+
+		// Complete first run on outForkProj.EnvironmentID, then attach a new run with HeadRepoURL=forkWork!
+		if err := s.mod.Store().UpdateRunState(ctx, outForkProj.RunID, autoproto.RunStateCompleted, ""); err != nil {
+			t.Fatalf("complete outForkProj run: %v", err)
+		}
+		s.mod.releaseRunLease(ctx, outForkProj.RunID, outForkProj.EnvironmentID, true)
+
+		reusedFork, err := s.mod.LaunchWorkspace(ctx, WorkspaceLaunchRequest{
+			ThreadID:              "th_fork_proj",
+			ProjectSlug:           "capim-backend",
+			Title:                 "Attached Fork PR Sync",
+			Prompt:                "Verify fork commit is checked out",
+			RunMode:               "agent_run",
+			Branch:                "feat/fork-sync",
+			FetchRef:              "refs/pull/999/head", // missing on origin -> falls back to HeadRepoURL!
+			HeadRepoURL:           forkWork,
+			HeadSHA:               forkHeadSHA,
+			ExistingEnvironmentID: outForkProj.EnvironmentID,
+			ExistingRunID:         outForkProj.RunID,
+			ReuseWorkspace:        true,
+		})
+		if err != nil {
+			t.Fatalf("LaunchWorkspace(reused fork sync): %v", err)
+		}
+		if reusedFork.Mode != "attached_run" {
+			t.Fatalf("expected attached_run, got %+v", reusedFork)
+		}
+		waitForRunState(reusedFork.RunID, autoproto.RunStateRunning)
+
+		gotSHA := runGit(vmWorkspace, "rev-parse", "HEAD")
+		gotBranch := runGit(vmWorkspace, "symbolic-ref", "--short", "HEAD")
+		gotPushRemote := runGit(vmWorkspace, "config", "--get", "branch.feat/fork-sync.pushRemote")
+		if gotSHA != forkHeadSHA || gotBranch != "feat/fork-sync" || gotPushRemote != "fork" {
+			t.Fatalf("expected ensurePRHeadCheckedOut to check out %s on feat/fork-sync with pushRemote=fork, got sha=%s branch=%s pushRemote=%s",
+				forkHeadSHA, gotSHA, gotBranch, gotPushRemote)
+		}
+		setBridgeNodePTYHandler(fn, nil)
+	}
+
+	// 5. Greptile P1 #1 Layer 2 checks:
+	//    (a) Inline run with caller GIT_CONFIG_GLOBAL (no GIT_AUTHOR_*) must NOT be clobbered by Hub Default Bot.
+	var inlineCustomGit autostore.AgentRun
+	s.doJSON(http.MethodPost, "/api/v1/runs", map[string]any{
+		"title":          "Caller GIT_CONFIG_GLOBAL Run",
+		"prompt":         "Commit with caller gitconfig",
+		"cli_adapter":    "claude-code",
+		"blueprint_yaml": "version: 2\nagent:\n  default_cli: claude-code\n",
+		"env": map[string]string{
+			"GIT_CONFIG_GLOBAL": "/run/litchi/runtime/git/gitconfig",
+		},
+	}, &inlineCustomGit, http.StatusCreated)
+	waitForRunState(inlineCustomGit.ID, autoproto.RunStateRunning)
+
+	//    (b) Attached run (!OwnsEnvironment) on an existing CLI-created environment must NOT inject Hub Default Bot
+	//        into RunStartParams.Env (so the VM's base caller-forwarded git/gitconfig identity is preserved).
+	if err := s.mod.Store().UpdateRunState(ctx, outUnreg.RunID, autoproto.RunStateCompleted, ""); err != nil {
+		t.Fatalf("complete outUnreg: %v", err)
+	}
+	s.mod.releaseRunLease(ctx, outUnreg.RunID, outUnreg.EnvironmentID, true)
+	var attachedPreserved autostore.AgentRun
+	s.doJSON(http.MethodPost, "/api/v1/runs", map[string]any{
+		"environment_id":      outUnreg.EnvironmentID,
+		"force_acquire_lease": true,
+		"title":               "Attached Run Preserving Env Git Identity",
+		"prompt":              "Commit preserving CLI identity",
+		"cli_adapter":         "claude-code",
+	}, &attachedPreserved, http.StatusCreated)
+	waitForRunState(attachedPreserved.ID, autoproto.RunStateRunning)
+
+	fn.mu.Lock()
+	var customGitStart, attachedGitStart *autoproto.RunStartParams
+	for i := range fn.runStarts {
+		switch fn.runStarts[i].RunID {
+		case inlineCustomGit.ID:
+			cp := fn.runStarts[i]
+			customGitStart = &cp
+		case attachedPreserved.ID:
+			cp := fn.runStarts[i]
+			attachedGitStart = &cp
+		}
+	}
+	fn.mu.Unlock()
+
+	if customGitStart == nil {
+		t.Fatalf("missing RunStartParams for inlineCustomGit")
+	}
+	if customGitStart.Env["GIT_CONFIG_GLOBAL"] != "/run/litchi/runtime/git/gitconfig" ||
+		customGitStart.Env["GIT_AUTHOR_NAME"] != "" ||
+		customGitStart.Env["GIT_COMMITTER_NAME"] != "" {
+		t.Fatalf("expected caller GIT_CONFIG_GLOBAL not to be clobbered by Hub identity, got %+v", customGitStart.Env)
+	}
+	if attachedGitStart == nil {
+		t.Fatalf("missing RunStartParams for attachedPreserved")
+	}
+	if attachedGitStart.Env["GIT_AUTHOR_NAME"] != "" || attachedGitStart.Env["GIT_COMMITTER_NAME"] != "" {
+		t.Fatalf("expected attached run (!OwnsEnvironment) not to overwrite VM git identity with Hub Default Bot, got %+v", attachedGitStart.Env)
 	}
 }

@@ -475,20 +475,102 @@ function parseCommentPresentation(msg: ThreadMessage): ParsedCommentPresentation
   return { markdownBody: raw };
 }
 
-function resolveMatchingProjectId(
+export function normalizeGitHubOwnerRepo(
+  raw: string | undefined,
+): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s\u0000-\u001f\u007f]/.test(trimmed)) return null;
+
+  let owner = '';
+  let rawRepo = '';
+
+  if (trimmed.includes('://')) {
+    try {
+      const parsed = new URL(trimmed.replace(/^git\+/i, ''));
+      const host = parsed.hostname.toLowerCase();
+      if (
+        !['https:', 'http:', 'ssh:', 'git:'].includes(parsed.protocol) ||
+        (host !== 'github.com' && host !== 'www.github.com') ||
+        parsed.search ||
+        parsed.hash
+      ) {
+        return null;
+      }
+      const cleanPath = parsed.pathname.replace(/^\/+|\/+$/g, '');
+      if (!cleanPath) return null;
+      const segments = cleanPath.split('/');
+      if (segments.length !== 2) return null;
+      owner = segments[0];
+      rawRepo = segments[1];
+    } catch {
+      return null;
+    }
+  } else {
+    const scpSshMatch = trimmed.match(
+      /^(?:[A-Za-z0-9_.-]+@)?(?:www\.)?github\.com:\/?([^/]+)\/([^/]+)\/?$/i,
+    );
+    if (scpSshMatch) {
+      owner = scpSshMatch[1];
+      rawRepo = scpSshMatch[2];
+    } else {
+      const bareHostMatch = trimmed.match(
+        /^(?:www\.)?github\.com\/([^/]+)\/([^/]+)\/?$/i,
+      );
+      if (bareHostMatch) {
+        owner = bareHostMatch[1];
+        rawRepo = bareHostMatch[2];
+      } else {
+        if (trimmed.includes(':') || trimmed.includes('@')) return null;
+        const cleanPath = trimmed.replace(/^\/+|\/+$/g, '');
+        if (!cleanPath) return null;
+        const segments = cleanPath.split('/');
+        if (segments.length !== 2) return null;
+        owner = segments[0];
+        rawRepo = segments[1];
+      }
+    }
+  }
+
+  const cleanOwner = owner.trim();
+  const cleanRepo = rawRepo.trim().replace(/\.git$/i, '');
+  if (
+    !cleanOwner ||
+    !cleanRepo ||
+    cleanOwner === '.' ||
+    cleanOwner === '..' ||
+    cleanRepo === '.' ||
+    cleanRepo === '..' ||
+    cleanOwner.toLowerCase() === 'github.com' ||
+    cleanOwner.toLowerCase() === 'www.github.com' ||
+    !/^[A-Za-z0-9_.-]+$/.test(cleanOwner) ||
+    !/^[A-Za-z0-9_.-]+$/.test(cleanRepo)
+  ) {
+    return null;
+  }
+
+  return `${cleanOwner.toLowerCase()}/${cleanRepo.toLowerCase()}`;
+}
+
+export function resolveMatchingProjectId(
   repoFullName: string | undefined,
   projects: BrainProjectOption[],
 ): string | undefined {
   if (!repoFullName || projects.length === 0) return undefined;
-  const parts = repoFullName.split('/');
-  const repoShort = (parts[parts.length - 1] || '').trim().toLowerCase();
-  if (!repoShort) return undefined;
-  const match = projects.find(
-    (p) =>
-      (p.slug || '').trim().toLowerCase() === repoShort ||
-      p.name.trim().toLowerCase() === repoShort,
+  const targetOwnerRepo = normalizeGitHubOwnerRepo(repoFullName);
+  if (!targetOwnerRepo) return undefined;
+
+  const primaryMatch = projects.find(
+    (p) => normalizeGitHubOwnerRepo(p.repo_url) === targetOwnerRepo,
   );
-  return match?.id;
+  if (primaryMatch) return primaryMatch.id;
+
+  const multiRepoMatch = projects.find(
+    (p) =>
+      Array.isArray(p.repos) &&
+      p.repos.some((r) => normalizeGitHubOwnerRepo(r?.url) === targetOwnerRepo),
+  );
+  return multiRepoMatch?.id;
 }
 
 export function GitHubThreadView({
@@ -886,6 +968,9 @@ export function GitHubThreadView({
             res.mode === 'launched' || !liveWorkspaceStatus
               ? 'provisioning'
               : 'running';
+          const matchedProjectSlug = matchedProjectId
+            ? projects.find((p) => p.id === matchedProjectId)?.slug
+            : undefined;
           onWorkspaceStatusUpdated?.(
             thread.id,
             {
@@ -895,6 +980,7 @@ export function GitHubThreadView({
                 res.workspace?.project_slug ||
                 liveWorkspaceStatus?.project_slug ||
                 workspaceLink?.project_slug ||
+                matchedProjectSlug ||
                 repoShortName ||
                 'workspace',
               environment_id:

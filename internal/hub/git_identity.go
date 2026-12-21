@@ -31,6 +31,9 @@ const (
 	VMRuntimeGitConfigPath     = "/run/litchi/runtime/git/gitconfig"
 	VMRuntimeGitSigningKeyPath = "/run/litchi/runtime/git/signing_key"
 
+	EnvCallerGitIdentityMarker      = "LITCHI_CALLER_GIT_IDENTITY"
+	EnvRunExplicitGitIdentityMarker = "LITCHI_RUN_EXPLICIT_GIT_IDENTITY"
+
 	GitSSHSigningKeySecret = "GIT_SSH_SIGNING_KEY"
 
 	GitSigningSourceVault    = "vault"
@@ -121,7 +124,9 @@ func IsGitIdentityEnvKey(key string) bool {
 		"GIT_COMMITTER_NAME",
 		"GIT_COMMITTER_EMAIL",
 		"GIT_USER_NAME",
-		"GIT_USER_EMAIL":
+		"GIT_USER_EMAIL",
+		EnvCallerGitIdentityMarker,
+		EnvRunExplicitGitIdentityMarker:
 		return true
 	default:
 		return false
@@ -644,9 +649,21 @@ func (h *Hub) injectEnvironmentGitIdentity(
 	resolved := h.resolveGitIdentityWithSigningKey(ctx, projectID)
 	id := resolved.status
 
+	var (
+		callerGitCfg       protocol.RuntimeFile
+		callerHasGitConfig bool
+	)
+	if rf, ok := findRuntimeFileAtPath(ephemeralFiles, RuntimeGitConfigRelPath); ok {
+		callerGitCfg = rf
+		callerHasGitConfig = true
+	} else if runtimeFiles != nil {
+		if rf, ok := findRuntimeFileAtPath(*runtimeFiles, RuntimeGitConfigRelPath); ok {
+			callerGitCfg = rf
+			callerHasGitConfig = true
+		}
+	}
+
 	if runtimeFiles != nil {
-		callerHasGitConfig := hasRuntimeFileAtPath(*runtimeFiles, RuntimeGitConfigRelPath) ||
-			hasRuntimeFileAtPath(ephemeralFiles, RuntimeGitConfigRelPath)
 		callerHasSigningKey := hasRuntimeFileAtPath(*runtimeFiles, RuntimeGitSigningKeyRelPath) ||
 			hasRuntimeFileAtPath(ephemeralFiles, RuntimeGitSigningKeyRelPath)
 
@@ -684,22 +701,174 @@ func (h *Hub) injectEnvironmentGitIdentity(
 	if runtimeEnv == nil {
 		return
 	}
+	callerHasExplicitEnvIdentity := strings.TrimSpace(runtimeEnv["GIT_AUTHOR_NAME"]) != "" ||
+		strings.TrimSpace(runtimeEnv["GIT_AUTHOR_EMAIL"]) != "" ||
+		strings.TrimSpace(runtimeEnv["GIT_COMMITTER_NAME"]) != "" ||
+		strings.TrimSpace(runtimeEnv["GIT_COMMITTER_EMAIL"]) != ""
+	if callerHasGitConfig || callerHasExplicitEnvIdentity {
+		runtimeEnv[EnvCallerGitIdentityMarker] = "1"
+	}
+
 	setEnvIfUnset(runtimeEnv, "GIT_CONFIG_GLOBAL", VMRuntimeGitConfigPath)
+	if callerHasGitConfig {
+		callerName, callerEmail := parseGitConfigUserIdentity(callerGitCfg.Content)
+		setEnvIfUnset(runtimeEnv, "GIT_AUTHOR_NAME", callerName)
+		setEnvIfUnset(runtimeEnv, "GIT_AUTHOR_EMAIL", callerEmail)
+		setEnvIfUnset(runtimeEnv, "GIT_COMMITTER_NAME", callerName)
+		setEnvIfUnset(runtimeEnv, "GIT_COMMITTER_EMAIL", callerEmail)
+		return
+	}
 	setEnvIfUnset(runtimeEnv, "GIT_AUTHOR_NAME", id.EffectiveName)
 	setEnvIfUnset(runtimeEnv, "GIT_AUTHOR_EMAIL", id.EffectiveEmail)
 	setEnvIfUnset(runtimeEnv, "GIT_COMMITTER_NAME", id.EffectiveName)
 	setEnvIfUnset(runtimeEnv, "GIT_COMMITTER_EMAIL", id.EffectiveEmail)
 }
 
-func hasRuntimeFileAtPath(files []protocol.RuntimeFile, relPath string) bool {
+func findRuntimeFileAtPath(files []protocol.RuntimeFile, relPath string) (protocol.RuntimeFile, bool) {
 	want := strings.TrimPrefix(strings.TrimSpace(relPath), "./")
-	for _, f := range files {
-		got := strings.TrimPrefix(strings.TrimSpace(f.Path), "./")
+	for i := len(files) - 1; i >= 0; i-- {
+		got := strings.TrimPrefix(strings.TrimSpace(files[i].Path), "./")
 		if got == want {
-			return true
+			return files[i], true
 		}
 	}
-	return false
+	return protocol.RuntimeFile{}, false
+}
+
+func hasRuntimeFileAtPath(files []protocol.RuntimeFile, relPath string) bool {
+	_, ok := findRuntimeFileAtPath(files, relPath)
+	return ok
+}
+
+// parseGitConfigUserIdentity extracts [user] name and email from a gitconfig
+// payload, handling quoted strings (with \" and \\ escapes), inline # / ;
+// comments outside quotes, and ignoring subsections such as [user "work"].
+func parseGitConfigUserIdentity(content string) (name, email string) {
+	normalized := strings.ReplaceAll(content, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+
+	inUserSection := false
+	for _, line := range strings.Split(normalized, "\n") {
+		trimmed := strings.TrimLeft(line, " \t")
+		if trimmed == "" || trimmed[0] == '#' || trimmed[0] == ';' {
+			continue
+		}
+		if trimmed[0] == '[' {
+			secName, hasSub, rest, ok := parseGitConfigSectionHeader(trimmed)
+			if !ok {
+				inUserSection = false
+				continue
+			}
+			inUserSection = strings.EqualFold(secName, "user") && !hasSub
+			trimmed = strings.TrimLeft(rest, " \t")
+			if trimmed == "" || trimmed[0] == '#' || trimmed[0] == ';' {
+				continue
+			}
+		}
+		if !inUserSection {
+			continue
+		}
+		lhs, rhs, hasEq := strings.Cut(trimmed, "=")
+		if !hasEq {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(lhs)) {
+		case "name":
+			name = parseGitConfigValue(rhs)
+		case "email":
+			email = parseGitConfigValue(rhs)
+		}
+	}
+	return sanitizeGitIdentityField(name), sanitizeGitIdentityField(email)
+}
+
+func parseGitConfigSectionHeader(s string) (section string, hasSubsection bool, rest string, ok bool) {
+	if len(s) == 0 || s[0] != '[' {
+		return "", false, "", false
+	}
+	inQuotes := false
+	closeIdx := -1
+	for i := 1; i < len(s); i++ {
+		ch := s[i]
+		if inQuotes {
+			if ch == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if ch == '"' {
+				inQuotes = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inQuotes = true
+			hasSubsection = true
+			continue
+		}
+		if ch == ']' {
+			closeIdx = i
+			break
+		}
+	}
+	if closeIdx < 0 {
+		return "", false, "", false
+	}
+	inner := strings.TrimSpace(s[1:closeIdx])
+	rest = s[closeIdx+1:]
+	if inner == "" {
+		return "", false, rest, false
+	}
+	for i := 0; i < len(inner); i++ {
+		ch := inner[i]
+		if ch == '"' || ch == ' ' || ch == '\t' || ch == '.' {
+			return inner[:i], true, rest, true
+		}
+	}
+	return inner, hasSubsection, rest, true
+}
+
+func parseGitConfigValue(raw string) string {
+	s := strings.TrimLeft(raw, " \t")
+	var buf strings.Builder
+	inQuotes := false
+	trimmedLen := 0
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch == '\\' && i+1 < len(s) {
+			i++
+			switch s[i] {
+			case '\\':
+				buf.WriteByte('\\')
+			case '"':
+				buf.WriteByte('"')
+			case 'n':
+				buf.WriteByte('\n')
+			case 't':
+				buf.WriteByte('\t')
+			case 'b':
+				buf.WriteByte('\b')
+			default:
+				buf.WriteByte(s[i])
+			}
+			trimmedLen = buf.Len()
+			continue
+		}
+		if ch == '"' {
+			inQuotes = !inQuotes
+			if !inQuotes {
+				trimmedLen = buf.Len()
+			}
+			continue
+		}
+		if !inQuotes && (ch == '#' || ch == ';') {
+			break
+		}
+		buf.WriteByte(ch)
+		if inQuotes || (ch != ' ' && ch != '\t') {
+			trimmedLen = buf.Len()
+		}
+	}
+	return buf.String()[:trimmedLen]
 }
 
 func setEnvIfUnset(env map[string]string, key, val string) {

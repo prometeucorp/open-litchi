@@ -25,6 +25,17 @@ const (
 	StateConnected   AccountState = "connected"
 	StateAuthMissing AccountState = "auth_missing"
 	StateError       AccountState = "error"
+
+	// DefaultCIFailureRecheckTTL is the periodic CI recheck interval for open PRs and active
+	// branches whose current HeadSHA previously finished with "failure" (catching workflow
+	// reruns on the same SHA that do not bump pr.UpdatedAt).
+	DefaultCIFailureRecheckTTL = 60 * time.Second
+	// DefaultCICompletedRecheckTTL is the periodic CI recheck interval for open PRs and active
+	// branches whose current HeadSHA previously finished with "success" or had no checks yet.
+	DefaultCICompletedRecheckTTL = 180 * time.Second
+
+	hydrationActivityLimit = 250
+	maxStaleCIRechecks     = 15
 )
 
 var deterministicEpochFallback = time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -43,11 +54,14 @@ type AccountRuntimeStatus struct {
 
 // ManagerOptions configures the multi-account GitHub polling and hydration Manager.
 type ManagerOptions struct {
-	Store            *brainstore.Store
-	Client           *Client
-	ListProjectRepos func(ctx context.Context) ([]string, error)
-	OnStatusChange   func()
-	OnThreadUpsert   func(thread *brainstore.IncomingThread, messages []brainstore.ThreadMessage, removedThreadIDs []string, stage string)
+	Store                 *brainstore.Store
+	Client                *Client
+	ListProjectRepos      func(ctx context.Context) ([]string, error)
+	OnStatusChange        func()
+	OnThreadUpsert        func(thread *brainstore.IncomingThread, messages []brainstore.ThreadMessage, removedThreadIDs []string, stage string)
+	CIFailureRecheckTTL   time.Duration
+	CICompletedRecheckTTL time.Duration
+	Now                   func() time.Time
 }
 
 type itemWatermark struct {
@@ -56,7 +70,10 @@ type itemWatermark struct {
 	latestMsgTime      time.Time
 	headSHA            string
 	ciState            string
+	ciFingerprint      string
+	ciCheckedAt        time.Time
 	isOpen             bool
+	suppressed         bool
 	channelName        string
 	permalink          string
 	mentionsSelf       bool
@@ -67,11 +84,14 @@ type itemWatermark struct {
 // Manager supervises background polling goroutines across all enabled GitHub accounts
 // and hydrates PRs, Issues, active Branches, Reviews, and CI Check Runs into unified Brain threads.
 type Manager struct {
-	store            *brainstore.Store
-	client           *Client
-	listProjectRepos func(ctx context.Context) ([]string, error)
-	onStatusChange   func()
-	onThreadUpsert   func(thread *brainstore.IncomingThread, messages []brainstore.ThreadMessage, removedThreadIDs []string, stage string)
+	store                 *brainstore.Store
+	client                *Client
+	listProjectRepos      func(ctx context.Context) ([]string, error)
+	onStatusChange        func()
+	onThreadUpsert        func(thread *brainstore.IncomingThread, messages []brainstore.ThreadMessage, removedThreadIDs []string, stage string)
+	ciFailureRecheckTTL   time.Duration
+	ciCompletedRecheckTTL time.Duration
+	nowFn                 func() time.Time
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -99,21 +119,119 @@ func NewManager(parentCtx context.Context, opts ManagerOptions) (*Manager, error
 	if cli == nil {
 		cli = NewClient(ClientOptions{})
 	}
+	failTTL := opts.CIFailureRecheckTTL
+	if failTTL <= 0 {
+		failTTL = DefaultCIFailureRecheckTTL
+	}
+	compTTL := opts.CICompletedRecheckTTL
+	if compTTL <= 0 {
+		compTTL = DefaultCICompletedRecheckTTL
+	}
 	ctx, cancel := context.WithCancel(parentCtx)
 	return &Manager{
-		store:            opts.Store,
-		client:           cli,
-		listProjectRepos: opts.ListProjectRepos,
-		onStatusChange:   opts.OnStatusChange,
-		onThreadUpsert:   opts.OnThreadUpsert,
-		ctx:              ctx,
-		cancel:           cancel,
-		workers:          make(map[string]*accountWorker),
-		statuses:         make(map[string]AccountRuntimeStatus),
-		baselineDone:     make(map[string]bool),
-		pollLocks:        make(map[string]*sync.Mutex),
-		watermarks:       make(map[string]itemWatermark),
+		store:                 opts.Store,
+		client:                cli,
+		listProjectRepos:      opts.ListProjectRepos,
+		onStatusChange:        opts.OnStatusChange,
+		onThreadUpsert:        opts.OnThreadUpsert,
+		ciFailureRecheckTTL:   failTTL,
+		ciCompletedRecheckTTL: compTTL,
+		nowFn:                 opts.Now,
+		ctx:                   ctx,
+		cancel:                cancel,
+		workers:               make(map[string]*accountWorker),
+		statuses:              make(map[string]AccountRuntimeStatus),
+		baselineDone:          make(map[string]bool),
+		pollLocks:             make(map[string]*sync.Mutex),
+		watermarks:            make(map[string]itemWatermark),
 	}, nil
+}
+
+// SetCIRecheckTTLs updates the completed-CI recheck TTLs (useful for deterministic fast unit tests).
+func (m *Manager) SetCIRecheckTTLs(failureTTL, completedTTL time.Duration) {
+	if m == nil {
+		return
+	}
+	m.cacheMu.Lock()
+	if failureTTL > 0 {
+		m.ciFailureRecheckTTL = failureTTL
+	}
+	if completedTTL > 0 {
+		m.ciCompletedRecheckTTL = completedTTL
+	}
+	m.cacheMu.Unlock()
+}
+
+func (m *Manager) now() time.Time {
+	if m != nil && m.nowFn != nil {
+		return m.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (m *Manager) ciRecheckTTL(ciState string) time.Duration {
+	m.cacheMu.Lock()
+	failTTL := m.ciFailureRecheckTTL
+	compTTL := m.ciCompletedRecheckTTL
+	m.cacheMu.Unlock()
+	if failTTL <= 0 {
+		failTTL = DefaultCIFailureRecheckTTL
+	}
+	if compTTL <= 0 {
+		compTTL = DefaultCICompletedRecheckTTL
+	}
+	switch strings.ToLower(strings.TrimSpace(ciState)) {
+	case "pending":
+		return 0
+	case "failure":
+		return failTTL
+	default: // "success" or ""
+		return compTTL
+	}
+}
+
+func (m *Manager) shouldRecheckCI(wm itemWatermark) bool {
+	if strings.TrimSpace(wm.headSHA) == "" {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(wm.ciState), "pending") {
+		return true
+	}
+	if wm.ciCheckedAt.IsZero() {
+		return true
+	}
+	ttl := m.ciRecheckTTL(wm.ciState)
+	if ttl <= 0 {
+		return true
+	}
+	return !m.now().Before(wm.ciCheckedAt.Add(ttl))
+}
+
+func computeCIFingerprint(ci *CombinedCIResult) string {
+	if ci == nil {
+		return ""
+	}
+	failedParts := make([]string, 0, len(ci.FailedChecks))
+	for _, fc := range ci.FailedChecks {
+		failedParts = append(failedParts, strings.ToLower(strings.TrimSpace(fc.Name))+":"+strings.ToLower(strings.TrimSpace(fc.Conclusion)))
+	}
+	sort.Strings(failedParts)
+
+	checkParts := make([]string, 0, len(ci.Checks))
+	for _, ck := range ci.Checks {
+		checkParts = append(checkParts, strings.ToLower(strings.TrimSpace(ck.Name))+":"+strings.ToLower(strings.TrimSpace(ck.Status))+":"+strings.ToLower(strings.TrimSpace(ck.Conclusion)))
+	}
+	sort.Strings(checkParts)
+
+	return fmt.Sprintf("%s|%d|%d|%d|%d|%s|%s",
+		strings.ToLower(strings.TrimSpace(ci.State)),
+		ci.TotalCount,
+		ci.PassedCount,
+		ci.PendingCount,
+		len(ci.FailedChecks),
+		strings.Join(failedParts, ","),
+		strings.Join(checkParts, ","),
+	)
 }
 
 // Client returns the underlying GitHub API & CLI Client.
@@ -843,6 +961,7 @@ func (m *Manager) executeAccountPoll(ctx context.Context, cfg brainstore.GitHubA
 
 	syncedCount := 0
 	openPRBranches := make(map[string]struct{})
+	visitedWatermarks := make(map[string]struct{})
 
 	for _, key := range candidateOrder {
 		if ctx.Err() != nil {
@@ -852,6 +971,13 @@ func (m *Manager) executeAccountPoll(ctx context.Context, cfg brainstore.GitHubA
 		incUnread := cand.notifUnread
 		if !isInitialSync {
 			incUnread = true
+		}
+
+		full := cand.owner + "/" + cand.repo
+		if cand.isPR {
+			visitedWatermarks[m.watermarkMapKey(cfg.Profile, full, fmt.Sprintf("pr:%d", cand.number))] = struct{}{}
+		} else {
+			visitedWatermarks[m.watermarkMapKey(cfg.Profile, full, fmt.Sprintf("issue:%d", cand.number))] = struct{}{}
 		}
 
 		synced, openHeadBranch, hErr := m.syncPRorIssueCandidate(ctx, cfg, selfLogin, cand, isInitialSync, incUnread)
@@ -884,6 +1010,8 @@ func (m *Manager) executeAccountPoll(ctx context.Context, cfg brainstore.GitHubA
 					continue
 				}
 
+				visitedWatermarks[m.watermarkMapKey(cfg.Profile, bc.owner+"/"+bc.repo, "branch:"+bc.branch)] = struct{}{}
+
 				synced, bErr := m.syncBranchCandidate(ctx, cfg, selfLogin, bc, isInitialSync)
 				if bErr != nil {
 					recordSubErr(bErr)
@@ -894,6 +1022,17 @@ func (m *Manager) executeAccountPoll(ctx context.Context, cfg brainstore.GitHubA
 				}
 			}
 		}
+	}
+
+	// 5. Periodic CI recheck for tracked open PRs and active branches that were not returned in
+	// candidate discovery on this tick (e.g. read notification-only PRs or branches whose push
+	// event aged out of /users/{login}/events), catching workflow reruns on the same HeadSHA.
+	if cfg.CaptureCIEvents && !isInitialSync && ctx.Err() == nil {
+		extraSynced, extraErr := m.recheckStaleTrackedCI(ctx, cfg, selfLogin, visitedWatermarks, openPRBranches)
+		if extraErr != nil {
+			recordSubErr(extraErr)
+		}
+		syncedCount += extraSynced
 	}
 
 	// Mark initial baseline completed once at least one poll runs without fatal context cancellation.
@@ -945,7 +1084,7 @@ func (m *Manager) syncPRorIssueCandidate(
 		kindKey = "pr:" + strconv.Itoa(cand.number)
 	}
 
-	if m.isCandidateSuppressedByTombstone(ctx, cfg.Profile, full, kindKey, cand.discoveryUpdatedAt, "", cand.isPR, cfg.CaptureCIEvents) {
+	if m.isCandidateSuppressedByTombstone(ctx, cfg.Profile, full, kindKey, cand.discoveryUpdatedAt, "", cand.reason, cand.mentionsSelf, cand.isPR, cfg.CaptureCIEvents) {
 		return false, "", nil
 	}
 
@@ -953,15 +1092,16 @@ func (m *Manager) syncPRorIssueCandidate(
 		if wm.isOpen && wm.meta.HeadBranch != "" {
 			openHeadBranch = wm.meta.HeadBranch
 		}
-		notifNeedsAttach := cand.notificationID != "" && wm.meta.NotificationID == ""
+		notifNeedsAttach := !wm.suppressed && cand.notificationID != "" && wm.meta.NotificationID == ""
+		reasonEscalated := candidateEscalatedOverWatermark(cand, wm)
 		discoveryUnchanged := !cand.discoveryUpdatedAt.IsZero() &&
 			!wm.discoveryUpdatedAt.IsZero() &&
 			!cand.discoveryUpdatedAt.After(wm.discoveryUpdatedAt) &&
 			(wm.itemUpdatedAt.IsZero() || !cand.discoveryUpdatedAt.After(wm.itemUpdatedAt))
 
-		if discoveryUnchanged && !notifNeedsAttach {
-			if cand.isPR && wm.isOpen && cfg.CaptureCIEvents && wm.headSHA != "" && (wm.ciState == "" || wm.ciState == "pending") {
-				changed, ciErr := m.recheckPendingCI(ctx, cfg, selfLogin, cand.owner, cand.repo, fmt.Sprintf("pr:%d", cand.number), brainstore.ChannelKindGitHubPR, kindKey, wm, isInitialSync, incUnread)
+		if discoveryUnchanged && !notifNeedsAttach && !reasonEscalated {
+			if cand.isPR && wm.isOpen && cfg.CaptureCIEvents && m.shouldRecheckCI(wm) {
+				changed, ciErr := m.recheckCI(ctx, cfg, selfLogin, cand.owner, cand.repo, fmt.Sprintf("pr:%d", cand.number), brainstore.ChannelKindGitHubPR, kindKey, wm, isInitialSync, incUnread)
 				return changed, openHeadBranch, ciErr
 			}
 			return false, openHeadBranch, nil
@@ -977,30 +1117,42 @@ func (m *Manager) syncPRorIssueCandidate(
 		if isOpen && pr.Head.Ref != "" {
 			openHeadBranch = pr.Head.Ref
 		}
+		isAuthoredByMe := selfLogin != "" && strings.EqualFold(pr.User.Login, selfLogin)
+		bodyMentions := !isAuthoredByMe && mentionsGitHubLogin(pr.Body, selfLogin)
+		prRequestsMyReview := !isAuthoredByMe && prRequestsReviewer(pr, selfLogin)
 
 		// Second-level watermark check against authoritative pr.UpdatedAt + pr.Head.SHA.
 		if wm, ok := m.getWatermark(cfg.Profile, full, kindKey); ok {
-			notifNeedsAttach := cand.notificationID != "" && wm.meta.NotificationID == ""
-			if !notifNeedsAttach && !wm.itemUpdatedAt.IsZero() && pr.UpdatedAt.UTC().Equal(wm.itemUpdatedAt) && strings.TrimSpace(pr.Head.SHA) == wm.headSHA {
+			notifNeedsAttach := !wm.suppressed && cand.notificationID != "" && wm.meta.NotificationID == ""
+			reasonEscalated := candidateEscalatedOverWatermark(cand, wm) ||
+				(bodyMentions && !wm.mentionsSelf) ||
+				(prRequestsMyReview && !strings.EqualFold(wm.meta.Reason, "review_requested")) ||
+				(isOpen && !wm.isOpen)
+			if !notifNeedsAttach && !reasonEscalated && !wm.itemUpdatedAt.IsZero() && pr.UpdatedAt.UTC().Equal(wm.itemUpdatedAt) && strings.TrimSpace(pr.Head.SHA) == wm.headSHA {
 				if cand.discoveryUpdatedAt.After(wm.discoveryUpdatedAt) {
 					wm.discoveryUpdatedAt = cand.discoveryUpdatedAt
 					m.setWatermark(cfg.Profile, full, kindKey, wm)
 				}
-				if isOpen && cfg.CaptureCIEvents && wm.headSHA != "" && (wm.ciState == "" || wm.ciState == "pending") {
-					changed, ciErr := m.recheckPendingCI(ctx, cfg, selfLogin, cand.owner, cand.repo, fmt.Sprintf("pr:%d", cand.number), brainstore.ChannelKindGitHubPR, kindKey, wm, isInitialSync, incUnread)
+				if isOpen && cfg.CaptureCIEvents && m.shouldRecheckCI(wm) {
+					changed, ciErr := m.recheckCI(ctx, cfg, selfLogin, cand.owner, cand.repo, fmt.Sprintf("pr:%d", cand.number), brainstore.ChannelKindGitHubPR, kindKey, wm, isInitialSync, incUnread)
 					return changed, openHeadBranch, ciErr
 				}
 				return false, openHeadBranch, nil
 			}
 		}
 
-		// If dismissed while CI was pending, check whether SHA changed or CI reached a terminal state
-		// before issuing comment/review detail REST calls.
+		// If dismissed while CI was pending, check whether SHA changed, actionable state/mention/review
+		// woke the thread, or CI reached a terminal state before issuing comment/review detail REST calls.
 		if d, dErr := m.store.GetDismissedThread(ctx, cfg.Profile, full, kindKey); dErr == nil && d != nil {
 			discTime := maxTime(cand.discoveryUpdatedAt, pr.UpdatedAt.UTC())
 			sameDisc := discTime.IsZero() || discTime.UnixNano() <= d.DismissedEventNs
 			sameSHA := strings.TrimSpace(pr.Head.SHA) == "" || strings.EqualFold(strings.TrimSpace(pr.Head.SHA), strings.TrimSpace(d.GHHeadSHA))
-			if sameDisc && sameSHA {
+			reopened := isOpen && (strings.EqualFold(d.GHState, "closed") || strings.EqualFold(d.GHState, "merged"))
+			reviewReqAdded := (strings.EqualFold(cand.reason, "review_requested") || prRequestsMyReview) &&
+				!strings.EqualFold(d.GHReason, "review_requested")
+			mentionAdded := ((cand.mentionsSelf || bodyMentions) && !d.MentionsSelf) ||
+				(isMentionReason(cand.reason) && !isMentionReason(d.GHReason))
+			if sameDisc && sameSHA && !reopened && !reviewReqAdded && !mentionAdded {
 				dCI := strings.ToLower(strings.TrimSpace(d.GHCIStatus))
 				if !cfg.CaptureCIEvents || dCI == "success" || dCI == "failure" || strings.TrimSpace(pr.Head.SHA) == "" {
 					return false, openHeadBranch, nil
@@ -1059,7 +1211,7 @@ func (m *Manager) syncBranchCandidate(
 	if openPR, prErr := m.client.FindOpenPRForBranch(ctx, cfg.APIBase, cfg.AuthSource, bc.owner, bc.repo, bc.branch); prErr == nil && openPR != nil && openPR.Number > 0 {
 		prKindKey := fmt.Sprintf("pr:%d", openPR.Number)
 		prDisc := maxTime(openPR.UpdatedAt.UTC(), bc.discoveryUpdatedAt)
-		if m.isCandidateSuppressedByTombstone(ctx, cfg.Profile, full, prKindKey, prDisc, openPR.Head.SHA, true, cfg.CaptureCIEvents) {
+		if m.isCandidateSuppressedByTombstone(ctx, cfg.Profile, full, prKindKey, prDisc, openPR.Head.SHA, "author", false, true, cfg.CaptureCIEvents) {
 			m.deleteWatermark(cfg.Profile, full, kindKey)
 			return false, nil
 		}
@@ -1086,7 +1238,7 @@ func (m *Manager) syncBranchCandidate(
 		return true, nil
 	}
 
-	if m.isCandidateSuppressedByTombstone(ctx, cfg.Profile, full, kindKey, bc.discoveryUpdatedAt, bc.headSHA, true, cfg.CaptureCIEvents) {
+	if m.isCandidateSuppressedByTombstone(ctx, cfg.Profile, full, kindKey, bc.discoveryUpdatedAt, bc.headSHA, "branch_activity", false, true, cfg.CaptureCIEvents) {
 		return false, nil
 	}
 
@@ -1098,8 +1250,8 @@ func (m *Manager) syncBranchCandidate(
 			sameTip = !bc.discoveryUpdatedAt.After(wm.discoveryUpdatedAt)
 		}
 		if sameTip {
-			if cfg.CaptureCIEvents && wm.headSHA != "" && (wm.ciState == "" || wm.ciState == "pending") {
-				return m.recheckPendingCI(ctx, cfg, selfLogin, bc.owner, bc.repo, "branch:"+bc.branch, brainstore.ChannelKindGitHubBranch, kindKey, wm, isInitialSync, !isInitialSync)
+			if cfg.CaptureCIEvents && wm.isOpen && m.shouldRecheckCI(wm) {
+				return m.recheckCI(ctx, cfg, selfLogin, bc.owner, bc.repo, "branch:"+bc.branch, brainstore.ChannelKindGitHubBranch, kindKey, wm, isInitialSync, !isInitialSync)
 			}
 			return false, nil
 		}
@@ -1124,7 +1276,119 @@ func (m *Manager) syncBranchCandidate(
 	return true, nil
 }
 
-func (m *Manager) recheckPendingCI(
+func (m *Manager) recheckStaleTrackedCI(
+	ctx context.Context,
+	cfg brainstore.GitHubAccountConfig,
+	selfLogin string,
+	visitedWatermarks map[string]struct{},
+	openPRBranches map[string]struct{},
+) (int, error) {
+	type staleTarget struct {
+		repoFull    string
+		kindKey     string
+		channelKind string
+		wm          itemWatermark
+	}
+
+	profLower := strings.ToLower(strings.TrimSpace(cfg.Profile))
+	prefix := profLower + "|"
+
+	m.cacheMu.Lock()
+	var targets []staleTarget
+	for mapKey, wm := range m.watermarks {
+		if !strings.HasPrefix(mapKey, prefix) {
+			continue
+		}
+		if _, visited := visitedWatermarks[mapKey]; visited {
+			continue
+		}
+		if !wm.isOpen || wm.suppressed || strings.TrimSpace(wm.headSHA) == "" {
+			continue
+		}
+		rest := mapKey[len(prefix):]
+		repoPart, kindKey, ok := strings.Cut(rest, "|")
+		if !ok || repoPart == "" || kindKey == "" {
+			continue
+		}
+		var chKind string
+		switch {
+		case strings.HasPrefix(kindKey, "pr:"):
+			chKind = brainstore.ChannelKindGitHubPR
+		case strings.HasPrefix(kindKey, "branch:"):
+			if !cfg.CaptureBranches {
+				continue
+			}
+			branchName := strings.TrimPrefix(kindKey, "branch:")
+			if _, hasOpenPR := openPRBranches[repoPart+"#"+strings.ToLower(branchName)]; hasOpenPR {
+				continue
+			}
+			chKind = brainstore.ChannelKindGitHubBranch
+		default:
+			continue
+		}
+		// Preserve authoritative RepoFullName casing when available on meta.
+		full := firstNonEmpty(wm.meta.RepoFullName, repoPart)
+		targets = append(targets, staleTarget{
+			repoFull:    full,
+			kindKey:     kindKey,
+			channelKind: chKind,
+			wm:          wm,
+		})
+	}
+	m.cacheMu.Unlock()
+
+	due := make([]staleTarget, 0, len(targets))
+	for _, t := range targets {
+		if !repoAllowed(t.repoFull, cfg) {
+			continue
+		}
+		if !m.shouldRecheckCI(t.wm) {
+			continue
+		}
+		due = append(due, t)
+	}
+	if len(due) == 0 {
+		return 0, nil
+	}
+
+	sort.SliceStable(due, func(i, j int) bool {
+		return due[i].wm.ciCheckedAt.Before(due[j].wm.ciCheckedAt)
+	})
+	if len(due) > maxStaleCIRechecks {
+		due = due[:maxStaleCIRechecks]
+	}
+
+	synced := 0
+	var firstErr error
+	for _, t := range due {
+		if ctx.Err() != nil {
+			break
+		}
+		owner, repo, ok := splitOwnerRepo(t.repoFull)
+		if !ok {
+			continue
+		}
+		full := owner + "/" + repo
+		tracked, tErr := m.store.HasTrackedThread(ctx, cfg.Profile, full, t.kindKey)
+		if tErr != nil || !tracked {
+			m.deleteWatermark(cfg.Profile, full, t.kindKey)
+			continue
+		}
+		changed, rErr := m.recheckCI(ctx, cfg, selfLogin, owner, repo, t.kindKey, t.channelKind, t.kindKey, t.wm, false, true)
+		if rErr != nil {
+			if firstErr == nil {
+				firstErr = rErr
+			}
+			continue
+		}
+		if changed {
+			synced++
+		}
+	}
+	return synced, firstErr
+}
+
+func (m *Manager) recheckCI(
 	ctx context.Context,
 	cfg brainstore.GitHubAccountConfig,
 	selfLogin string,
@@ -1141,16 +1405,77 @@ func (m *Manager) recheckPendingCI(
 	if err != nil {
 		return false, err
 	}
-	if ci == nil || ci.State == wm.ciState {
+	full := owner + "/" + repo
+	checkedAt := m.now()
+	nextFP := computeCIFingerprint(ci)
+	if ci == nil || (ci.State == wm.ciState && nextFP == wm.ciFingerprint) {
+		wm.ciCheckedAt = checkedAt
+		if wm.ciFingerprint == "" {
+			wm.ciFingerprint = nextFP
+		}
+		m.setWatermark(cfg.Profile, full, kindKey, wm)
 		return false, nil
 	}
 
-	full := owner + "/" + repo
+	if wm.suppressed {
+		// When a dismissed thread wakes due to a CI state transition, run full hydration so
+		// the resurrected SQLite thread includes its complete PR/Branch conversation history.
+		if strings.HasPrefix(threadTS, "pr:") {
+			num := parseThreadNumber(threadTS, "pr:")
+			if num > 0 {
+				uRes, hErr := m.hydratePullRequestFull(ctx, cfg, selfLogin, owner, repo, num, candidateMeta{
+					owner:              owner,
+					repo:               repo,
+					number:             num,
+					isPR:               true,
+					reason:             wm.meta.Reason,
+					notificationID:     wm.meta.NotificationID,
+					mentionsSelf:       wm.mentionsSelf,
+					discoveryUpdatedAt: wm.discoveryUpdatedAt,
+				}, incUnread)
+				if hErr != nil {
+					return false, hErr
+				}
+				if uRes == nil || uRes.Thread == nil {
+					return false, nil
+				}
+				ciTransitioned := ci.State == "failure" || ci.State == "success"
+				stage := pickPollStage(isInitialSync, uRes.AddedCount, ciTransitioned)
+				m.notifyThreadUpsert(uRes.Thread, uRes.Messages, uRes.RemovedThreadIDs, stage)
+				return true, nil
+			}
+		} else if strings.HasPrefix(threadTS, "branch:") {
+			branch := strings.TrimPrefix(threadTS, "branch:")
+			uRes, hErr := m.hydrateBranchFull(ctx, cfg, selfLogin, owner, repo, branch, wm.discoveryUpdatedAt, incUnread)
+			if hErr != nil {
+				return false, hErr
+			}
+			if uRes == nil || uRes.Thread == nil {
+				return false, nil
+			}
+			ciTransitioned := ci.State == "failure" || ci.State == "success"
+			stage := pickPollStage(isInitialSync, uRes.AddedCount, ciTransitioned)
+			m.notifyThreadUpsert(uRes.Thread, uRes.Messages, uRes.RemovedThreadIDs, stage)
+			return true, nil
+		}
+	}
+
+	prevState := wm.ciState
 	wm.ciState = ci.State
+	wm.ciFingerprint = nextFP
+	wm.ciCheckedAt = checkedAt
 	applyCIResultToMeta(&wm.meta, ci)
 
+	anchor := wm.itemUpdatedAt
+	if prevState != "" && wm.latestMsgTime.After(anchor) {
+		// On a CI rerun / transition after an earlier CI state on the same SHA, ensure the
+		// synthetic CI message timestamp advances strictly past previous thread messages so
+		// LastMessageTS, PreviewText, and Live Brain deduplication reflect the new result.
+		anchor = wm.latestMsgTime
+	}
+
 	var msgs []brainstore.ThreadMessage
-	if ciMsg, ok := buildCIMessage(cfg.Profile, full, threadTS, wm.headSHA, ci, wm.latestMsgTime, wm.itemUpdatedAt); ok {
+	if ciMsg, ok := buildCIMessage(cfg.Profile, full, threadTS, wm.headSHA, ci, wm.latestMsgTime, anchor); ok {
 		msgs = append(msgs, ciMsg)
 		if ciMsg.MessageTime.After(wm.latestMsgTime) {
 			wm.latestMsgTime = ciMsg.MessageTime
@@ -1190,8 +1515,8 @@ func (m *Manager) recheckPendingCI(
 	}
 	m.setWatermark(cfg.Profile, full, kindKey, wm)
 
-	ciTerminal := ci.State == "failure" || ci.State == "success"
-	stage := pickPollStage(isInitialSync, uRes.AddedCount, ciTerminal)
+	ciTransitioned := ci.State == "failure" || ci.State == "success"
+	stage := pickPollStage(isInitialSync, uRes.AddedCount, ciTransitioned)
 	m.notifyThreadUpsert(uRes.Thread, uRes.Messages, uRes.RemovedThreadIDs, stage)
 	return true, nil
 }
@@ -1226,13 +1551,15 @@ func (m *Manager) hydratePullRequestWithLoadedPR(
 	full := owner + "/" + repo
 	threadTS := fmt.Sprintf("pr:%d", pr.Number)
 
-	comments, _ := m.client.ListIssueComments(ctx, cfg.APIBase, cfg.AuthSource, owner, repo, pr.Number, 50)
-	reviews, _ := m.client.ListPullReviews(ctx, cfg.APIBase, cfg.AuthSource, owner, repo, pr.Number, 50)
-	reviewComments, _ := m.client.ListPullReviewComments(ctx, cfg.APIBase, cfg.AuthSource, owner, repo, pr.Number, 50)
+	comments, _ := m.client.ListIssueComments(ctx, cfg.APIBase, cfg.AuthSource, owner, repo, pr.Number, hydrationActivityLimit)
+	reviews, _ := m.client.ListPullReviews(ctx, cfg.APIBase, cfg.AuthSource, owner, repo, pr.Number, hydrationActivityLimit)
+	reviewComments, _ := m.client.ListPullReviewComments(ctx, cfg.APIBase, cfg.AuthSource, owner, repo, pr.Number, hydrationActivityLimit)
 
 	var ciRes *CombinedCIResult
+	var ciCheckedAt time.Time
 	if cfg.CaptureCIEvents && strings.TrimSpace(pr.Head.SHA) != "" {
 		ciRes, _ = m.client.GetCombinedCIStatus(ctx, cfg.APIBase, cfg.AuthSource, owner, repo, pr.Head.SHA)
+		ciCheckedAt = m.now()
 	}
 
 	mentionsSelf := cand.mentionsSelf || cand.reason == "mention" || cand.reason == "team_mention"
@@ -1298,21 +1625,21 @@ func (m *Manager) hydratePullRequestWithLoadedPR(
 		})
 	}
 
-	// 3. Top-level PR Reviews (track latest non-comment ReviewDecision)
+	// 3. Top-level PR Reviews (combine each reviewer's latest effective review for ReviewDecision)
 	sortedReviews := append([]PullReview(nil), reviews...)
 	sort.SliceStable(sortedReviews, func(i, j int) bool {
-		return sortedReviews[i].SubmittedAt.Before(sortedReviews[j].SubmittedAt)
+		if !sortedReviews[i].SubmittedAt.Equal(sortedReviews[j].SubmittedAt) {
+			return sortedReviews[i].SubmittedAt.Before(sortedReviews[j].SubmittedAt)
+		}
+		return sortedReviews[i].ID < sortedReviews[j].ID
 	})
-	reviewDecision := ""
+	reviewDecision := ComputeCombinedReviewDecision(pr, sortedReviews)
 	for _, r := range sortedReviews {
 		stateUpper := strings.ToUpper(strings.TrimSpace(r.State))
 		if stateUpper == "" || stateUpper == "PENDING" {
 			continue
 		}
 		stateLower := strings.ToLower(stateUpper)
-		if stateUpper == "APPROVED" || stateUpper == "CHANGES_REQUESTED" {
-			reviewDecision = stateUpper
-		}
 		body := strings.TrimSpace(r.Body)
 		if stateUpper == "COMMENTED" && body == "" {
 			continue
@@ -1415,6 +1742,9 @@ func (m *Manager) hydratePullRequestWithLoadedPR(
 	}
 
 	reason := strings.TrimSpace(cand.reason)
+	if !isAuthoredByMe && prRequestsReviewer(pr, selfLogin) {
+		reason = mergeCandidateReason(reason, "review_requested")
+	}
 	if reason == "" {
 		if isAuthoredByMe {
 			reason = "author"
@@ -1440,25 +1770,45 @@ func (m *Manager) hydratePullRequestWithLoadedPR(
 		mt := pr.MergedAt.UTC()
 		mergedAtPtr = &mt
 	}
+	var headRepoFullName, headRepoCloneURL string
+	var isFork bool
+	baseRepoFullName := full
+	if pr.Base.Repo != nil && strings.TrimSpace(pr.Base.Repo.FullName) != "" {
+		baseRepoFullName = strings.TrimSpace(pr.Base.Repo.FullName)
+	}
+	if pr.Head.Repo != nil {
+		headRepoFullName = strings.TrimSpace(pr.Head.Repo.FullName)
+		headRepoCloneURL = strings.TrimSpace(pr.Head.Repo.CloneURL)
+		if headRepoCloneURL == "" && headRepoFullName != "" {
+			headRepoCloneURL = "https://github.com/" + headRepoFullName + ".git"
+		}
+		isFork = headRepoFullName != "" && !strings.EqualFold(headRepoFullName, baseRepoFullName)
+	} else {
+		isFork = true
+	}
+
 	meta := brainstore.GitHubThreadMeta{
-		RepoFullName:   full,
-		SubjectType:    "PullRequest",
-		Number:         pr.Number,
-		Title:          strings.TrimSpace(pr.Title),
-		HTMLURL:        permalink,
-		State:          prState,
-		Draft:          pr.Draft,
-		MergedAt:       mergedAtPtr,
-		AuthorLogin:    strings.TrimSpace(pr.User.Login),
-		IsAuthoredByMe: isAuthoredByMe,
-		HeadBranch:     strings.TrimSpace(pr.Head.Ref),
-		BaseBranch:     strings.TrimSpace(pr.Base.Ref),
-		HeadSHA:        strings.TrimSpace(pr.Head.SHA),
-		CIStatus:       ciState,
-		ReviewDecision: reviewDecision,
-		Reason:         reason,
-		NotificationID: strings.TrimSpace(cand.notificationID),
-		UpdatedAt:      metaUpdatedAt,
+		RepoFullName:     full,
+		SubjectType:      "PullRequest",
+		Number:           pr.Number,
+		Title:            strings.TrimSpace(pr.Title),
+		HTMLURL:          permalink,
+		State:            prState,
+		Draft:            pr.Draft,
+		MergedAt:         mergedAtPtr,
+		AuthorLogin:      strings.TrimSpace(pr.User.Login),
+		IsAuthoredByMe:   isAuthoredByMe,
+		HeadBranch:       strings.TrimSpace(pr.Head.Ref),
+		BaseBranch:       strings.TrimSpace(pr.Base.Ref),
+		HeadSHA:          strings.TrimSpace(pr.Head.SHA),
+		HeadRepoFullName: headRepoFullName,
+		HeadRepoCloneURL: headRepoCloneURL,
+		IsFork:           isFork,
+		CIStatus:         ciState,
+		ReviewDecision:   reviewDecision,
+		Reason:           reason,
+		NotificationID:   strings.TrimSpace(cand.notificationID),
+		UpdatedAt:        metaUpdatedAt,
 	}
 	applyCIResultToMeta(&meta, ciRes)
 
@@ -1488,29 +1838,38 @@ func (m *Manager) hydratePullRequestWithLoadedPR(
 	if err != nil {
 		return nil, err
 	}
-	if uRes == nil || uRes.Thread == nil {
-		m.deleteWatermark(cfg.Profile, full, fmt.Sprintf("pr:%d", pr.Number))
-		return uRes, nil
-	}
 
 	// Preserve existing NotificationID if SQLite thread already had one and this poll came via Search.
-	if meta.NotificationID == "" && uRes.Thread != nil && uRes.Thread.GitHub != nil && uRes.Thread.GitHub.NotificationID != "" {
+	if meta.NotificationID == "" && uRes != nil && uRes.Thread != nil && uRes.Thread.GitHub != nil && uRes.Thread.GitHub.NotificationID != "" {
 		meta.NotificationID = uRes.Thread.GitHub.NotificationID
 	}
 
-	m.setWatermark(cfg.Profile, full, fmt.Sprintf("pr:%d", pr.Number), itemWatermark{
+	wm := itemWatermark{
 		discoveryUpdatedAt: discTime,
 		itemUpdatedAt:      pr.UpdatedAt.UTC(),
 		latestMsgTime:      latestMsgTime,
 		headSHA:            strings.TrimSpace(pr.Head.SHA),
 		ciState:            ciState,
+		ciFingerprint:      computeCIFingerprint(ciRes),
+		ciCheckedAt:        ciCheckedAt,
 		isOpen:             prState == "open",
+		suppressed:         uRes != nil && uRes.Suppressed,
 		channelName:        channelName,
 		permalink:          permalink,
 		mentionsSelf:       mentionsSelf,
 		captureReason:      captureReason,
 		meta:               meta,
-	})
+	}
+	if uRes == nil || uRes.Thread == nil {
+		if uRes != nil && uRes.Suppressed {
+			m.setWatermark(cfg.Profile, full, fmt.Sprintf("pr:%d", pr.Number), wm)
+		} else {
+			m.deleteWatermark(cfg.Profile, full, fmt.Sprintf("pr:%d", pr.Number))
+		}
+		return uRes, nil
+	}
+
+	m.setWatermark(cfg.Profile, full, fmt.Sprintf("pr:%d", pr.Number), wm)
 	if meta.HeadBranch != "" {
 		m.deleteWatermark(cfg.Profile, full, "branch:"+meta.HeadBranch)
 	}
@@ -1539,7 +1898,7 @@ func (m *Manager) hydrateIssueFull(
 
 	full := owner + "/" + repo
 	threadTS := fmt.Sprintf("issue:%d", iss.Number)
-	comments, _ := m.client.ListIssueComments(ctx, cfg.APIBase, cfg.AuthSource, owner, repo, iss.Number, 50)
+	comments, _ := m.client.ListIssueComments(ctx, cfg.APIBase, cfg.AuthSource, owner, repo, iss.Number, hydrationActivityLimit)
 
 	isAuthoredByMe := selfLogin != "" && strings.EqualFold(iss.User.Login, selfLogin)
 	mentionsSelf := cand.mentionsSelf || cand.reason == "mention" || cand.reason == "team_mention"
@@ -1658,22 +2017,31 @@ func (m *Manager) hydrateIssueFull(
 	if err != nil {
 		return nil, err
 	}
-	if uRes == nil || uRes.Thread == nil {
-		m.deleteWatermark(cfg.Profile, full, fmt.Sprintf("issue:%d", iss.Number))
-		return uRes, nil
+	if meta.NotificationID == "" && uRes != nil && uRes.Thread != nil && uRes.Thread.GitHub != nil && uRes.Thread.GitHub.NotificationID != "" {
+		meta.NotificationID = uRes.Thread.GitHub.NotificationID
 	}
-
-	m.setWatermark(cfg.Profile, full, fmt.Sprintf("issue:%d", iss.Number), itemWatermark{
+	wm := itemWatermark{
 		discoveryUpdatedAt: discTime,
 		itemUpdatedAt:      iss.UpdatedAt.UTC(),
 		latestMsgTime:      latestMsgTime,
 		isOpen:             issState == "open",
+		suppressed:         uRes != nil && uRes.Suppressed,
 		channelName:        channelName,
 		permalink:          permalink,
 		mentionsSelf:       mentionsSelf,
 		captureReason:      captureReason,
 		meta:               meta,
-	})
+	}
+	if uRes == nil || uRes.Thread == nil {
+		if uRes != nil && uRes.Suppressed {
+			m.setWatermark(cfg.Profile, full, fmt.Sprintf("issue:%d", iss.Number), wm)
+		} else {
+			m.deleteWatermark(cfg.Profile, full, fmt.Sprintf("issue:%d", iss.Number))
+		}
+		return uRes, nil
+	}
+
+	m.setWatermark(cfg.Profile, full, fmt.Sprintf("issue:%d", iss.Number), wm)
 	return uRes, nil
 }
 
@@ -1699,8 +2067,10 @@ func (m *Manager) hydrateBranchFull(
 	threadTS := "branch:" + branch
 
 	var ciRes *CombinedCIResult
+	var ciCheckedAt time.Time
 	if cfg.CaptureCIEvents && strings.TrimSpace(bc.SHA) != "" {
 		ciRes, _ = m.client.GetCombinedCIStatus(ctx, cfg.APIBase, cfg.AuthSource, owner, repo, bc.SHA)
+		ciCheckedAt = m.now()
 	}
 
 	commitTime := firstNonZeroTime(bc.CommittedAt, discoveryTime, deterministicEpochFallback)
@@ -1795,25 +2165,114 @@ func (m *Manager) hydrateBranchFull(
 	if err != nil {
 		return nil, err
 	}
-	if uRes == nil || uRes.Thread == nil {
-		m.deleteWatermark(cfg.Profile, full, "branch:"+branch)
-		return uRes, nil
-	}
-
-	m.setWatermark(cfg.Profile, full, "branch:"+branch, itemWatermark{
+	wm := itemWatermark{
 		discoveryUpdatedAt: discTime,
 		itemUpdatedAt:      commitTime,
 		latestMsgTime:      latestMsgTime,
 		headSHA:            strings.TrimSpace(bc.SHA),
 		ciState:            ciState,
+		ciFingerprint:      computeCIFingerprint(ciRes),
+		ciCheckedAt:        ciCheckedAt,
 		isOpen:             true,
+		suppressed:         uRes != nil && uRes.Suppressed,
 		channelName:        channelName,
 		permalink:          permalink,
 		mentionsSelf:       false,
 		captureReason:      "branch_activity",
 		meta:               meta,
-	})
+	}
+	if uRes == nil || uRes.Thread == nil {
+		if uRes != nil && uRes.Suppressed {
+			m.setWatermark(cfg.Profile, full, "branch:"+branch, wm)
+		} else {
+			m.deleteWatermark(cfg.Profile, full, "branch:"+branch)
+		}
+		return uRes, nil
+	}
+
+	m.setWatermark(cfg.Profile, full, "branch:"+branch, wm)
 	return uRes, nil
+}
+
+// ComputeCombinedReviewDecision aggregates each reviewer's latest effective review state
+// across chronological reviews on pr:
+//   - A reviewer's latest APPROVED or CHANGES_REQUESTED overrides their prior decision.
+//   - A DISMISSED review clears that reviewer's prior APPROVED or CHANGES_REQUESTED decision.
+//   - A COMMENTED review never overwrites an active APPROVED or CHANGES_REQUESTED by that reviewer.
+//   - Re-requesting review from an approver (pr.RequestedReviewers) invalidates their stale APPROVED,
+//     while a reviewer with CHANGES_REQUESTED continues blocking until they approve or are dismissed.
+//   - Any active CHANGES_REQUESTED yields "CHANGES_REQUESTED"; otherwise any active APPROVED yields
+//     "APPROVED"; otherwise pending requested reviewers/teams yield "REVIEW_REQUIRED"; otherwise any
+//     non-author comment review yields "COMMENTED"; otherwise "".
+func ComputeCombinedReviewDecision(pr *PullRequest, reviews []PullReview) string {
+	authorLogin := ""
+	if pr != nil {
+		authorLogin = strings.ToLower(strings.TrimSpace(pr.User.Login))
+	}
+
+	sorted := append([]PullReview(nil), reviews...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if !sorted[i].SubmittedAt.Equal(sorted[j].SubmittedAt) {
+			return sorted[i].SubmittedAt.Before(sorted[j].SubmittedAt)
+		}
+		return sorted[i].ID < sorted[j].ID
+	})
+
+	effectiveByUser := make(map[string]string)
+	sawComment := false
+	for _, rev := range sorted {
+		u := strings.ToLower(strings.TrimSpace(rev.User.Login))
+		if u == "" || (authorLogin != "" && u == authorLogin) {
+			continue
+		}
+		switch strings.ToUpper(strings.TrimSpace(rev.State)) {
+		case "APPROVED":
+			effectiveByUser[u] = "APPROVED"
+		case "CHANGES_REQUESTED":
+			effectiveByUser[u] = "CHANGES_REQUESTED"
+		case "DISMISSED":
+			delete(effectiveByUser, u)
+		case "COMMENTED":
+			sawComment = true
+		}
+	}
+
+	if pr != nil {
+		for _, reqUser := range pr.RequestedReviewers {
+			u := strings.ToLower(strings.TrimSpace(reqUser.Login))
+			if u == "" {
+				continue
+			}
+			if effectiveByUser[u] == "APPROVED" {
+				delete(effectiveByUser, u)
+			}
+		}
+	}
+
+	changesRequested := 0
+	approved := 0
+	for _, st := range effectiveByUser {
+		switch st {
+		case "CHANGES_REQUESTED":
+			changesRequested++
+		case "APPROVED":
+			approved++
+		}
+	}
+
+	if changesRequested > 0 {
+		return "CHANGES_REQUESTED"
+	}
+	if approved > 0 {
+		return "APPROVED"
+	}
+	if pr != nil && (len(pr.RequestedReviewers) > 0 || len(pr.RequestedTeams) > 0) {
+		return "REVIEW_REQUIRED"
+	}
+	if sawComment {
+		return "COMMENTED"
+	}
+	return ""
 }
 
 func applyCIResultToMeta(meta *brainstore.GitHubThreadMeta, ci *CombinedCIResult) {
@@ -2030,6 +2489,38 @@ func (m *Manager) ClearProfileWatermarks(profile string) {
 	}
 }
 
+func isMentionReason(reason string) bool {
+	r := strings.ToLower(strings.TrimSpace(reason))
+	return r == "mention" || r == "team_mention"
+}
+
+func prRequestsReviewer(pr *PullRequest, login string) bool {
+	login = strings.TrimSpace(login)
+	if pr == nil || login == "" {
+		return false
+	}
+	for _, u := range pr.RequestedReviewers {
+		if strings.EqualFold(strings.TrimSpace(u.Login), login) {
+			return true
+		}
+	}
+	return false
+}
+
+func candidateEscalatedOverWatermark(cand candidateMeta, wm itemWatermark) bool {
+	if cand.mentionsSelf && !wm.mentionsSelf {
+		return true
+	}
+	if isMentionReason(cand.reason) && !isMentionReason(wm.meta.Reason) {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(cand.reason), "review_requested") &&
+		!strings.EqualFold(strings.TrimSpace(wm.meta.Reason), "review_requested") {
+		return true
+	}
+	return false
+}
+
 func (m *Manager) isCandidateSuppressedByTombstone(
 	ctx context.Context,
 	profile string,
@@ -2037,6 +2528,8 @@ func (m *Manager) isCandidateSuppressedByTombstone(
 	threadTS string,
 	discoveryUpdatedAt time.Time,
 	headSHA string,
+	candReason string,
+	candMentionsSelf bool,
 	hasCI bool,
 	includeCIEvents bool,
 ) bool {
@@ -2045,6 +2538,16 @@ func (m *Manager) isCandidateSuppressedByTombstone(
 		return false
 	}
 	if !discoveryUpdatedAt.IsZero() && discoveryUpdatedAt.UTC().UnixNano() > d.DismissedEventNs {
+		return false
+	}
+	if (candMentionsSelf || isMentionReason(candReason)) && !d.MentionsSelf && !isMentionReason(d.GHReason) {
+		return false
+	}
+	if isMentionReason(candReason) && !isMentionReason(d.GHReason) {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(candReason), "review_requested") &&
+		!strings.EqualFold(strings.TrimSpace(d.GHReason), "review_requested") {
 		return false
 	}
 	if s := strings.TrimSpace(headSHA); s != "" && !strings.EqualFold(s, strings.TrimSpace(d.GHHeadSHA)) {

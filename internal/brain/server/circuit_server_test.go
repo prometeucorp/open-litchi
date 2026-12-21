@@ -1832,3 +1832,135 @@ func TestBrainLiveWorkspaceStatusActiveOnlyFilterAndFollowupBroadcast(t *testing
 		t.Fatalf("unexpected workspace_updated envelope after approveAction: %+v", gotApproveWSUpdate)
 	}
 }
+
+func TestWorkspaceFollowupUnregisteredForkPRAndAmbiguousProjects(t *testing.T) {
+	tmpDir := t.TempDir()
+	st, err := l1store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open memory store: %v", err)
+	}
+	defer st.Close()
+
+	h := hub.New(hub.Config{
+		Store:             st,
+		DataDir:           tmpDir,
+		BrainEnabled:      true,
+		IdleSweepInterval: -1,
+	})
+	defer h.Close()
+
+	bridge := &fakeServerWorkspaceBridge{
+		projects: []circuit.ProjectSummary{
+			{ID: "p1", Slug: "alpha-service", Name: "Alpha Service", RepoURL: "https://github.com/acme/alpha-service.git"},
+			{ID: "p2", Slug: "beta-service", Name: "Beta Service", RepoURL: "https://github.com/acme/beta-service.git"},
+		},
+	}
+	fakeSlackBin := writeFakeSlackCLI(t, tmpDir)
+	slackCli := brainslack.NewClient()
+	slackCli.BinaryPath = fakeSlackBin
+	mod, err := brainserver.Attach(h, brainserver.Config{
+		BrainDir:        tmpDir + "/brain",
+		WorkspaceBridge: bridge,
+		SlackClient:     slackCli,
+		AgentRunner:     &agents.Runner{DisableHostPath: true},
+	})
+	if err != nil {
+		t.Fatalf("attach brain server: %v", err)
+	}
+	ctx := context.Background()
+
+	// 1. Generic Slack thread with NO repo hint when 2 unrelated projects exist -> MUST 404 rather than pick alpha-service!
+	ambiguousSlack, err := mod.Store().UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Source:         brainstore.ThreadSourceSlack,
+		Profile:        "T_ACME",
+		ChannelID:      "C_GEN",
+		ChannelName:    "random",
+		ChannelKind:    "public_channel",
+		ThreadTS:       "1751000000.000100",
+		IsActualThread: true,
+		Messages: []brainstore.ThreadMessage{{
+			MessageTS:    "1751000000.000100",
+			AuthorName:   "Alice",
+			RenderedText: "Can someone look into latency spikes?",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("seed ambiguous Slack thread: %v", err)
+	}
+	reqAmbig := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/brain/threads/"+ambiguousSlack.Thread.ID+"/workspace/followup",
+		bytes.NewReader([]byte(`{"message":"investigate"}`)),
+	)
+	reqAmbig.Header.Set("Content-Type", "application/json")
+	recAmbig := httptest.NewRecorder()
+	h.Handler().ServeHTTP(recAmbig, reqAmbig)
+	if recAmbig.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when multiple projects exist and Slack thread has no repo/project match, got %d (%s)",
+			recAmbig.Code, recAmbig.Body.String())
+	}
+
+	// 2. Unregistered Fork GitHub PR -> MUST launch with ProjectSlug == "" (NOT alpha-service!),
+	//    RepoURL == base repo, HeadRepoURL == fork repo, FetchRef == "refs/pull/19/head", HeadSHA == "19deadbeef"!
+	unregForkPR, err := mod.Store().UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Source:         brainstore.ThreadSourceGitHub,
+		Profile:        "github:octocat",
+		ChannelID:      "otherorg/unregistered",
+		ChannelName:    "unregistered#19 · Alpha fix",
+		ChannelKind:    brainstore.ChannelKindGitHubPR,
+		ThreadTS:       "pr:19",
+		IsActualThread: true,
+		Permalink:      "https://github.com/otherorg/unregistered/pull/19",
+		GitHub: &brainstore.GitHubThreadMeta{
+			RepoFullName:     "otherorg/unregistered",
+			SubjectType:      "PullRequest",
+			Number:           19,
+			Title:            "Alpha fix from contributor fork",
+			State:            "open",
+			HeadBranch:       "feat/fork-patch",
+			BaseBranch:       "main",
+			HeadSHA:          "19deadbeef",
+			HeadRepoFullName: "forker/unregistered",
+			HeadRepoCloneURL: "https://github.com/forker/unregistered.git",
+			IsFork:           true,
+		},
+		Messages: []brainstore.ThreadMessage{{
+			MessageTS:    "1751000100.000000001",
+			ThreadTS:     "pr:19",
+			AuthorName:   "forker",
+			RenderedText: "Opened fork PR mentioning alpha",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("seed unregistered fork PR: %v", err)
+	}
+
+	reqFork := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/brain/threads/"+unregForkPR.Thread.ID+"/workspace/followup",
+		bytes.NewReader([]byte(`{"message":"Checkout fork PR and run tests"}`)),
+	)
+	reqFork.Header.Set("Content-Type", "application/json")
+	recFork := httptest.NewRecorder()
+	h.Handler().ServeHTTP(recFork, reqFork)
+	if recFork.Code != http.StatusOK {
+		t.Fatalf("POST workspace/followup on unregistered fork PR failed: %d %s", recFork.Code, recFork.Body.String())
+	}
+
+	bridge.mu.Lock()
+	if len(bridge.launches) != 1 {
+		bridge.mu.Unlock()
+		t.Fatalf("expected 1 workspace launch, got %d", len(bridge.launches))
+	}
+	gotLaunch := bridge.launches[0]
+	bridge.mu.Unlock()
+
+	if gotLaunch.ProjectSlug != "" ||
+		gotLaunch.RepoURL != "https://github.com/otherorg/unregistered.git" ||
+		gotLaunch.Branch != "feat/fork-patch" ||
+		gotLaunch.FetchRef != "refs/pull/19/head" ||
+		gotLaunch.HeadRepoURL != "https://github.com/forker/unregistered.git" ||
+		gotLaunch.HeadSHA != "19deadbeef" {
+		t.Fatalf("unexpected LaunchWorkspace input for unregistered fork PR: %+v", gotLaunch)
+	}
+}

@@ -1012,3 +1012,484 @@ func TestBrainGitHubServerEndpointsWebSocketHydrationAndOversee(t *testing.T) {
 		t.Fatalf("expected deleted account to revert to disabled virtual discovered account, got %+v", afterDelete.Accounts)
 	}
 }
+
+func TestPostGitHubThreadCommentInlineReplyAndApproveNoDuplicates(t *testing.T) {
+	tmpDir := t.TempDir()
+	st, err := l1store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open memory store: %v", err)
+	}
+	defer st.Close()
+
+	baseT := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	var (
+		mu             sync.Mutex
+		issueComments  []map[string]any
+		reviewComments = []map[string]any{{
+			"id":         8001,
+			"path":       "internal/server.go",
+			"line":       55,
+			"body":       "Please guard nil context.",
+			"html_url":   "https://github.com/prometeucorp/open-litchi/pull/42#discussion_r8001",
+			"user":       map[string]any{"login": "reviewer"},
+			"created_at": baseT.Add(time.Minute).Format(time.RFC3339),
+			"updated_at": baseT.Add(time.Minute).Format(time.RFC3339),
+		}}
+	)
+
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/user":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 101, "login": "octocat", "name": "Mona Octocat"})
+		case r.URL.Path == "/repos/prometeucorp/open-litchi/pulls/42":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number":     42,
+				"title":      "Guard nil context",
+				"state":      "open",
+				"html_url":   "https://github.com/prometeucorp/open-litchi/pull/42",
+				"user":       map[string]any{"login": "octocat"},
+				"created_at": baseT.Format(time.RFC3339),
+				"updated_at": baseT.Add(5 * time.Minute).Format(time.RFC3339),
+				"head":       map[string]any{"ref": "fix/ctx", "sha": "abc1234"},
+				"base":       map[string]any{"ref": "main", "sha": "0000000"},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/prometeucorp/open-litchi/pulls/42/comments/8001/replies":
+			var req struct {
+				Body string `json:"body"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			// Intentionally omit "#discussion_r" in html_url to verify IsReviewComment deduplication
+			// works even on GitHub Enterprise URLs without "#discussion_r"!
+			created := map[string]any{
+				"id":         8002,
+				"path":       "internal/server.go",
+				"line":       55,
+				"body":       req.Body,
+				"html_url":   "https://ghe.example.com/prometeucorp/open-litchi/pull/42#r8002",
+				"user":       map[string]any{"login": "octocat", "name": "Mona Octocat"},
+				"created_at": baseT.Add(2 * time.Minute).Format(time.RFC3339),
+				"updated_at": baseT.Add(2 * time.Minute).Format(time.RFC3339),
+			}
+			mu.Lock()
+			reviewComments = append(reviewComments, created)
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(created)
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/prometeucorp/open-litchi/issues/42/comments":
+			var req struct {
+				Body string `json:"body"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			created := map[string]any{
+				"id":         9001,
+				"body":       req.Body,
+				"html_url":   "https://github.com/prometeucorp/open-litchi/pull/42#issuecomment-9001",
+				"user":       map[string]any{"login": "octocat", "name": "Mona Octocat"},
+				"created_at": baseT.Add(3 * time.Minute).Format(time.RFC3339),
+				"updated_at": baseT.Add(3 * time.Minute).Format(time.RFC3339),
+			}
+			mu.Lock()
+			issueComments = append(issueComments, created)
+			mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(created)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/prometeucorp/open-litchi/issues/42/comments":
+			mu.Lock()
+			cp := append([]map[string]any(nil), issueComments...)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(cp)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/prometeucorp/open-litchi/pulls/42/comments":
+			mu.Lock()
+			cp := append([]map[string]any(nil), reviewComments...)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(cp)
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/prometeucorp/open-litchi/pulls/42/reviews":
+			_ = json.NewEncoder(w).Encode([]any{})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/check-runs"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"total_count": 0, "check_runs": []any{}})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/status"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": "", "statuses": []any{}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ghSrv.Close()
+
+	h := hub.New(hub.Config{
+		Store:             st,
+		DataDir:           tmpDir,
+		BrainEnabled:      true,
+		IdleSweepInterval: -1,
+	})
+	defer h.Close()
+
+	ghCli := braingithub.NewClient(braingithub.ClientOptions{
+		HTTPClient:     ghSrv.Client(),
+		DefaultAPIBase: ghSrv.URL,
+		LookupSecret: func(_ context.Context, key string) (string, bool) {
+			return "ghp_tok1234567890", key == "GITHUB_TOKEN"
+		},
+	})
+	fakeSlack := filepath.Join(tmpDir, "slackcli")
+	_ = os.WriteFile(fakeSlack, []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	sCli := brainslack.NewClient()
+	sCli.BinaryPath = fakeSlack
+
+	mod, err := brainserver.Attach(h, brainserver.Config{
+		BrainDir:     tmpDir + "/brain",
+		SlackClient:  sCli,
+		GitHubClient: ghCli,
+		AgentRunner:  &agents.Runner{DisableHostPath: true},
+	})
+	if err != nil {
+		t.Fatalf("attach brain server: %v", err)
+	}
+	ctx := context.Background()
+
+	_, _ = mod.Store().UpsertGitHubAccountConfig(ctx, brainstore.GitHubAccountConfig{
+		Profile:    "github:octocat",
+		Login:      "octocat",
+		APIBase:    ghSrv.URL,
+		AuthSource: "vault",
+		Enabled:    false,
+	})
+
+	seeded, err := mod.Store().UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Source:         brainstore.ThreadSourceGitHub,
+		Profile:        "github:octocat",
+		ChannelID:      "prometeucorp/open-litchi",
+		ChannelName:    "open-litchi#42",
+		ChannelKind:    brainstore.ChannelKindGitHubPR,
+		ThreadTS:       "pr:42",
+		IsActualThread: true,
+		GitHub: &brainstore.GitHubThreadMeta{
+			RepoFullName: "prometeucorp/open-litchi",
+			SubjectType:  "PullRequest",
+			Number:       42,
+			State:        "open",
+		},
+	})
+	if err != nil {
+		t.Fatalf("seed PR #42: %v", err)
+	}
+
+	// 1. Reply to inline review comment 8001 via REST endpoint (which immediately hydrates).
+	reqInline := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/brain/threads/"+seeded.Thread.ID+"/github/comment",
+		bytes.NewReader([]byte(`{"body":"Guarded nil context in server.go!","in_reply_to_comment_id":8001}`)),
+	)
+	reqInline.Header.Set("Content-Type", "application/json")
+	recInline := httptest.NewRecorder()
+	h.Handler().ServeHTTP(recInline, reqInline)
+	if recInline.Code != http.StatusOK {
+		t.Fatalf("POST inline reply failed: %d %s", recInline.Code, recInline.Body.String())
+	}
+
+	// 2. Approve a workflow github_comment action via Oversee approve endpoint, then hydrate!
+	act, err := mod.Store().InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID: seeded.Thread.ID,
+		Kind:     brainstore.ActionKindGitHubComment,
+		Status:   brainstore.ActionStatusPendingOversee,
+		Title:    "Workflow PR comment",
+		Payload:  map[string]any{"text": "All unit tests green now."},
+	})
+	if err != nil {
+		t.Fatalf("insert github_comment action: %v", err)
+	}
+	reqApprove := httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/brain/actions/"+act.ID+"/approve",
+		bytes.NewReader([]byte(`{}`)),
+	)
+	reqApprove.Header.Set("Content-Type", "application/json")
+	recApprove := httptest.NewRecorder()
+	h.Handler().ServeHTTP(recApprove, reqApprove)
+	if recApprove.Code != http.StatusOK {
+		t.Fatalf("approve github_comment failed: %d %s", recApprove.Code, recApprove.Body.String())
+	}
+
+	reqHydrate := httptest.NewRequest(http.MethodPost, "/api/v1/brain/threads/"+seeded.Thread.ID+"/hydrate", nil)
+	recHydrate := httptest.NewRecorder()
+	h.Handler().ServeHTTP(recHydrate, reqHydrate)
+	if recHydrate.Code != http.StatusOK {
+		t.Fatalf("POST /hydrate failed: %d %s", recHydrate.Code, recHydrate.Body.String())
+	}
+
+	_, finalMsgs, err := mod.Store().GetThreadDetail(ctx, seeded.Thread.ID)
+	if err != nil {
+		t.Fatalf("GetThreadDetail: %v", err)
+	}
+	// Expect exact 4 messages: 1 PR opened + 1 reviewer inline comment (8001) + 1 inline reply (8002) + 1 workflow comment (9001).
+	if len(finalMsgs) != 4 {
+		t.Fatalf("expected 4 deduplicated messages (zero duplicates!), got %d: %+v", len(finalMsgs), finalMsgs)
+	}
+}
+
+func TestMarkAllThreadsReadSyncsGitHubNotificationsAndSearchPreservesNotificationID(t *testing.T) {
+	tmpDir := t.TempDir()
+	st, err := l1store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open memory store: %v", err)
+	}
+	defer st.Close()
+
+	baseT := time.Date(2026, 12, 21, 14, 0, 0, 0, time.UTC)
+	var (
+		mu               sync.Mutex
+		markedNotifIDs   []string
+		emitNotifs       = true
+		pr88UpdatedAt    = baseT.Add(2 * time.Minute)
+		pr88ExtraComment = false
+	)
+
+	var srvURL string
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		withNotifs := emitNotifs
+		upd88 := pr88UpdatedAt
+		extra88 := pr88ExtraComment
+		mu.Unlock()
+
+		switch {
+		case r.URL.Path == "/user":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 101, "login": "octocat", "name": "Mona Octocat"})
+		case r.URL.Path == "/notifications":
+			if !withNotifs {
+				_ = json.NewEncoder(w).Encode([]any{})
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"id":         "notif_pr_88",
+					"unread":     true,
+					"reason":     "review_requested",
+					"updated_at": upd88.Format(time.RFC3339),
+					"repository": map[string]any{"full_name": "prometeucorp/open-litchi"},
+					"subject": map[string]any{
+						"title": "Preserve notif ID",
+						"url":   srvURL + "/repos/prometeucorp/open-litchi/pulls/88",
+						"type":  "PullRequest",
+					},
+				},
+				{
+					"id":         "notif_issue_89",
+					"unread":     true,
+					"reason":     "mention",
+					"updated_at": baseT.Add(3 * time.Minute).Format(time.RFC3339),
+					"repository": map[string]any{"full_name": "prometeucorp/open-litchi"},
+					"subject": map[string]any{
+						"title": "Unread issue for read-all",
+						"url":   srvURL + "/repos/prometeucorp/open-litchi/issues/89",
+						"type":  "Issue",
+					},
+				},
+			})
+		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/notifications/threads/"):
+			id := strings.TrimPrefix(r.URL.Path, "/notifications/threads/")
+			mu.Lock()
+			markedNotifIDs = append(markedNotifIDs, id)
+			mu.Unlock()
+			w.WriteHeader(http.StatusResetContent)
+		case r.URL.Path == "/search/issues":
+			if strings.Contains(r.URL.Query().Get("q"), "author:octocat") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"items": []map[string]any{{
+						"number":         88,
+						"title":          "Preserve notif ID",
+						"state":          "open",
+						"html_url":       "https://github.com/prometeucorp/open-litchi/pull/88",
+						"repository_url": srvURL + "/repos/prometeucorp/open-litchi",
+						"user":           map[string]any{"login": "octocat"},
+						"created_at":     baseT.Format(time.RFC3339),
+						"updated_at":     upd88.Format(time.RFC3339),
+						"pull_request":   map[string]any{"html_url": "https://github.com/prometeucorp/open-litchi/pull/88"},
+					}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{}})
+		case r.URL.Path == "/repos/prometeucorp/open-litchi/pulls/88":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number":     88,
+				"title":      "Preserve notif ID",
+				"state":      "open",
+				"html_url":   "https://github.com/prometeucorp/open-litchi/pull/88",
+				"user":       map[string]any{"login": "alice"},
+				"created_at": baseT.Format(time.RFC3339),
+				"updated_at": upd88.Format(time.RFC3339),
+				"head":       map[string]any{"ref": "fix/notif", "sha": "sha88", "repo": map[string]any{"full_name": "prometeucorp/open-litchi"}},
+				"base":       map[string]any{"ref": "main", "sha": "0000", "repo": map[string]any{"full_name": "prometeucorp/open-litchi"}},
+			})
+		case r.URL.Path == "/repos/prometeucorp/open-litchi/issues/88/comments":
+			var comments []map[string]any
+			if extra88 {
+				comments = append(comments, map[string]any{
+					"id":         8801,
+					"body":       "New comment discovered via Search",
+					"user":       map[string]any{"login": "alice"},
+					"created_at": upd88.Format(time.RFC3339),
+					"updated_at": upd88.Format(time.RFC3339),
+				})
+			}
+			_ = json.NewEncoder(w).Encode(comments)
+		case r.URL.Path == "/repos/prometeucorp/open-litchi/issues/89":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"number":     89,
+				"title":      "Unread issue for read-all",
+				"body":       "Ping @octocat",
+				"state":      "open",
+				"html_url":   "https://github.com/prometeucorp/open-litchi/issues/89",
+				"user":       map[string]any{"login": "bob"},
+				"created_at": baseT.Format(time.RFC3339),
+				"updated_at": baseT.Add(3 * time.Minute).Format(time.RFC3339),
+			})
+		case r.URL.Path == "/repos/prometeucorp/open-litchi/issues/89/comments",
+			r.URL.Path == "/repos/prometeucorp/open-litchi/pulls/88/reviews",
+			r.URL.Path == "/repos/prometeucorp/open-litchi/pulls/88/comments",
+			r.URL.Path == "/users/octocat/events":
+			_ = json.NewEncoder(w).Encode([]any{})
+		case strings.HasSuffix(r.URL.Path, "/check-runs"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"total_count": 0, "check_runs": []any{}})
+		case strings.HasSuffix(r.URL.Path, "/status"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": "", "statuses": []any{}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ghSrv.Close()
+	srvURL = ghSrv.URL
+
+	h := hub.New(hub.Config{
+		Store:             st,
+		DataDir:           tmpDir,
+		BrainEnabled:      true,
+		IdleSweepInterval: -1,
+	})
+	defer h.Close()
+
+	ghCli := braingithub.NewClient(braingithub.ClientOptions{
+		HTTPClient:     ghSrv.Client(),
+		DefaultAPIBase: ghSrv.URL,
+		LookupSecret: func(_ context.Context, key string) (string, bool) {
+			return "ghp_tok1234567890", key == "GITHUB_TOKEN"
+		},
+	})
+	fakeSlack := filepath.Join(tmpDir, "slackcli")
+	_ = os.WriteFile(fakeSlack, []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	sCli := brainslack.NewClient()
+	sCli.BinaryPath = fakeSlack
+
+	mod, err := brainserver.Attach(h, brainserver.Config{
+		BrainDir:     tmpDir + "/brain",
+		SlackClient:  sCli,
+		GitHubClient: ghCli,
+		AgentRunner:  &agents.Runner{DisableHostPath: true},
+	})
+	if err != nil {
+		t.Fatalf("attach brain server: %v", err)
+	}
+	ctx := context.Background()
+
+	// Configure primary account with MarkReadOnGitHub=true and a second profile with MarkReadOnGitHub=false.
+	cfgMain := brainstore.DefaultGitHubAccountConfig("github:octocat", "octocat", "Mona")
+	cfgMain.APIBase = ghSrv.URL
+	cfgMain.AuthSource = "vault"
+	cfgMain.MarkReadOnGitHub = true
+	_, _ = mod.Store().UpsertGitHubAccountConfig(ctx, cfgMain)
+
+	cfgNoMark := brainstore.DefaultGitHubAccountConfig("github:nomark", "nomark", "NoMark")
+	cfgNoMark.APIBase = ghSrv.URL
+	cfgNoMark.AuthSource = "vault"
+	cfgNoMark.MarkReadOnGitHub = false
+	_, _ = mod.Store().UpsertGitHubAccountConfig(ctx, cfgNoMark)
+
+	// Seed an unread thread on github:nomark (must NOT call MarkNotificationThreadRead).
+	_, _ = mod.Store().UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Source:          brainstore.ThreadSourceGitHub,
+		Profile:         "github:nomark",
+		ChannelID:       "prometeucorp/open-litchi",
+		ChannelName:     "open-litchi#99",
+		ChannelKind:     brainstore.ChannelKindGitHubIssue,
+		ThreadTS:        "issue:99",
+		IsActualThread:  true,
+		IncrementUnread: true,
+		GitHub: &brainstore.GitHubThreadMeta{
+			RepoFullName:   "prometeucorp/open-litchi",
+			SubjectType:    "Issue",
+			Number:         99,
+			NotificationID: "notif_should_not_sync",
+		},
+		Messages: []brainstore.ThreadMessage{{
+			MessageTS:    brainstore.FormatGitHubEventTS(baseT, "gh:issue:99"),
+			ThreadTS:     "issue:99",
+			AuthorID:     "alice",
+			RenderedText: "Unread on nomark profile",
+		}},
+	})
+
+	// Poll 1: ingest PR #88 (notif_pr_88) and Issue #89 (notif_issue_89) via Notifications.
+	if _, err := mod.GitHubManager().ForceSync(ctx, "github:octocat"); err != nil {
+		t.Fatalf("ForceSync 1: %v", err)
+	}
+
+	// Poll 2: /notifications returns empty while /search/issues updates PR #88 with a new comment!
+	// NotificationID ("notif_pr_88") MUST survive in SQLite.
+	mu.Lock()
+	emitNotifs = false
+	pr88ExtraComment = true
+	pr88UpdatedAt = baseT.Add(10 * time.Minute)
+	mu.Unlock()
+	if _, err := mod.GitHubManager().ForceSync(ctx, "github:octocat"); err != nil {
+		t.Fatalf("ForceSync 2 (search update): %v", err)
+	}
+
+	// Slack-scoped read-all MUST NOT mark GitHub notifications read.
+	reqSlackReadAll := httptest.NewRequest(http.MethodPost, "/api/v1/brain/threads/read-all", bytes.NewReader([]byte(`{"source":"slack"}`)))
+	reqSlackReadAll.Header.Set("Content-Type", "application/json")
+	recSlackReadAll := httptest.NewRecorder()
+	h.Handler().ServeHTTP(recSlackReadAll, reqSlackReadAll)
+	if recSlackReadAll.Code != http.StatusOK {
+		t.Fatalf("read-all slack failed: %d %s", recSlackReadAll.Code, recSlackReadAll.Body.String())
+	}
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	if len(markedNotifIDs) != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 GitHub notifications marked read on source=slack read-all, got %+v", markedNotifIDs)
+	}
+	mu.Unlock()
+
+	// Global/GitHub read-all MUST call MarkNotificationThreadRead for BOTH notif_pr_88 (preserved across Search!)
+	// and notif_issue_89, while excluding notif_should_not_sync (MarkReadOnGitHub=false)!
+	reqGHReadAll := httptest.NewRequest(http.MethodPost, "/api/v1/brain/threads/read-all", bytes.NewReader([]byte(`{"source":"github"}`)))
+	reqGHReadAll.Header.Set("Content-Type", "application/json")
+	recGHReadAll := httptest.NewRecorder()
+	h.Handler().ServeHTTP(recGHReadAll, reqGHReadAll)
+	if recGHReadAll.Code != http.StatusOK {
+		t.Fatalf("read-all github failed: %d %s", recGHReadAll.Code, recGHReadAll.Body.String())
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		mu.Lock()
+		got := append([]string(nil), markedNotifIDs...)
+		mu.Unlock()
+		if len(got) >= 2 {
+			seen := make(map[string]bool, len(got))
+			for _, id := range got {
+				seen[id] = true
+			}
+			if !seen["notif_pr_88"] || !seen["notif_issue_89"] || seen["notif_should_not_sync"] || len(got) != 2 {
+				t.Fatalf("expected exact marked notifications [notif_pr_88, notif_issue_89], got %+v", got)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for MarkAllThreadsRead GitHub sync, got %+v", got)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -62,6 +63,30 @@ type workspacePlanJSON struct {
 	Confidence  *float64 `json:"confidence,omitempty"`
 }
 
+var explicitGitHubRepoURLPattern = regexp.MustCompile(`(?i)(?:https?://github\.com/|git@github\.com:)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)`)
+
+var reservedGitHubTopPaths = map[string]struct{}{
+	"orgs":          {},
+	"settings":      {},
+	"notifications": {},
+	"pulls":         {},
+	"issues":        {},
+	"users":         {},
+	"sponsors":      {},
+	"marketplace":   {},
+	"features":      {},
+	"about":         {},
+	"login":         {},
+	"enterprise":    {},
+	"apps":          {},
+	"topics":        {},
+	"collections":   {},
+	"events":        {},
+	"explore":       {},
+	"trending":      {},
+	"gist":          {},
+}
+
 func isGitHubThread(thread brainstore.IncomingThread) bool {
 	if strings.EqualFold(strings.TrimSpace(thread.Source), brainstore.ThreadSourceGitHub) {
 		return true
@@ -70,6 +95,142 @@ func isGitHubThread(thread brainstore.IncomingThread) bool {
 		return true
 	}
 	return thread.GitHub != nil
+}
+
+func isGitHubPRThread(thread brainstore.IncomingThread) bool {
+	if thread.GitHub == nil || githubThreadNumber(thread) <= 0 {
+		return false
+	}
+	return thread.ChannelKind == brainstore.ChannelKindGitHubPR ||
+		strings.EqualFold(strings.TrimSpace(thread.GitHub.SubjectType), "PullRequest") ||
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(thread.ThreadTS)), "pr:")
+}
+
+func githubPRHeadRepoURL(gh *brainstore.GitHubThreadMeta) string {
+	if gh == nil {
+		return ""
+	}
+	if u := strings.TrimSpace(gh.HeadRepoCloneURL); u != "" {
+		return u
+	}
+	if rf := strings.TrimSpace(gh.HeadRepoFullName); rf != "" {
+		if ow, rp := splitOwnerRepo(rf); ow != "" && rp != "" {
+			return "https://github.com/" + ow + "/" + rp + ".git"
+		}
+	}
+	return ""
+}
+
+func extractOwnerRepoFromText(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	matches := explicitGitHubRepoURLPattern.FindAllStringSubmatch(raw, -1)
+	for _, m := range matches {
+		if len(m) < 3 {
+			continue
+		}
+		owner := strings.Trim(strings.TrimSpace(m[1]), ".,:;)]}>'\"")
+		repo := strings.Trim(strings.TrimSpace(m[2]), ".,:;)]}>'\"")
+		repo = strings.TrimSuffix(repo, ".git")
+		repo = strings.TrimSuffix(repo, ".GIT")
+		if owner == "" || repo == "" || repo == "." || repo == ".." {
+			continue
+		}
+		if _, reserved := reservedGitHubTopPaths[strings.ToLower(owner)]; reserved {
+			continue
+		}
+		return owner + "/" + repo
+	}
+	return ""
+}
+
+// ExtractExplicitRepoForThread returns an explicit "owner/repo" targeted by thread
+// (either from GitHubThreadMeta/ChannelID on a GitHub thread or from an explicit
+// github.com/owner/repo URL in the thread permalink, messages, or extraTexts).
+func ExtractExplicitRepoForThread(
+	thread brainstore.IncomingThread,
+	messages []brainstore.ThreadMessage,
+	extraTexts ...string,
+) string {
+	if rf := githubThreadRepoFullName(thread); rf != "" {
+		return rf
+	}
+	if rf := extractOwnerRepoFromText(thread.Permalink); rf != "" {
+		return rf
+	}
+	for _, extra := range extraTexts {
+		if rf := extractOwnerRepoFromText(extra); rf != "" {
+			return rf
+		}
+	}
+	for i := len(messages) - 1; i >= 0; i-- {
+		if rf := extractOwnerRepoFromText(firstNonEmpty(messages[i].RenderedText, messages[i].RawText)); rf != "" {
+			return rf
+		}
+	}
+	if rf := extractOwnerRepoFromText(thread.PreviewText); rf != "" {
+		return rf
+	}
+	return ""
+}
+
+func extractExplicitRepoFromTranscript(thread brainstore.IncomingThread, transcript string) string {
+	if rf := githubThreadRepoFullName(thread); rf != "" {
+		return rf
+	}
+	if rf := extractOwnerRepoFromText(thread.Permalink); rf != "" {
+		return rf
+	}
+	if rf := extractOwnerRepoFromText(transcript); rf != "" {
+		return rf
+	}
+	return extractOwnerRepoFromText(thread.PreviewText)
+}
+
+// MatchProjectByRepo returns the slug (or ID) of the registered project whose RepoURL/RepoURLs
+// matches repoRef ("owner/repo" or git clone/HTTPS URL), or "" when no project matches.
+func MatchProjectByRepo(projects []ProjectSummary, repoRef string) string {
+	targetOwner, targetRepo := splitOwnerRepo(repoRef)
+	if targetOwner == "" || targetRepo == "" {
+		return ""
+	}
+	targetFull := targetOwner + "/" + targetRepo
+	for _, p := range projects {
+		if projectMatchesOwnerRepo(p, targetFull) {
+			return firstNonEmpty(p.Slug, p.ID)
+		}
+	}
+	return ""
+}
+
+func projectMatchesOwnerRepo(p ProjectSummary, targetRepoFull string) bool {
+	if strings.TrimSpace(targetRepoFull) == "" {
+		return false
+	}
+	if ow, rp := splitOwnerRepo(p.RepoURL); ow != "" && rp != "" && strings.EqualFold(ow+"/"+rp, targetRepoFull) {
+		return true
+	}
+	for _, u := range p.RepoURLs {
+		if ow, rp := splitOwnerRepo(u); ow != "" && rp != "" && strings.EqualFold(ow+"/"+rp, targetRepoFull) {
+			return true
+		}
+	}
+	return false
+}
+
+func projectMismatchesExplicitRepo(projects []ProjectSummary, slugOrID string, explicitRepo string) bool {
+	slugOrID = strings.TrimSpace(slugOrID)
+	explicitRepo = strings.TrimSpace(explicitRepo)
+	if slugOrID == "" || strings.EqualFold(slugOrID, "auto") || explicitRepo == "" {
+		return false
+	}
+	for _, p := range projects {
+		if p.ID == slugOrID || strings.EqualFold(p.Slug, slugOrID) {
+			return !projectMatchesOwnerRepo(p, explicitRepo)
+		}
+	}
+	return false
 }
 
 func splitOwnerRepo(raw string) (string, string) {
@@ -835,10 +996,11 @@ func synthesizeWorkspaceDraft(
 	conf := signalFloat(signals, "confidence", 0.84)
 	blast := signalFloat(signals, "blast_radius", 1.0)
 
-	resolvedSlug := cfgProjSlug
+	explicitRepo := ExtractExplicitRepoForThread(thread, messages, transcript)
+	resolvedSlug := strings.TrimSpace(cfgProjSlug)
 	if strings.EqualFold(resolvedSlug, "auto") || resolvedSlug == "" {
 		if existingWS != nil && reuseWS && strings.TrimSpace(existingWS.ProjectSlug) != "" {
-			resolvedSlug = existingWS.ProjectSlug
+			resolvedSlug = strings.TrimSpace(existingWS.ProjectSlug)
 		} else {
 			resolvedSlug = matchProjectHeuristically(projects, thread, transcript)
 		}
@@ -846,6 +1008,7 @@ func synthesizeWorkspaceDraft(
 
 	lastText, lastAuthor := latestNonSelfMessage(thread, messages)
 	ghRepo := githubThreadRepoFullName(thread)
+	repoFull := firstNonEmpty(ghRepo, explicitRepo)
 	defaultTitle := fmt.Sprintf("Investigate %s: %s", firstNonEmpty(thread.ChannelName, thread.ChannelID, "Slack thread"), summarizeSnippet(lastText, 56))
 	if isGitHubThread(thread) {
 		if thread.GitHub != nil && thread.GitHub.Number > 0 {
@@ -876,8 +1039,12 @@ func synthesizeWorkspaceDraft(
 			}, &parsed)
 			if execErr == nil {
 				providerUsed = agentSpec.ID + ":" + agents.NormalizeHarness(agentSpec.Harness)
-				if (strings.EqualFold(cfgProjSlug, "auto") || cfgProjSlug == "") && strings.TrimSpace(parsed.ProjectSlug) != "" {
-					resolvedSlug = strings.TrimSpace(parsed.ProjectSlug)
+				candSlug := strings.TrimSpace(parsed.ProjectSlug)
+				if (strings.EqualFold(cfgProjSlug, "auto") || cfgProjSlug == "") &&
+					candSlug != "" &&
+					!strings.EqualFold(candSlug, "auto") &&
+					!projectMismatchesExplicitRepo(projects, candSlug, repoFull) {
+					resolvedSlug = candSlug
 				}
 				if strings.TrimSpace(parsed.Title) != "" {
 					defaultTitle = strings.TrimSpace(parsed.Title)
@@ -899,12 +1066,12 @@ func synthesizeWorkspaceDraft(
 	}
 
 	if resolvedSlug == "" || strings.EqualFold(resolvedSlug, "auto") {
-		if len(projects) > 0 {
+		if repoFull != "" {
+			resolvedSlug = MatchProjectByRepo(projects, repoFull)
+		} else if len(projects) == 1 {
 			resolvedSlug = firstNonEmpty(projects[0].Slug, projects[0].ID)
-		} else if ghRepo != "" {
-			resolvedSlug = "auto"
 		} else {
-			resolvedSlug = "default"
+			resolvedSlug = ""
 		}
 	}
 
@@ -916,15 +1083,26 @@ func synthesizeWorkspaceDraft(
 		"run_mode":               runMode,
 		"reuse_thread_workspace": reuseWS,
 	}
-	if ghRepo != "" {
-		payload["repo_url"] = "https://github.com/" + ghRepo + ".git"
+	if repoFull != "" {
+		payload["repo_url"] = "https://github.com/" + repoFull + ".git"
 	}
 	if thread.GitHub != nil {
 		if hb := strings.TrimSpace(thread.GitHub.HeadBranch); hb != "" {
 			payload["branch"] = hb
 		}
-		if strings.EqualFold(strings.TrimSpace(thread.GitHub.SubjectType), "PullRequest") && strings.TrimSpace(thread.Permalink) != "" {
-			payload["pr_url"] = strings.TrimSpace(thread.Permalink)
+		if isGitHubPRThread(thread) {
+			if prLink := firstNonEmpty(strings.TrimSpace(thread.GitHub.HTMLURL), strings.TrimSpace(thread.Permalink)); prLink != "" {
+				payload["pr_url"] = prLink
+			}
+			if prNum := githubThreadNumber(thread); prNum > 0 {
+				payload["fetch_ref"] = fmt.Sprintf("refs/pull/%d/head", prNum)
+			}
+			if headURL := githubPRHeadRepoURL(thread.GitHub); headURL != "" {
+				payload["head_repo_url"] = headURL
+			}
+			if hsha := strings.TrimSpace(thread.GitHub.HeadSHA); hsha != "" {
+				payload["head_sha"] = hsha
+			}
 		}
 	}
 	if existingWS != nil && reuseWS && existingWS.EnvironmentID != "" {
@@ -934,9 +1112,10 @@ func synthesizeWorkspaceDraft(
 		}
 	}
 
-	actionTitle := fmt.Sprintf("Workspace %s (%s)", resolvedSlug, cliAdapter)
+	targetLabel := firstNonEmpty(resolvedSlug, repoFull, "auto")
+	actionTitle := fmt.Sprintf("Workspace %s (%s)", targetLabel, cliAdapter)
 	if existingWS != nil && reuseWS && existingWS.EnvironmentID != "" {
-		actionTitle = fmt.Sprintf("Follow-up em workspace %s (%s)", resolvedSlug, existingWS.EnvironmentID)
+		actionTitle = fmt.Sprintf("Follow-up em workspace %s (%s)", targetLabel, existingWS.EnvironmentID)
 	}
 
 	return ProposedDraft{
@@ -1080,7 +1259,34 @@ func matchProjectHeuristically(projects []ProjectSummary, thread brainstore.Inco
 		return ""
 	}
 	lower := strings.ToLower(transcript)
-	targetRepoFull := strings.ToLower(githubThreadRepoFullName(thread))
+	explicitRepo := strings.ToLower(extractExplicitRepoFromTranscript(thread, transcript))
+
+	// When the thread targets an explicit GitHub repository (via GitHubThreadMeta or an
+	// explicit github.com/owner/repo URL), ONLY match registered projects that own that
+	// repository; never fall back to an unrelated project or projects[0].
+	if explicitRepo != "" {
+		bestSlug := ""
+		bestScore := 0
+		for _, p := range projects {
+			if !projectMatchesOwnerRepo(p, explicitRepo) {
+				continue
+			}
+			score := 15
+			slug := strings.ToLower(strings.TrimSpace(p.Slug))
+			name := strings.ToLower(strings.TrimSpace(p.Name))
+			if slug != "" && strings.Contains(lower, slug) {
+				score += 5
+			}
+			if name != "" && strings.Contains(lower, name) {
+				score += 4
+			}
+			if score > bestScore {
+				bestScore = score
+				bestSlug = firstNonEmpty(p.Slug, p.ID)
+			}
+		}
+		return bestSlug
+	}
 
 	bestSlug := ""
 	bestScore := 0
@@ -1108,15 +1314,8 @@ func matchProjectHeuristically(projects []ProjectSummary, thread brainstore.Inco
 		}
 		candidateURLs = append(candidateURLs, p.RepoURLs...)
 
-		matchedExactRepo := false
 		seenRepoNames := make(map[string]struct{}, len(candidateURLs))
 		for _, u := range candidateURLs {
-			if targetRepoFull != "" && !matchedExactRepo {
-				if ow, rp := splitOwnerRepo(u); ow != "" && rp != "" && strings.EqualFold(ow+"/"+rp, targetRepoFull) {
-					score += 15
-					matchedExactRepo = true
-				}
-			}
 			uLower := strings.ToLower(strings.TrimSpace(u))
 			if idx := strings.LastIndex(uLower, "/"); idx >= 0 {
 				repoName := strings.TrimSuffix(uLower[idx+1:], ".git")
@@ -1136,7 +1335,10 @@ func matchProjectHeuristically(projects []ProjectSummary, thread brainstore.Inco
 	if bestSlug != "" {
 		return bestSlug
 	}
-	return firstNonEmpty(projects[0].Slug, projects[0].ID)
+	if len(projects) == 1 {
+		return firstNonEmpty(projects[0].Slug, projects[0].ID)
+	}
+	return ""
 }
 
 func buildFallbackWorkspacePrompt(thread brainstore.IncomingThread, lastAuthor, transcript string) string {

@@ -979,3 +979,343 @@ func TestCombinedOverseeTypeFiltersAndSourceScoping(t *testing.T) {
 		}
 	}
 }
+
+func TestGitHubForkMetaPersistenceAndBranchToPRWorkspacePreservation(t *testing.T) {
+	ctx := context.Background()
+	bs := openTestBrainStore(t)
+	t0 := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+
+	// 1. Verify HeadRepoFullName, HeadRepoCloneURL, and IsFork round-trip cleanly in GitHubThreadMeta.
+	forkPR, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Source:         brainstore.ThreadSourceGitHub,
+		Profile:        "github:gusdev",
+		ChannelID:      "acme/core",
+		ChannelName:    "core#71 · Fork fix",
+		ChannelKind:    brainstore.ChannelKindGitHubPR,
+		ThreadTS:       "pr:71",
+		IsActualThread: true,
+		GitHub: &brainstore.GitHubThreadMeta{
+			RepoFullName:     "acme/core",
+			SubjectType:      "PullRequest",
+			Number:           71,
+			Title:            "Fork fix",
+			State:            "open",
+			HeadBranch:       "fix/fork-panic",
+			BaseBranch:       "main",
+			HeadSHA:          "forksha123",
+			HeadRepoFullName: "contributor/core",
+			HeadRepoCloneURL: "https://github.com/contributor/core.git",
+			IsFork:           true,
+		},
+		Messages: []brainstore.ThreadMessage{{
+			MessageTS:    brainstore.FormatGitHubEventTS(t0, "gh:pr:acme/core#71:opened"),
+			ThreadTS:     "pr:71",
+			AuthorID:     "contributor",
+			RenderedText: "Fork PR body",
+		}},
+	})
+	if err != nil || forkPR.Thread == nil || forkPR.Thread.GitHub == nil {
+		t.Fatalf("upsert fork PR: %v", err)
+	}
+	loadedFork, err := bs.GetThread(ctx, forkPR.Thread.ID)
+	if err != nil || loadedFork.GitHub == nil {
+		t.Fatalf("GetThread fork PR: %v", err)
+	}
+	if !loadedFork.GitHub.IsFork ||
+		loadedFork.GitHub.HeadRepoFullName != "contributor/core" ||
+		loadedFork.GitHub.HeadRepoCloneURL != "https://github.com/contributor/core.git" {
+		t.Fatalf("unexpected fork metadata round-trip: %+v", loadedFork.GitHub)
+	}
+
+	// 2. Verify branch:<head> -> pr:<num> migration when PR ALREADY has a brain_thread_workspaces row:
+	//    the PR's existing workspace binding MUST be preserved (not overwritten), the deleted branch's
+	//    workspace row cleaned up, and open action items from the branch migrated to the PR thread_id.
+	existingPR, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Source:         brainstore.ThreadSourceGitHub,
+		Profile:        "github:gusdev",
+		ChannelID:      "acme/core",
+		ChannelName:    "core#90 · Existing PR",
+		ChannelKind:    brainstore.ChannelKindGitHubPR,
+		ThreadTS:       "pr:90",
+		IsActualThread: true,
+		GitHub: &brainstore.GitHubThreadMeta{
+			RepoFullName: "acme/core",
+			SubjectType:  "PullRequest",
+			Number:       90,
+			State:        "closed", // temporarily closed so standalone branch row can also exist before PR reopens
+			HeadBranch:   "feat/reopen-merge",
+		},
+		Messages: []brainstore.ThreadMessage{{
+			MessageTS:    brainstore.FormatGitHubEventTS(t0.Add(time.Minute), "gh:pr:acme/core#90:opened"),
+			ThreadTS:     "pr:90",
+			AuthorID:     "gusdev",
+			RenderedText: "Initial PR #90",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("seed PR #90: %v", err)
+	}
+	if _, err := bs.UpsertThreadWorkspace(ctx, brainstore.ThreadWorkspace{
+		ThreadID:      existingPR.Thread.ID,
+		ProjectID:     "proj_core",
+		ProjectSlug:   "core",
+		EnvironmentID: "env_pr_existing",
+		LastRunID:     "run_pr_existing",
+	}); err != nil {
+		t.Fatalf("bind workspace to PR #90: %v", err)
+	}
+
+	branchThread, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Source:         brainstore.ThreadSourceGitHub,
+		Profile:        "github:gusdev",
+		ChannelID:      "acme/core",
+		ChannelName:    "core@feat/reopen-merge",
+		ChannelKind:    brainstore.ChannelKindGitHubBranch,
+		ThreadTS:       "branch:feat/reopen-merge",
+		IsActualThread: true,
+		GitHub: &brainstore.GitHubThreadMeta{
+			RepoFullName: "acme/core",
+			SubjectType:  "Branch",
+			State:        "active",
+			HeadBranch:   "feat/reopen-merge",
+		},
+		Messages: []brainstore.ThreadMessage{{
+			MessageTS:    brainstore.FormatGitHubEventTS(t0.Add(2*time.Minute), "gh:branch:reopen-merge"),
+			ThreadTS:     "branch:feat/reopen-merge",
+			AuthorID:     "gusdev",
+			RenderedText: "Branch push while PR closed",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("seed branch thread: %v", err)
+	}
+	if _, err := bs.UpsertThreadWorkspace(ctx, brainstore.ThreadWorkspace{
+		ThreadID:      branchThread.Thread.ID,
+		ProjectID:     "proj_core",
+		ProjectSlug:   "core",
+		EnvironmentID: "env_branch_secondary",
+		LastRunID:     "run_branch_secondary",
+	}); err != nil {
+		t.Fatalf("bind workspace to branch: %v", err)
+	}
+	pendingBranchAct, err := bs.InsertActionItem(ctx, brainstore.ActionItem{
+		ThreadID: branchThread.Thread.ID,
+		Kind:     brainstore.ActionKindOrganize,
+		Status:   brainstore.ActionStatusPendingOversee,
+		Title:    "Pending branch task",
+	})
+	if err != nil {
+		t.Fatalf("insert pending action on branch: %v", err)
+	}
+
+	// Reopen/update PR #90 -> absorbs branchThread, preserves env_pr_existing, and migrates pendingBranchAct!
+	reopened, err := bs.UpsertThreadWithMessages(ctx, brainstore.UpsertThreadInput{
+		Source:         brainstore.ThreadSourceGitHub,
+		Profile:        "github:gusdev",
+		ChannelID:      "acme/core",
+		ChannelName:    "core#90 · Existing PR",
+		ChannelKind:    brainstore.ChannelKindGitHubPR,
+		ThreadTS:       "pr:90",
+		IsActualThread: true,
+		GitHub: &brainstore.GitHubThreadMeta{
+			RepoFullName: "acme/core",
+			SubjectType:  "PullRequest",
+			Number:       90,
+			State:        "open",
+			HeadBranch:   "feat/reopen-merge",
+		},
+	})
+	if err != nil {
+		t.Fatalf("reopen PR #90: %v", err)
+	}
+	if len(reopened.RemovedThreadIDs) != 1 || reopened.RemovedThreadIDs[0] != branchThread.Thread.ID {
+		t.Fatalf("expected branch thread %s removed on merge, got %+v", branchThread.Thread.ID, reopened.RemovedThreadIDs)
+	}
+	survivingWS, err := bs.GetThreadWorkspace(ctx, existingPR.Thread.ID)
+	if err != nil || survivingWS.EnvironmentID != "env_pr_existing" {
+		t.Fatalf("expected PR's existing workspace env_pr_existing preserved, got %+v (err=%v)", survivingWS, err)
+	}
+	if _, err := bs.GetThreadWorkspace(ctx, branchThread.Thread.ID); !errors.Is(err, l1store.ErrNotFound) {
+		t.Fatalf("expected old branch workspace row deleted, got err=%v", err)
+	}
+	migratedAct, err := bs.GetActionItem(ctx, pendingBranchAct.ID)
+	if err != nil || migratedAct.ThreadID != existingPR.Thread.ID {
+		t.Fatalf("expected pending action migrated to PR thread %s, got %+v (err=%v)", existingPR.Thread.ID, migratedAct, err)
+	}
+}
+
+func TestDismissedGitHubNonCommentWakeupsBenignWatermarkAndNotificationIDPreservation(t *testing.T) {
+	ctx := context.Background()
+
+	// Verify additive ALTER TABLE migration on a legacy brain_dismissed_threads table lacking gh_state/gh_reason/mentions_self.
+	base, err := l1store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open base store: %v", err)
+	}
+	t.Cleanup(func() { _ = base.Close() })
+	if _, err := base.DB().ExecContext(ctx, `
+		CREATE TABLE brain_dismissed_threads (
+			profile TEXT NOT NULL,
+			channel_id TEXT NOT NULL,
+			thread_ts TEXT NOT NULL,
+			source TEXT NOT NULL DEFAULT 'slack',
+			dismissed_last_ts TEXT NOT NULL DEFAULT '',
+			dismissed_event_ns INTEGER NOT NULL DEFAULT 0,
+			gh_head_sha TEXT NOT NULL DEFAULT '',
+			gh_ci_status TEXT NOT NULL DEFAULT '',
+			dismissed_at DATETIME NOT NULL,
+			PRIMARY KEY (profile, channel_id, thread_ts)
+		)
+	`); err != nil {
+		t.Fatalf("seed legacy brain_dismissed_threads: %v", err)
+	}
+
+	bs, err := brainstore.New(base)
+	if err != nil {
+		t.Fatalf("brainstore.New migration on legacy table: %v", err)
+	}
+
+	t0 := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+	prOpenTS := brainstore.FormatGitHubEventTS(t0, "gh:pr:acme/api#301:opened")
+
+	makePR := func(state, reason, title, notifID string, mentionsSelf bool, updatedAt time.Time) brainstore.UpsertThreadInput {
+		u := updatedAt.UTC()
+		capReason := reason
+		if mentionsSelf {
+			capReason = "mention"
+		}
+		return brainstore.UpsertThreadInput{
+			Source:          brainstore.ThreadSourceGitHub,
+			Profile:         "github:gusdev",
+			WorkspaceID:     "gusdev",
+			WorkspaceName:   "@gusdev",
+			ChannelID:       "acme/api",
+			ChannelName:     "api#301 · " + title,
+			ChannelKind:     brainstore.ChannelKindGitHubPR,
+			ThreadTS:        "pr:301",
+			IsActualThread:  true,
+			CaptureReason:   capReason,
+			MentionsSelf:    mentionsSelf,
+			MarkHydrated:    true,
+			IncrementUnread: true,
+			Stage:           "hydrated",
+			GitHub: &brainstore.GitHubThreadMeta{
+				RepoFullName:   "acme/api",
+				SubjectType:    "PullRequest",
+				Number:         301,
+				Title:          title,
+				State:          state,
+				AuthorLogin:    "teammate",
+				HeadBranch:     "feat/tombstone",
+				BaseBranch:     "main",
+				HeadSHA:        "sha_const_1",
+				CIStatus:       "success",
+				Reason:         reason,
+				NotificationID: notifID,
+				UpdatedAt:      &u,
+			},
+			Messages: []brainstore.ThreadMessage{{
+				MessageTS:    prOpenTS,
+				ThreadTS:     "pr:301",
+				AuthorID:     "teammate",
+				AuthorName:   "Teammate",
+				IsSelf:       false,
+				RawText:      "[PR #301] " + title,
+				RenderedText: "[PR #301] " + title,
+				Source:       "gh_pr_opened",
+				MessageTime:  t0,
+			}},
+		}
+	}
+
+	// 1. NotificationID preservation across Search-driven updates (empty incoming NotificationID).
+	created, err := bs.UpsertThreadWithMessages(ctx, makePR("open", "comment", "Initial title", "notif_301_orig", false, t0))
+	if err != nil || created.Thread == nil || created.Thread.GitHub == nil {
+		t.Fatalf("create PR #301: %v", err)
+	}
+	if created.Thread.GitHub.NotificationID != "notif_301_orig" {
+		t.Fatalf("expected notif_301_orig, got %q", created.Thread.GitHub.NotificationID)
+	}
+
+	// Search poll updates PR #301 with NotificationID="" -> stored NotificationID MUST survive in SQLite!
+	searchUpd, err := bs.UpsertThreadWithMessages(ctx, makePR("open", "author", "Edited title via search", "", false, t0.Add(2*time.Minute)))
+	if err != nil || searchUpd.Thread == nil || searchUpd.Thread.GitHub == nil {
+		t.Fatalf("search update PR #301: %v", err)
+	}
+	if searchUpd.Thread.GitHub.NotificationID != "notif_301_orig" {
+		t.Fatalf("expected NotificationID notif_301_orig preserved on search update, got %q", searchUpd.Thread.GitHub.NotificationID)
+	}
+	reloaded, err := bs.GetThread(ctx, created.Thread.ID)
+	if err != nil || reloaded.GitHub == nil || reloaded.GitHub.NotificationID != "notif_301_orig" {
+		t.Fatalf("expected reloaded SQLite row to retain notif_301_orig, got %+v (err=%v)", reloaded, err)
+	}
+
+	// 2. Dismiss PR #301 -> verify tombstone records gh_state & gh_reason, and benign title/label bump advances DismissedEventNs.
+	if _, err := bs.DeleteThread(ctx, created.Thread.ID); err != nil {
+		t.Fatalf("delete PR #301: %v", err)
+	}
+	d0, err := bs.GetDismissedThread(ctx, "github:gusdev", "acme/api", "pr:301")
+	if err != nil || d0 == nil || d0.GHState != "open" || d0.GHReason != "author" || d0.MentionsSelf {
+		t.Fatalf("unexpected initial tombstone: %+v (err=%v)", d0, err)
+	}
+
+	benignBumpAt := t0.Add(10 * time.Minute)
+	benignRes, err := bs.UpsertThreadWithMessages(ctx, makePR("open", "author", "Benign label/title edit", "", false, benignBumpAt))
+	if err != nil || !benignRes.Suppressed || benignRes.Thread != nil {
+		t.Fatalf("expected benign title/label edit to stay suppressed, got %+v (err=%v)", benignRes, err)
+	}
+	dAfterBenign, err := bs.GetDismissedThread(ctx, "github:gusdev", "acme/api", "pr:301")
+	if err != nil || dAfterBenign == nil || dAfterBenign.DismissedEventNs != benignBumpAt.UnixNano() {
+		t.Fatalf("expected DismissedEventNs advanced to %d, got %+v (err=%v)", benignBumpAt.UnixNano(), dAfterBenign, err)
+	}
+
+	// 3. Wakeup A: review_requested on dismissed PR (without new comment or SHA/CI change).
+	wakeReview, err := bs.UpsertThreadWithMessages(ctx, makePR("open", "review_requested", "Benign label/title edit", "", false, t0.Add(12*time.Minute)))
+	if err != nil || wakeReview.Suppressed || wakeReview.Thread == nil {
+		t.Fatalf("expected dismissed PR to wake on review_requested, got %+v (err=%v)", wakeReview, err)
+	}
+	if wakeReview.Thread.UnreadCount != 1 {
+		t.Fatalf("expected UnreadCount=1 on review_requested wakeup, got %d", wakeReview.Thread.UnreadCount)
+	}
+
+	// Dismiss while review_requested -> benign bump while STILL review_requested must stay suppressed.
+	if _, err := bs.DeleteThread(ctx, wakeReview.Thread.ID); err != nil {
+		t.Fatalf("delete after review_requested: %v", err)
+	}
+	stillReqSup, err := bs.UpsertThreadWithMessages(ctx, makePR("open", "review_requested", "Title tweak while still requested", "", false, t0.Add(14*time.Minute)))
+	if err != nil || !stillReqSup.Suppressed {
+		t.Fatalf("expected benign edit while already review_requested to stay suppressed, got %+v (err=%v)", stillReqSup, err)
+	}
+
+	// 4. Wakeup B: @mention edited into PR body (MentionsSelf false -> true, no new comment).
+	wakeMention, err := bs.UpsertThreadWithMessages(ctx, makePR("open", "review_requested", "Title tweak", "", true, t0.Add(16*time.Minute)))
+	if err != nil || wakeMention.Suppressed || wakeMention.Thread == nil || !wakeMention.Thread.MentionsSelf {
+		t.Fatalf("expected dismissed PR to wake on new @mention, got %+v (err=%v)", wakeMention, err)
+	}
+	if wakeMention.Thread.UnreadCount != 1 {
+		t.Fatalf("expected UnreadCount=1 on @mention wakeup, got %d", wakeMention.Thread.UnreadCount)
+	}
+
+	// 5. Wakeup C: closed -> open reopen (both when dismissed while already closed AND when closed while dismissed then reopened).
+	// Close PR while dismissed: stays suppressed and updates tombstone gh_state="closed".
+	if _, err := bs.DeleteThread(ctx, wakeMention.Thread.ID); err != nil {
+		t.Fatalf("delete before close->reopen: %v", err)
+	}
+	closedWhileDismissed, err := bs.UpsertThreadWithMessages(ctx, makePR("closed", "review_requested", "Closed PR", "", true, t0.Add(18*time.Minute)))
+	if err != nil || !closedWhileDismissed.Suppressed {
+		t.Fatalf("expected closing a dismissed PR to stay suppressed, got %+v (err=%v)", closedWhileDismissed, err)
+	}
+	dClosed, err := bs.GetDismissedThread(ctx, "github:gusdev", "acme/api", "pr:301")
+	if err != nil || dClosed == nil || dClosed.GHState != "closed" {
+		t.Fatalf("expected tombstone gh_state updated to 'closed', got %+v (err=%v)", dClosed, err)
+	}
+
+	// Reopening the closed PR (closed -> open) wakes it immediately!
+	wakeReopen, err := bs.UpsertThreadWithMessages(ctx, makePR("open", "review_requested", "Reopened PR", "", true, t0.Add(20*time.Minute)))
+	if err != nil || wakeReopen.Suppressed || wakeReopen.Thread == nil {
+		t.Fatalf("expected dismissed closed PR to wake when reopened, got %+v (err=%v)", wakeReopen, err)
+	}
+	if wakeReopen.Thread.UnreadCount != 1 {
+		t.Fatalf("expected UnreadCount=1 on reopen wakeup, got %d", wakeReopen.Thread.UnreadCount)
+	}
+}

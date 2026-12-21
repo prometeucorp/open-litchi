@@ -549,13 +549,29 @@ func (m *Module) handlePostGitHubThreadComment(w http.ResponseWriter, r *http.Re
 	// deterministic event key used by HydrateThreadEx so it deduplicates seamlessly.
 	commentTime := posted.CreatedAt.UTC()
 	if commentTime.IsZero() {
+		commentTime = posted.UpdatedAt.UTC()
+	}
+	if commentTime.IsZero() {
 		commentTime = time.Now().UTC()
 	}
 	msgSource := "gh_issue_comment"
 	eventKey := fmt.Sprintf("gh:issue_comment:%d", posted.ID)
-	if req.InReplyToCommentID > 0 && strings.Contains(posted.HTMLURL, "#discussion_r") {
+	renderedText := commentBody
+	var attachments []brainstore.SlackAttachmentMeta
+	if posted.IsReviewComment || (req.InReplyToCommentID > 0 && strings.Contains(posted.HTMLURL, "#discussion_r")) {
 		msgSource = "gh_review_comment"
 		eventKey = fmt.Sprintf("gh:review_comment:%d", posted.ID)
+		if p := strings.TrimSpace(posted.Path); p != "" {
+			pathLine := p
+			if posted.Line > 0 {
+				pathLine = fmt.Sprintf("%s:%d", p, posted.Line)
+			}
+			renderedText = "📄 `" + pathLine + "`\n\n" + commentBody
+		}
+		attachments = []brainstore.SlackAttachmentMeta{{
+			Title:   fmt.Sprintf("review_comment:%d", posted.ID),
+			FromURL: strings.TrimSpace(posted.HTMLURL),
+		}}
 	}
 	authorLogin := strings.TrimSpace(posted.User.Login)
 	authorName := firstNonEmpty(strings.TrimSpace(posted.User.Name), authorLogin, "You")
@@ -584,8 +600,9 @@ func (m *Module) handlePostGitHubThreadComment(w http.ResponseWriter, r *http.Re
 			AuthorID:     firstNonEmpty(authorLogin, "self"),
 			AuthorName:   authorName,
 			IsSelf:       true,
-			RawText:      commentBody,
-			RenderedText: commentBody,
+			RawText:      renderedText,
+			RenderedText: renderedText,
+			Attachments:  attachments,
 			Source:       msgSource,
 			MessageTime:  commentTime,
 		}},

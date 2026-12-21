@@ -295,6 +295,9 @@ CREATE TABLE IF NOT EXISTS brain_dismissed_threads (
 	dismissed_event_ns INTEGER NOT NULL DEFAULT 0,
 	gh_head_sha TEXT NOT NULL DEFAULT '',
 	gh_ci_status TEXT NOT NULL DEFAULT '',
+	gh_state TEXT NOT NULL DEFAULT '',
+	gh_reason TEXT NOT NULL DEFAULT '',
+	mentions_self INTEGER NOT NULL DEFAULT 0,
 	dismissed_at DATETIME NOT NULL,
 	PRIMARY KEY (profile, channel_id, thread_ts)
 );
@@ -350,6 +353,55 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 		if !hasGitHubMeta {
 			if _, err := tx.ExecContext(ctx, `ALTER TABLE brain_slack_threads ADD COLUMN github_meta_json TEXT NOT NULL DEFAULT '{}'`); err != nil {
+				return err
+			}
+		}
+
+		// Idempotently add gh_state, gh_reason, and mentions_self to brain_dismissed_threads
+		// for databases created prior to non-comment GitHub tombstone wakeup support.
+		dColRows, err := tx.QueryContext(ctx, `PRAGMA table_info(brain_dismissed_threads)`)
+		if err != nil {
+			return err
+		}
+		hasDismissedGHState := false
+		hasDismissedGHReason := false
+		hasDismissedMentionsSelf := false
+		for dColRows.Next() {
+			var (
+				cid       int
+				name      string
+				colType   string
+				notNull   int
+				dfltValue any
+				pk        int
+			)
+			if sErr := dColRows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); sErr != nil {
+				_ = dColRows.Close()
+				return sErr
+			}
+			switch name {
+			case "gh_state":
+				hasDismissedGHState = true
+			case "gh_reason":
+				hasDismissedGHReason = true
+			case "mentions_self":
+				hasDismissedMentionsSelf = true
+			}
+		}
+		_ = dColRows.Close()
+
+		if !hasDismissedGHState {
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE brain_dismissed_threads ADD COLUMN gh_state TEXT NOT NULL DEFAULT ''`); err != nil {
+				return err
+			}
+		}
+		if !hasDismissedGHReason {
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE brain_dismissed_threads ADD COLUMN gh_reason TEXT NOT NULL DEFAULT ''`); err != nil {
+				return err
+			}
+		}
+		if !hasDismissedMentionsSelf {
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE brain_dismissed_threads ADD COLUMN mentions_self INTEGER NOT NULL DEFAULT 0`); err != nil {
 				return err
 			}
 		}

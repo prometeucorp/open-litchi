@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -985,10 +986,106 @@ func (m *Module) handleMarkAllThreadsRead(w http.ResponseWriter, r *http.Request
 	}
 	_ = hub.DecodeJSONOptional(r, &body)
 	scopeProfile := normalizeThreadScope(body.Profile, body.Source)
+
+	type ghMarkReadTarget struct {
+		apiBase    string
+		authSource string
+		notifID    string
+	}
+	var toMark []ghMarkReadTarget
+	if scopeProfile != "source:slack" && m.githubMgr != nil {
+		if ghConfigs, cfgErr := m.store.ListGitHubAccountConfigs(r.Context()); cfgErr == nil && len(ghConfigs) > 0 {
+			markCfgByProfile := make(map[string]brainstore.GitHubAccountConfig, len(ghConfigs))
+			for _, cfg := range ghConfigs {
+				if !cfg.MarkReadOnGitHub {
+					continue
+				}
+				if scopeProfile != "" && scopeProfile != "source:github" && cfg.Profile != scopeProfile {
+					continue
+				}
+				markCfgByProfile[cfg.Profile] = cfg
+			}
+			if len(markCfgByProfile) > 0 {
+				filter := brainstore.ThreadFilter{
+					Source:     brainstore.ThreadSourceGitHub,
+					UnreadOnly: true,
+					Limit:      500,
+				}
+				if scopeProfile != "" && scopeProfile != "source:github" {
+					filter.Profile = scopeProfile
+				}
+				seenNotifs := make(map[string]struct{})
+				for pages := 0; pages < 20; pages++ {
+					pageRes, lErr := m.store.ListThreadsCursor(r.Context(), filter)
+					if lErr != nil {
+						break
+					}
+					for _, th := range pageRes.Threads {
+						if th.GitHub == nil {
+							continue
+						}
+						notifID := strings.TrimSpace(th.GitHub.NotificationID)
+						if notifID == "" {
+							continue
+						}
+						cfg, ok := markCfgByProfile[th.Profile]
+						if !ok {
+							continue
+						}
+						dedupKey := cfg.Profile + "|" + notifID
+						if _, dup := seenNotifs[dedupKey]; dup {
+							continue
+						}
+						seenNotifs[dedupKey] = struct{}{}
+						toMark = append(toMark, ghMarkReadTarget{
+							apiBase:    cfg.APIBase,
+							authSource: cfg.AuthSource,
+							notifID:    notifID,
+						})
+					}
+					if !pageRes.HasMore || pageRes.NextCursor == "" {
+						break
+					}
+					filter.Cursor = pageRes.NextCursor
+				}
+			}
+		}
+	}
+
 	if err := m.store.MarkAllThreadsRead(r.Context(), scopeProfile); err != nil {
 		hub.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+
+	if len(toMark) > 0 {
+		m.hub.SpawnBackground(func() {
+			const maxConcurrent = 4
+			sem := make(chan struct{}, maxConcurrent)
+			var wg sync.WaitGroup
+			for _, item := range toMark {
+				if m.hub.Context().Err() != nil {
+					break
+				}
+				item := item
+				sem <- struct{}{}
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					defer func() { <-sem }()
+					if m.hub.Context().Err() != nil {
+						return
+					}
+					bgCtx, cancel := context.WithTimeout(m.hub.Context(), 10*time.Second)
+					defer cancel()
+					if mErr := m.githubMgr.Client().MarkNotificationThreadRead(bgCtx, item.apiBase, item.authSource, item.notifID); mErr != nil && m.hub.Context().Err() == nil {
+						log.Printf("[brain-github] mark notification %s read failed: %s", item.notifID, braingithub.RedactSecrets(mErr.Error()))
+					}
+				}()
+			}
+			wg.Wait()
+		})
+	}
+
 	unread, _ := m.store.TotalUnreadCount(r.Context())
 	pending, _ := m.store.PendingOverseeCount(r.Context())
 	m.broker.Publish(BrainStreamEnvelope{

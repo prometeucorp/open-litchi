@@ -85,26 +85,46 @@ type SearchIssueItem struct {
 	} `json:"pull_request,omitempty"`
 }
 
+// PullRequestRepoRef identifies the repository owning a PR head or base ref.
+// On GitHub, Head.Repo is nil when the contributor's fork repository was deleted,
+// while refs/pull/<number>/head on the base repository still retains the PR commits.
+type PullRequestRepoRef struct {
+	FullName string `json:"full_name"`
+	CloneURL string `json:"clone_url"`
+	HTMLURL  string `json:"html_url"`
+}
+
+// PullRequestTeam represents a requested review team on a Pull Request.
+type PullRequestTeam struct {
+	ID   int64  `json:"id"`
+	Slug string `json:"slug"`
+	Name string `json:"name"`
+}
+
 // PullRequest represents GET /repos/{owner}/{repo}/pulls/{number}.
 type PullRequest struct {
-	Number    int        `json:"number"`
-	Title     string     `json:"title"`
-	Body      string     `json:"body"`
-	State     string     `json:"state"` // "open" | "closed"
-	Draft     bool       `json:"draft"`
-	Merged    bool       `json:"merged"`
-	MergedAt  *time.Time `json:"merged_at,omitempty"`
-	HTMLURL   string     `json:"html_url"`
-	User      GitHubUser `json:"user"`
-	CreatedAt time.Time  `json:"created_at"`
-	UpdatedAt time.Time  `json:"updated_at"`
-	Head      struct {
-		Ref string `json:"ref"`
-		SHA string `json:"sha"`
+	Number             int               `json:"number"`
+	Title              string            `json:"title"`
+	Body               string            `json:"body"`
+	State              string            `json:"state"` // "open" | "closed"
+	Draft              bool              `json:"draft"`
+	Merged             bool              `json:"merged"`
+	MergedAt           *time.Time        `json:"merged_at,omitempty"`
+	HTMLURL            string            `json:"html_url"`
+	User               GitHubUser        `json:"user"`
+	RequestedReviewers []GitHubUser      `json:"requested_reviewers,omitempty"`
+	RequestedTeams     []PullRequestTeam `json:"requested_teams,omitempty"`
+	CreatedAt          time.Time         `json:"created_at"`
+	UpdatedAt          time.Time         `json:"updated_at"`
+	Head               struct {
+		Ref  string              `json:"ref"`
+		SHA  string              `json:"sha"`
+		Repo *PullRequestRepoRef `json:"repo,omitempty"`
 	} `json:"head"`
 	Base struct {
-		Ref string `json:"ref"`
-		SHA string `json:"sha"`
+		Ref  string              `json:"ref"`
+		SHA  string              `json:"sha"`
+		Repo *PullRequestRepoRef `json:"repo,omitempty"`
 	} `json:"base"`
 }
 
@@ -123,14 +143,20 @@ type Issue struct {
 	} `json:"pull_request,omitempty"`
 }
 
-// IssueComment represents GET /repos/{owner}/{repo}/issues/{number}/comments.
+// IssueComment represents GET /repos/{owner}/{repo}/issues/{number}/comments
+// (or the created comment returned by PostComment, including inline PR review comment replies).
 type IssueComment struct {
-	ID        int64      `json:"id"`
-	Body      string     `json:"body"`
-	HTMLURL   string     `json:"html_url"`
-	User      GitHubUser `json:"user"`
-	CreatedAt time.Time  `json:"created_at"`
-	UpdatedAt time.Time  `json:"updated_at"`
+	ID              int64      `json:"id"`
+	Body            string     `json:"body"`
+	HTMLURL         string     `json:"html_url"`
+	User            GitHubUser `json:"user"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+	IsReviewComment bool       `json:"is_review_comment,omitempty"`
+	InReplyToID     int64      `json:"in_reply_to_id,omitempty"`
+	Path            string     `json:"path,omitempty"`
+	Line            int        `json:"line,omitempty"`
+	DiffHunk        string     `json:"diff_hunk,omitempty"`
 }
 
 // PullReview represents GET /repos/{owner}/{repo}/pulls/{number}/reviews.
@@ -420,9 +446,22 @@ func (c *Client) doJSON(
 	reqBody any,
 	dest any,
 ) (resolvedSource string, statusCode int, err error) {
+	src, code, _, err := c.doJSONWithHeaders(ctx, apiBase, authSource, method, pathOrURL, reqBody, dest)
+	return src, code, err
+}
+
+func (c *Client) doJSONWithHeaders(
+	ctx context.Context,
+	apiBase string,
+	authSource string,
+	method string,
+	pathOrURL string,
+	reqBody any,
+	dest any,
+) (resolvedSource string, statusCode int, headers http.Header, err error) {
 	tok, src, err := c.ResolveToken(ctx, authSource)
 	if err != nil {
-		return "", 0, err
+		return "", 0, nil, err
 	}
 
 	fullURL := pathOrURL
@@ -438,14 +477,14 @@ func (c *Client) doJSON(
 	if reqBody != nil {
 		b, mErr := json.Marshal(reqBody)
 		if mErr != nil {
-			return src, 0, mErr
+			return src, 0, nil, mErr
 		}
 		bodyReader = bytes.NewReader(b)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
 	if err != nil {
-		return src, 0, err
+		return src, 0, nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Accept", "application/vnd.github+json")
@@ -457,7 +496,7 @@ func (c *Client) doJSON(
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return src, 0, fmt.Errorf("%s", RedactSecrets(err.Error()))
+		return src, 0, nil, fmt.Errorf("%s", RedactSecrets(err.Error()))
 	}
 	defer resp.Body.Close()
 
@@ -473,15 +512,204 @@ func (c *Client) doJSON(
 		if len(msg) > 280 {
 			msg = msg[:280] + "…"
 		}
-		return src, resp.StatusCode, fmt.Errorf("github API %s %s returned HTTP %d: %s", method, pathOrURL, resp.StatusCode, RedactSecrets(msg))
+		return src, resp.StatusCode, resp.Header, fmt.Errorf("github API %s %s returned HTTP %d: %s", method, pathOrURL, resp.StatusCode, RedactSecrets(msg))
 	}
 
 	if dest != nil && len(bytes.TrimSpace(raw)) > 0 {
 		if uErr := json.Unmarshal(raw, dest); uErr != nil {
-			return src, resp.StatusCode, fmt.Errorf("decode github response: %w", uErr)
+			return src, resp.StatusCode, resp.Header, fmt.Errorf("decode github response: %w", uErr)
 		}
 	}
-	return src, resp.StatusCode, nil
+	return src, resp.StatusCode, resp.Header, nil
+}
+
+const (
+	defaultGitHubPageSize      = 100
+	defaultGitHubMaxPages      = 10
+	defaultCheckRunsMaxPages   = 5
+)
+
+// parseGitHubLinkHeader parses RFC 5988 Link headers returned by GitHub's REST API,
+// extracting rel="next" and rel="last" URLs and the 1-indexed last page number when present.
+func parseGitHubLinkHeader(headers http.Header) (nextURL string, lastURL string, lastPage int) {
+	if len(headers) == 0 {
+		return "", "", 0
+	}
+	raw := strings.Join(headers.Values("Link"), ", ")
+	for len(raw) > 0 {
+		openIdx := strings.IndexByte(raw, '<')
+		if openIdx < 0 {
+			break
+		}
+		raw = raw[openIdx+1:]
+		closeIdx := strings.IndexByte(raw, '>')
+		if closeIdx < 0 {
+			break
+		}
+		targetURL := strings.TrimSpace(raw[:closeIdx])
+		raw = raw[closeIdx+1:]
+
+		nextOpen := strings.IndexByte(raw, '<')
+		paramChunk := raw
+		if nextOpen >= 0 {
+			paramChunk = raw[:nextOpen]
+			raw = raw[nextOpen:]
+		} else {
+			raw = ""
+		}
+
+		for _, part := range strings.Split(paramChunk, ";") {
+			part = strings.TrimSpace(strings.TrimRight(strings.TrimSpace(part), ","))
+			k, v, ok := strings.Cut(part, "=")
+			if !ok || !strings.EqualFold(strings.TrimSpace(k), "rel") {
+				continue
+			}
+			relVal := strings.ToLower(strings.Trim(strings.TrimSpace(v), `"`))
+			for _, relToken := range strings.Fields(relVal) {
+				switch relToken {
+				case "next":
+					if nextURL == "" {
+						nextURL = targetURL
+					}
+				case "last":
+					if lastURL == "" {
+						lastURL = targetURL
+						if parsed, pErr := url.Parse(targetURL); pErr == nil {
+							if pStr := strings.TrimSpace(parsed.Query().Get("page")); pStr != "" {
+								var n int
+								if _, sErr := fmt.Sscanf(pStr, "%d", &n); sErr == nil && n > 0 {
+									lastPage = n
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return nextURL, lastURL, lastPage
+}
+
+// safeSameOriginRelativePath validates that a Link header URL belongs to the configured
+// apiBase origin (or is already a relative path) and returns its relative RequestURI so
+// bearer tokens are never sent to cross-origin URLs.
+func (c *Client) safeSameOriginRelativePath(apiBase, targetURL string) (string, bool) {
+	targetURL = strings.TrimSpace(targetURL)
+	if targetURL == "" {
+		return "", false
+	}
+	if strings.HasPrefix(targetURL, "/") && !strings.HasPrefix(targetURL, "//") {
+		return targetURL, true
+	}
+	parsedTarget, err := url.Parse(targetURL)
+	if err != nil || parsedTarget.Host == "" {
+		return "", false
+	}
+	parsedBase, err := url.Parse(c.effectiveAPIBase(apiBase))
+	if err != nil || parsedBase.Host == "" {
+		return "", false
+	}
+	if !strings.EqualFold(parsedTarget.Scheme, parsedBase.Scheme) || !strings.EqualFold(parsedTarget.Host, parsedBase.Host) {
+		return "", false
+	}
+	basePath := strings.TrimRight(parsedBase.Path, "/")
+	relPath := parsedTarget.Path
+	if basePath != "" && strings.HasPrefix(relPath, basePath) {
+		relPath = strings.TrimPrefix(relPath, basePath)
+	}
+	if !strings.HasPrefix(relPath, "/") {
+		relPath = "/" + relPath
+	}
+	if parsedTarget.RawQuery != "" {
+		relPath += "?" + parsedTarget.RawQuery
+	}
+	return relPath, true
+}
+
+// fetchPaginatedNewestWindow fetches chronologically oldest-first GitHub collections
+// (issue comments, PR reviews, PR inline review comments) using per_page=100 up to maxPages.
+// If total pages exceed maxPages, it keeps page 1 (initial context) and jumps directly to
+// the trailing (maxPages-1) pages so the newest activity is always captured within a bounded
+// request budget. When limit > 0 and more than limit items were collected, the newest limit
+// items are returned.
+func fetchPaginatedNewestWindow[T any](
+	ctx context.Context,
+	c *Client,
+	apiBase string,
+	authSource string,
+	basePath string,
+	limit int,
+	maxPages int,
+) ([]T, error) {
+	if maxPages <= 0 {
+		maxPages = defaultGitHubMaxPages
+	}
+	pageURL := func(page int) string {
+		sep := "?"
+		if strings.Contains(basePath, "?") {
+			sep = "&"
+		}
+		return fmt.Sprintf("%s%sper_page=%d&page=%d", basePath, sep, defaultGitHubPageSize, page)
+	}
+
+	var firstPage []T
+	_, _, headers, err := c.doJSONWithHeaders(ctx, apiBase, authSource, http.MethodGet, pageURL(1), nil, &firstPage)
+	if err != nil {
+		return nil, err
+	}
+
+	nextRaw, _, lastPage := parseGitHubLinkHeader(headers)
+	all := make([]T, 0, len(firstPage))
+	all = append(all, firstPage...)
+
+	if nextRaw == "" && lastPage <= 1 {
+		if limit > 0 && len(all) > limit {
+			all = all[len(all)-limit:]
+		}
+		return all, nil
+	}
+
+	if lastPage > maxPages {
+		startPage := lastPage - (maxPages - 2)
+		if startPage < 2 {
+			startPage = 2
+		}
+		for p := startPage; p <= lastPage; p++ {
+			var pageItems []T
+			if _, _, _, pErr := c.doJSONWithHeaders(ctx, apiBase, authSource, http.MethodGet, pageURL(p), nil, &pageItems); pErr != nil {
+				return nil, pErr
+			}
+			all = append(all, pageItems...)
+			if len(pageItems) == 0 {
+				break
+			}
+		}
+	} else {
+		curNext := nextRaw
+		pagesFetched := 1
+		for pagesFetched < maxPages && curNext != "" {
+			relNext, ok := c.safeSameOriginRelativePath(apiBase, curNext)
+			if !ok {
+				break
+			}
+			var pageItems []T
+			_, _, nextHeaders, pErr := c.doJSONWithHeaders(ctx, apiBase, authSource, http.MethodGet, relNext, nil, &pageItems)
+			if pErr != nil {
+				return nil, pErr
+			}
+			pagesFetched++
+			all = append(all, pageItems...)
+			if len(pageItems) == 0 {
+				break
+			}
+			curNext, _, _ = parseGitHubLinkHeader(nextHeaders)
+		}
+	}
+
+	if limit > 0 && len(all) > limit {
+		all = all[len(all)-limit:]
+	}
+	return all, nil
 }
 
 // GetAuthenticatedUser calls GET /user to verify credentials and identify the account login.
@@ -547,37 +775,25 @@ func (c *Client) GetIssue(ctx context.Context, apiBase, authSource, owner, repo 
 	return &iss, nil
 }
 
-// ListIssueComments fetches conversation comments on a PR or Issue.
+// ListIssueComments fetches conversation comments on a PR or Issue, following pagination
+// so recent replies on threads with >50 comments are never missed.
 func (c *Client) ListIssueComments(ctx context.Context, apiBase, authSource, owner, repo string, number, limit int) ([]IssueComment, error) {
-	if limit <= 0 || limit > 100 {
-		limit = 50
-	}
-	path := fmt.Sprintf("/repos/%s/%s/issues/%d/comments?per_page=%d", url.PathEscape(owner), url.PathEscape(repo), number, limit)
-	var list []IssueComment
-	_, _, err := c.doJSON(ctx, apiBase, authSource, http.MethodGet, path, nil, &list)
-	return list, err
+	basePath := fmt.Sprintf("/repos/%s/%s/issues/%d/comments", url.PathEscape(owner), url.PathEscape(repo), number)
+	return fetchPaginatedNewestWindow[IssueComment](ctx, c, apiBase, authSource, basePath, limit, defaultGitHubMaxPages)
 }
 
-// ListPullReviews fetches top-level PR reviews (`APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`).
+// ListPullReviews fetches top-level PR reviews (`APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED`),
+// following pagination so the latest reviews are never truncated at page 1.
 func (c *Client) ListPullReviews(ctx context.Context, apiBase, authSource, owner, repo string, number, limit int) ([]PullReview, error) {
-	if limit <= 0 || limit > 100 {
-		limit = 50
-	}
-	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews?per_page=%d", url.PathEscape(owner), url.PathEscape(repo), number, limit)
-	var list []PullReview
-	_, _, err := c.doJSON(ctx, apiBase, authSource, http.MethodGet, path, nil, &list)
-	return list, err
+	basePath := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews", url.PathEscape(owner), url.PathEscape(repo), number)
+	return fetchPaginatedNewestWindow[PullReview](ctx, c, apiBase, authSource, basePath, limit, defaultGitHubMaxPages)
 }
 
-// ListPullReviewComments fetches inline code diff comments on a PR.
+// ListPullReviewComments fetches inline code diff comments on a PR, following pagination
+// so recent review threads are always included.
 func (c *Client) ListPullReviewComments(ctx context.Context, apiBase, authSource, owner, repo string, number, limit int) ([]PullReviewComment, error) {
-	if limit <= 0 || limit > 100 {
-		limit = 50
-	}
-	path := fmt.Sprintf("/repos/%s/%s/pulls/%d/comments?per_page=%d", url.PathEscape(owner), url.PathEscape(repo), number, limit)
-	var list []PullReviewComment
-	_, _, err := c.doJSON(ctx, apiBase, authSource, http.MethodGet, path, nil, &list)
-	return list, err
+	basePath := fmt.Sprintf("/repos/%s/%s/pulls/%d/comments", url.PathEscape(owner), url.PathEscape(repo), number)
+	return fetchPaginatedNewestWindow[PullReviewComment](ctx, c, apiBase, authSource, basePath, limit, defaultGitHubMaxPages)
 }
 
 // GetCombinedCIStatus aggregates GitHub Actions Check Runs and legacy Commit Statuses for ref.
@@ -595,27 +811,63 @@ func (c *Client) GetCombinedCIStatus(ctx context.Context, apiBase, authSource, o
 	seenCheckNames := make(map[string]struct{})
 	var allChecks []brainstore.GitHubCICheck
 
-	// 1. Check Runs API (GitHub Actions & modern GitHub Apps)
-	checksPath := fmt.Sprintf("/repos/%s/%s/commits/%s/check-runs?per_page=100",
-		url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(ref))
-	var checksResp struct {
-		TotalCount int `json:"total_count"`
-		CheckRuns  []struct {
-			ID          int64      `json:"id"`
-			Name        string     `json:"name"`
-			Status      string     `json:"status"`     // "queued" | "in_progress" | "completed"
-			Conclusion  string     `json:"conclusion"` // "success" | "failure" | "neutral" | "cancelled" | "skipped" | "timed_out" | "action_required"
-			HTMLURL     string     `json:"html_url"`
-			DetailsURL  string     `json:"details_url"`
-			StartedAt   *time.Time `json:"started_at"`
-			CompletedAt *time.Time `json:"completed_at"`
-			Output      struct {
-				Title   string `json:"title"`
-				Summary string `json:"summary"`
-			} `json:"output"`
-		} `json:"check_runs"`
+	// 1. Check Runs API (GitHub Actions & modern GitHub Apps) — paginate up to defaultCheckRunsMaxPages
+	// when TotalCount exceeds the first 100 check runs so failing jobs on page 2+ are never missed.
+	type rawCheckRun struct {
+		ID          int64      `json:"id"`
+		Name        string     `json:"name"`
+		Status      string     `json:"status"`     // "queued" | "in_progress" | "completed"
+		Conclusion  string     `json:"conclusion"` // "success" | "failure" | "neutral" | "cancelled" | "skipped" | "timed_out" | "action_required"
+		HTMLURL     string     `json:"html_url"`
+		DetailsURL  string     `json:"details_url"`
+		StartedAt   *time.Time `json:"started_at"`
+		CompletedAt *time.Time `json:"completed_at"`
+		Output      struct {
+			Title   string `json:"title"`
+			Summary string `json:"summary"`
+		} `json:"output"`
 	}
-	_, checkStatus, checkErr := c.doJSON(ctx, apiBase, authSource, http.MethodGet, checksPath, nil, &checksResp)
+	type checkRunsPage struct {
+		TotalCount int           `json:"total_count"`
+		CheckRuns  []rawCheckRun `json:"check_runs"`
+	}
+	checksBasePath := fmt.Sprintf("/repos/%s/%s/commits/%s/check-runs",
+		url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(ref))
+	var firstChecksPage checkRunsPage
+	_, checkStatus, checkHeaders, checkErr := c.doJSONWithHeaders(
+		ctx,
+		apiBase,
+		authSource,
+		http.MethodGet,
+		fmt.Sprintf("%s?per_page=%d&page=1", checksBasePath, defaultGitHubPageSize),
+		nil,
+		&firstChecksPage,
+	)
+	var allRawCheckRuns []rawCheckRun
+	if checkErr == nil {
+		allRawCheckRuns = append(allRawCheckRuns, firstChecksPage.CheckRuns...)
+		nextRaw, _, _ := parseGitHubLinkHeader(checkHeaders)
+		for page := 2; page <= defaultCheckRunsMaxPages && len(firstChecksPage.CheckRuns) > 0 && (len(allRawCheckRuns) < firstChecksPage.TotalCount || nextRaw != ""); page++ {
+			nextPath := fmt.Sprintf("%s?per_page=%d&page=%d", checksBasePath, defaultGitHubPageSize, page)
+			if nextRaw != "" {
+				if rel, ok := c.safeSameOriginRelativePath(apiBase, nextRaw); ok {
+					nextPath = rel
+				} else {
+					break
+				}
+			}
+			var pageResp checkRunsPage
+			_, _, pageHeaders, pErr := c.doJSONWithHeaders(ctx, apiBase, authSource, http.MethodGet, nextPath, nil, &pageResp)
+			if pErr != nil || len(pageResp.CheckRuns) == 0 {
+				break
+			}
+			allRawCheckRuns = append(allRawCheckRuns, pageResp.CheckRuns...)
+			if pageResp.TotalCount > firstChecksPage.TotalCount {
+				firstChecksPage.TotalCount = pageResp.TotalCount
+			}
+			nextRaw, _, _ = parseGitHubLinkHeader(pageHeaders)
+		}
+	}
 
 	// Deduplicate re-runs of the same check name on the same SHA by keeping the latest run per name.
 	type normCheck struct {
@@ -632,7 +884,7 @@ func (c *Client) GetCombinedCIStatus(ctx context.Context, apiBase, authSource, o
 	latestByName := make(map[string]normCheck)
 	var orderedNames []string
 	if checkErr == nil {
-		for _, cr := range checksResp.CheckRuns {
+		for _, cr := range allRawCheckRuns {
 			name := strings.TrimSpace(cr.Name)
 			if name == "" {
 				continue
@@ -919,13 +1171,26 @@ func (c *Client) PostComment(
 			url.PathEscape(owner), url.PathEscape(repo), number, inReplyToCommentID)
 		var rc PullReviewComment
 		if _, _, err := c.doJSON(ctx, apiBase, authSource, http.MethodPost, replyPath, map[string]any{"body": body}, &rc); err == nil {
+			line := rc.Line
+			if line <= 0 {
+				line = rc.OriginalLine
+			}
+			replyTo := rc.InReplyToID
+			if replyTo <= 0 {
+				replyTo = inReplyToCommentID
+			}
 			return &IssueComment{
-				ID:        rc.ID,
-				Body:      rc.Body,
-				HTMLURL:   rc.HTMLURL,
-				User:      rc.User,
-				CreatedAt: rc.CreatedAt,
-				UpdatedAt: rc.UpdatedAt,
+				ID:              rc.ID,
+				Body:            rc.Body,
+				HTMLURL:         rc.HTMLURL,
+				User:            rc.User,
+				CreatedAt:       rc.CreatedAt,
+				UpdatedAt:       rc.UpdatedAt,
+				IsReviewComment: true,
+				InReplyToID:     replyTo,
+				Path:            rc.Path,
+				Line:            line,
+				DiffHunk:        rc.DiffHunk,
 			}, nil
 		}
 		// Fall back to standard PR issue comment if inline reply endpoint is rejected.

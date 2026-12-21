@@ -104,6 +104,8 @@ type CreateEnvironmentRequest struct {
 	ExternalID            string                  `json:"external_id"`
 	Repos                 []store.EnvironmentRepo `json:"repos"`
 	BranchOverrides       map[string]string       `json:"branch_overrides"`
+	RefOverrides          map[string]string       `json:"ref_overrides,omitempty"`
+	HeadRepoURLOverrides  map[string]string       `json:"head_repo_url_overrides,omitempty"`
 	RuntimeType           string                  `json:"runtime_type"`
 	VCPU                  int                     `json:"vcpu"`
 	MemoryMB              int                     `json:"memory_mb"`
@@ -989,8 +991,8 @@ func (h *Hub) CreateEnvironment(ctx context.Context, req CreateEnvironmentReques
 		return nil, false, &envOpError{status: http.StatusBadRequest, body: APIErrorBody{Error: fmt.Sprintf("invalid blueprint_yaml: %v", err)}}
 	}
 
-	// Resolve repositories + apply branch_overrides (supporting exact name and "*"/"")
-	envRepos := resolveEnvironmentRepos(req.Repos, proj, bp, req.BranchOverrides)
+	// Resolve repositories + apply branch_overrides / ref_overrides / head_repo_url_overrides (supporting exact name and "*"/"")
+	envRepos := resolveEnvironmentRepos(req.Repos, proj, bp, req.BranchOverrides, req.RefOverrides, req.HeadRepoURLOverrides)
 
 	runtimeType := strings.ToLower(strings.TrimSpace(req.RuntimeType))
 	if runtimeType == "" {
@@ -1996,6 +1998,8 @@ func resolveEnvironmentRepos(
 	proj *store.Project,
 	bp blueprint.Blueprint,
 	branchOverrides map[string]string,
+	refOverrides map[string]string,
+	headRepoURLOverrides map[string]string,
 ) []store.EnvironmentRepo {
 	var out []store.EnvironmentRepo
 
@@ -2062,6 +2066,14 @@ func resolveEnvironmentRepos(
 	if wildcardBranch == "" {
 		wildcardBranch = strings.TrimSpace(branchOverrides[""])
 	}
+	wildcardRef := strings.TrimSpace(refOverrides["*"])
+	if wildcardRef == "" {
+		wildcardRef = strings.TrimSpace(refOverrides[""])
+	}
+	wildcardHeadRepoURL := strings.TrimSpace(headRepoURLOverrides["*"])
+	if wildcardHeadRepoURL == "" {
+		wildcardHeadRepoURL = strings.TrimSpace(headRepoURLOverrides[""])
+	}
 
 	for i := range out {
 		if out[i].Name == "" {
@@ -2086,6 +2098,18 @@ func resolveEnvironmentRepos(
 			out[i].Branch = ov
 		} else if strings.TrimSpace(out[i].Branch) == "" {
 			out[i].Branch = out[i].DefaultBranch
+		}
+
+		if ov := lookupRepoBranchOverride(out[i], i, proj, len(out), refOverrides, wildcardRef); ov != "" {
+			out[i].Ref = ov
+		} else {
+			out[i].Ref = strings.TrimSpace(out[i].Ref)
+		}
+
+		if ov := lookupRepoBranchOverride(out[i], i, proj, len(out), headRepoURLOverrides, wildcardHeadRepoURL); ov != "" {
+			out[i].HeadRepoURL = ov
+		} else {
+			out[i].HeadRepoURL = strings.TrimSpace(out[i].HeadRepoURL)
 		}
 	}
 
@@ -2133,6 +2157,7 @@ func toProtocolRepos(repos []store.EnvironmentRepo) []protocol.RepoSpec {
 		out = append(out, protocol.RepoSpec{
 			Name:            r.Name,
 			URL:             r.URL,
+			HeadRepoURL:     r.HeadRepoURL,
 			Branch:          r.Branch,
 			DefaultBranch:   r.DefaultBranch,
 			Ref:             r.Ref,

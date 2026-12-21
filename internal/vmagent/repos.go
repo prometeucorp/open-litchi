@@ -18,6 +18,7 @@ import (
 type trackedRepo struct {
 	Name            string
 	URL             string
+	HeadRepoURL     string
 	RelPath         string
 	AbsDir          string
 	DefaultBranch   string
@@ -104,6 +105,7 @@ func normalizeRepoSpecs(workspace string, specs []protocol.RepoSpec) ([]trackedR
 		out = append(out, trackedRepo{
 			Name:            name,
 			URL:             strings.TrimSpace(spec.URL),
+			HeadRepoURL:     strings.TrimSpace(spec.HeadRepoURL),
 			RelPath:         relPath,
 			AbsDir:          absDir,
 			DefaultBranch:   strings.TrimSpace(spec.DefaultBranch),
@@ -168,6 +170,7 @@ func trackedToProtocolRepos(repos []trackedRepo) []protocol.RepoSpec {
 		out = append(out, protocol.RepoSpec{
 			Name:            r.Name,
 			URL:             r.URL,
+			HeadRepoURL:     r.HeadRepoURL,
 			Branch:          r.Branch,
 			DefaultBranch:   r.DefaultBranch,
 			Ref:             r.Ref,
@@ -284,9 +287,10 @@ func (d *Daemon) setupRepoAtDir(ctx context.Context, repo trackedRepo, fallbackB
 		targetBranch = strings.TrimSpace(fallbackBranch)
 	}
 	targetRef := strings.TrimSpace(repo.Ref)
+	headRepoURL := strings.TrimSpace(repo.HeadRepoURL)
 
-	if targetRef != "" {
-		if err := checkoutGitRef(ctx, repo.AbsDir, baseEnv, gitToken, targetRef, targetBranch); err != nil {
+	if targetRef != "" || (headRepoURL != "" && targetBranch != "") {
+		if err := checkoutGitRef(ctx, repo.AbsDir, baseEnv, gitToken, targetRef, targetBranch, headRepoURL); err != nil {
 			return err
 		}
 		return nil
@@ -300,24 +304,185 @@ func (d *Daemon) setupRepoAtDir(ctx context.Context, repo trackedRepo, fallbackB
 	return nil
 }
 
-func checkoutGitRef(ctx context.Context, repoDir string, baseEnv []string, gitToken, ref, branch string) error {
-	// Ensure ref is reachable locally; fetch from origin if needed.
-	if _, err := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err != nil {
-		_, _ = runGitWithAuth(ctx, repoDir, baseEnv, gitToken, "fetch", "origin", ref)
+func validateGitRemoteURL(val string) error {
+	if val == "" {
+		return nil
 	}
-	if branch != "" {
-		if out, err := runGitInDir(ctx, repoDir, baseEnv, "checkout", "-B", branch, ref); err == nil {
-			return nil
-		} else if out2, err2 := runGitInDir(ctx, repoDir, baseEnv, "checkout", "-B", branch, "FETCH_HEAD"); err2 == nil {
-			return nil
+	if strings.HasPrefix(val, "-") {
+		return fmt.Errorf("invalid git remote URL %q: must not start with '-'", val)
+	}
+	if strings.ContainsAny(val, "\x00\r\n") {
+		return fmt.Errorf("invalid git remote URL %q: contains control characters", val)
+	}
+	lower := strings.ToLower(val)
+	if strings.HasPrefix(lower, "ext::") {
+		return fmt.Errorf("invalid git remote URL %q: ext transport is not allowed", val)
+	}
+	// Reject arbitrary git remote-helper transports (<transport>::<addr>) while
+	// allowing IPv6 literals inside URLs (http://[::1]/...) or SCP (git@[::1]:...).
+	if idx := strings.Index(val, "::"); idx >= 0 {
+		prefix := val[:idx]
+		if !strings.ContainsAny(prefix, "/\\[") {
+			return fmt.Errorf("invalid git remote URL %q: remote helper transport is not allowed", val)
+		}
+	}
+	return nil
+}
+
+func validateGitCheckoutArg(kind, val string) error {
+	if val == "" {
+		return nil
+	}
+	if kind == "remote URL" {
+		return validateGitRemoteURL(val)
+	}
+	if strings.HasPrefix(val, "-") {
+		return fmt.Errorf("invalid git %s %q: must not start with '-'", kind, val)
+	}
+	if strings.ContainsAny(val, "\x00\r\n") {
+		return fmt.Errorf("invalid git %s %q: contains control characters", kind, val)
+	}
+	return nil
+}
+
+func configureForkPushRemote(ctx context.Context, repoDir string, baseEnv []string, baseURL, headRepoURL, targetBranch string) error {
+	headRepoURL = strings.TrimSpace(headRepoURL)
+	targetBranch = strings.TrimSpace(targetBranch)
+	if headRepoURL == "" {
+		return nil
+	}
+	if err := validateGitRemoteURL(headRepoURL); err != nil {
+		return err
+	}
+	effectiveBase := strings.TrimSpace(baseURL)
+	if effectiveBase == "" {
+		if originOut, err := runGitInDir(ctx, repoDir, baseEnv, "remote", "get-url", "origin"); err == nil {
+			effectiveBase = strings.TrimSpace(originOut)
+		}
+	}
+	if !isDistinctForkRepoURL(effectiveBase, headRepoURL) {
+		return nil
+	}
+
+	if _, err := runGitInDir(ctx, repoDir, baseEnv, "remote", "get-url", "fork"); err == nil {
+		if out, sErr := runGitInDir(ctx, repoDir, baseEnv, "remote", "set-url", "fork", headRepoURL); sErr != nil {
+			return fmt.Errorf("git remote set-url fork %q failed: %w (%s)", headRepoURL, sErr, strings.TrimSpace(out))
+		}
+	} else {
+		if out, aErr := runGitInDir(ctx, repoDir, baseEnv, "remote", "add", "fork", headRepoURL); aErr != nil {
+			return fmt.Errorf("git remote add fork %q failed: %w (%s)", headRepoURL, aErr, strings.TrimSpace(out))
+		}
+	}
+
+	if targetBranch == "" {
+		return nil
+	}
+	if err := validateGitCheckoutArg("branch", targetBranch); err != nil {
+		return err
+	}
+	for _, kv := range [][2]string{
+		{"branch." + targetBranch + ".remote", "fork"},
+		{"branch." + targetBranch + ".pushRemote", "fork"},
+		{"branch." + targetBranch + ".merge", "refs/heads/" + targetBranch},
+	} {
+		if out, err := runGitInDir(ctx, repoDir, baseEnv, "config", kv[0], kv[1]); err != nil {
+			return fmt.Errorf("git config %s %q failed: %w (%s)", kv[0], kv[1], err, strings.TrimSpace(out))
+		}
+	}
+	return nil
+}
+
+func checkoutGitRef(ctx context.Context, repoDir string, baseEnv []string, gitToken, ref, branch, headRepoURL string) error {
+	ref = strings.TrimSpace(ref)
+	branch = strings.TrimSpace(branch)
+	headRepoURL = strings.TrimSpace(headRepoURL)
+
+	if err := validateGitCheckoutArg("ref", ref); err != nil {
+		return err
+	}
+	if err := validateGitCheckoutArg("branch", branch); err != nil {
+		return err
+	}
+	if err := validateGitCheckoutArg("remote URL", headRepoURL); err != nil {
+		return err
+	}
+
+	commitTarget := ""
+
+	if ref != "" {
+		if shaOut, err := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
+			commitTarget = strings.TrimSpace(shaOut)
 		} else {
-			return fmt.Errorf("git checkout -B %q %q failed: %w (%s / %s)", branch, ref, err, strings.TrimSpace(out), strings.TrimSpace(out2))
+			originOut, originErr := runGitWithAuth(ctx, repoDir, baseEnv, gitToken, "fetch", "--no-tags", "origin", ref)
+			if originErr == nil {
+				commitTarget = "FETCH_HEAD"
+			} else if headRepoURL != "" {
+				var headErr error
+				var headOut string
+				fetchedHead := false
+
+				if branch != "" {
+					headOut, headErr = runGitWithAuth(ctx, repoDir, baseEnv, gitToken, "fetch", "--no-tags", headRepoURL, branch)
+					if headErr == nil {
+						fetchedHead = true
+						if !strings.HasPrefix(ref, "refs/pull/") {
+							if shaOut, vErr := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); vErr == nil {
+								commitTarget = strings.TrimSpace(shaOut)
+							}
+						} else {
+							commitTarget = "FETCH_HEAD"
+						}
+					}
+				}
+				if commitTarget == "" && !strings.HasPrefix(ref, "refs/pull/") && ref != branch {
+					out2, err2 := runGitWithAuth(ctx, repoDir, baseEnv, gitToken, "fetch", "--no-tags", headRepoURL, ref)
+					if err2 == nil {
+						commitTarget = "FETCH_HEAD"
+					} else if !fetchedHead {
+						headOut, headErr = out2, err2
+					}
+				}
+				if commitTarget == "" && fetchedHead {
+					if shaOut, vErr := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); vErr == nil {
+						commitTarget = strings.TrimSpace(shaOut)
+					} else {
+						return fmt.Errorf(
+							"git ref %q is unreachable after fetching origin (%v: %s) and head repo %q branch %q",
+							ref, originErr, strings.TrimSpace(originOut), headRepoURL, branch,
+						)
+					}
+				}
+				if commitTarget == "" {
+					return fmt.Errorf(
+						"git fetch %q failed from origin (%v: %s) and head repo %q (%v: %s)",
+						ref, originErr, strings.TrimSpace(originOut), headRepoURL, headErr, strings.TrimSpace(headOut),
+					)
+				}
+			} else {
+				return fmt.Errorf("git fetch origin %q failed: %w (%s)", ref, originErr, strings.TrimSpace(originOut))
+			}
 		}
+	} else if headRepoURL != "" && branch != "" {
+		headOut, headErr := runGitWithAuth(ctx, repoDir, baseEnv, gitToken, "fetch", "--no-tags", headRepoURL, branch)
+		if headErr != nil {
+			return fmt.Errorf("git fetch %q from head repo %q failed: %w (%s)", branch, headRepoURL, headErr, strings.TrimSpace(headOut))
+		}
+		commitTarget = "FETCH_HEAD"
+	} else {
+		return errors.New("checkoutGitRef requires a non-empty ref or headRepoURL with branch")
 	}
-	if out, err := runGitInDir(ctx, repoDir, baseEnv, "checkout", "--detach", ref); err != nil {
-		if out2, err2 := runGitInDir(ctx, repoDir, baseEnv, "checkout", "--detach", "FETCH_HEAD"); err2 != nil {
-			return fmt.Errorf("git checkout --detach %q failed: %w (%s / %s)", ref, err, strings.TrimSpace(out), strings.TrimSpace(out2))
+
+	if branch != "" {
+		if out, err := runGitInDir(ctx, repoDir, baseEnv, "checkout", "-B", branch, commitTarget); err != nil {
+			return fmt.Errorf("git checkout -B %q %q failed: %w (%s)", branch, commitTarget, err, strings.TrimSpace(out))
 		}
+		if err := configureForkPushRemote(ctx, repoDir, baseEnv, "", headRepoURL, branch); err != nil {
+			return err
+		}
+		return nil
+	}
+	if out, err := runGitInDir(ctx, repoDir, baseEnv, "checkout", "--detach", commitTarget); err != nil {
+		return fmt.Errorf("git checkout --detach %q failed: %w (%s)", commitTarget, err, strings.TrimSpace(out))
 	}
 	return nil
 }
@@ -451,10 +616,13 @@ func (d *Daemon) resolveTrackedRepos() []trackedRepo {
 			}
 			subDir := filepath.Join(ws, ent.Name())
 			if _, sErr := os.Stat(filepath.Join(subDir, ".git")); sErr == nil {
+				originURL, forkURL := discoverGitRepoRemotes(subDir)
 				children = append(children, trackedRepo{
-					Name:    ent.Name(),
-					RelPath: ent.Name(),
-					AbsDir:  subDir,
+					Name:        ent.Name(),
+					URL:         originURL,
+					HeadRepoURL: forkURL,
+					RelPath:     ent.Name(),
+					AbsDir:      subDir,
 				})
 			}
 		}
@@ -466,14 +634,32 @@ func (d *Daemon) resolveTrackedRepos() []trackedRepo {
 	}
 
 	if _, err := os.Stat(filepath.Join(ws, ".git")); err == nil {
+		originURL, forkURL := discoverGitRepoRemotes(ws)
 		return []trackedRepo{{
-			Name:    "workspace",
-			RelPath: ".",
-			AbsDir:  ws,
-			Primary: true,
+			Name:        "workspace",
+			URL:         originURL,
+			HeadRepoURL: forkURL,
+			RelPath:     ".",
+			AbsDir:      ws,
+			Primary:     true,
 		}}
 	}
 	return nil
+}
+
+func discoverGitRepoRemotes(repoDir string) (originURL, headRepoURL string) {
+	ctx := context.Background()
+	env := os.Environ()
+	if out, err := runGitInDir(ctx, repoDir, env, "remote", "get-url", "origin"); err == nil {
+		originURL = strings.TrimSpace(out)
+	}
+	if out, err := runGitInDir(ctx, repoDir, env, "remote", "get-url", "fork"); err == nil {
+		cand := strings.TrimSpace(out)
+		if isDistinctForkRepoURL(originURL, cand) {
+			headRepoURL = cand
+		}
+	}
+	return originURL, headRepoURL
 }
 
 func findTargetRepo(repos []trackedRepo, selector string) (trackedRepo, bool) {
@@ -641,6 +827,7 @@ func (d *Daemon) rpcGitPush(ctx context.Context, raw json.RawMessage) (any, erro
 	repos := d.resolveTrackedRepos()
 	targetDir := filepath.Clean(d.cfg.Workspace)
 	targetRepoName := ""
+	pushRemote := ""
 	var repoProtected []string
 	var repoBranch string
 
@@ -656,6 +843,19 @@ func (d *Daemon) rpcGitPush(ctx context.Context, raw json.RawMessage) (any, erro
 			repoProtected = append(repoProtected, target.DefaultBranch)
 		}
 		repoProtected = append(repoProtected, target.ProtectBranches...)
+
+		baseURL := strings.TrimSpace(target.URL)
+		if baseURL == "" {
+			if originOut, err := runGitInDir(ctx, targetDir, os.Environ(), "remote", "get-url", "origin"); err == nil {
+				baseURL = strings.TrimSpace(originOut)
+			}
+		}
+		if isDistinctForkRepoURL(baseURL, target.HeadRepoURL) {
+			if err := configureForkPushRemote(ctx, targetDir, os.Environ(), baseURL, target.HeadRepoURL, ""); err != nil {
+				return nil, err
+			}
+			pushRemote = "fork"
+		}
 	} else if strings.TrimSpace(params.Repo) != "" {
 		return nil, fmt.Errorf("repo %q not found in workspace", params.Repo)
 	}
@@ -677,6 +877,7 @@ func (d *Daemon) rpcGitPush(ctx context.Context, raw json.RawMessage) (any, erro
 	d.mu.Unlock()
 
 	out, err := SafeGitPush(ctx, targetDir, GitPushOptions{
+		Remote:            pushRemote,
 		RemoteBranch:      remoteBranch,
 		CommitMessage:     params.CommitMessage,
 		GitToken:          token,
@@ -819,12 +1020,108 @@ func clearDirContents(dir string) error {
 }
 
 func sameGitRepoURL(a, b string) bool {
-	return normalizeGitRepoURL(a) == normalizeGitRepoURL(b)
+	na := normalizeGitRepoURL(a)
+	nb := normalizeGitRepoURL(b)
+	return na != "" && na == nb
+}
+
+func isDistinctForkRepoURL(baseURL, headRepoURL string) bool {
+	base := strings.TrimSpace(baseURL)
+	head := strings.TrimSpace(headRepoURL)
+	if base == "" || head == "" {
+		return false
+	}
+	if err := validateGitRemoteURL(head); err != nil {
+		return false
+	}
+	return !sameGitRepoURL(base, head)
+}
+
+func trimGitRepoSuffix(p string) string {
+	for strings.HasSuffix(p, "/") {
+		p = strings.TrimSuffix(p, "/")
+	}
+	if len(p) >= 4 && strings.EqualFold(p[len(p)-4:], ".git") {
+		p = p[:len(p)-4]
+	}
+	for strings.HasSuffix(p, "/") {
+		p = strings.TrimSuffix(p, "/")
+	}
+	return p
+}
+
+func isDefaultGitURLPort(scheme, port string) bool {
+	switch scheme {
+	case "http":
+		return port == "80"
+	case "https":
+		return port == "443"
+	case "ssh":
+		return port == "22"
+	case "git":
+		return port == "9418"
+	default:
+		return false
+	}
 }
 
 func normalizeGitRepoURL(raw string) string {
 	s := strings.TrimSpace(raw)
-	s = strings.TrimRight(s, "/")
-	s = strings.TrimSuffix(s, ".git")
-	return s
+	if s == "" {
+		return ""
+	}
+
+	if strings.Contains(s, "://") {
+		if u, err := parseGitNetURL(s); err == nil {
+			scheme := strings.ToLower(u.Scheme)
+			if scheme == "file" {
+				return trimGitRepoSuffix(filepath.ToSlash(filepath.Clean(u.Path)))
+			}
+			host := strings.ToLower(u.Hostname())
+			if port := u.Port(); port != "" && !isDefaultGitURLPort(scheme, port) {
+				if strings.Contains(host, ":") {
+					host = "[" + host + "]:" + port
+				} else {
+					host = host + ":" + port
+				}
+			}
+			p := strings.ToLower(trimGitRepoSuffix(strings.TrimPrefix(u.Path, "/")))
+			if p == "" {
+				return host
+			}
+			return host + "/" + p
+		}
+	}
+
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") {
+		return trimGitRepoSuffix(filepath.ToSlash(filepath.Clean(s)))
+	}
+
+	// SCP-like SSH syntax: [user@]host:owner/repo(.git) or [user@][::1]:owner/repo(.git)
+	afterAt := s
+	if atIdx := strings.IndexByte(s, '@'); atIdx >= 0 && !strings.ContainsAny(s[:atIdx], "/:\\") {
+		afterAt = s[atIdx+1:]
+	}
+	if strings.HasPrefix(afterAt, "[") {
+		if endBracket := strings.Index(afterAt, "]:"); endBracket > 1 {
+			host := "[" + strings.ToLower(afterAt[1:endBracket]) + "]"
+			p := strings.ToLower(trimGitRepoSuffix(strings.TrimPrefix(afterAt[endBracket+2:], "/")))
+			if p == "" {
+				return host
+			}
+			return host + "/" + p
+		}
+	} else if cIdx := strings.IndexByte(afterAt, ':'); cIdx > 0 &&
+		!strings.ContainsAny(afterAt[:cIdx], "/\\") &&
+		!(cIdx == 1 && len(afterAt) > 2 && (afterAt[2] == '\\' || afterAt[2] == '/')) &&
+		!strings.HasPrefix(afterAt[cIdx+1:], ":") {
+		host := strings.ToLower(afterAt[:cIdx])
+		p := strings.ToLower(trimGitRepoSuffix(strings.TrimPrefix(afterAt[cIdx+1:], "/")))
+		if p == "" {
+			return host
+		}
+		return host + "/" + p
+	}
+
+	return trimGitRepoSuffix(s)
 }

@@ -28,6 +28,9 @@ const (
 	DefaultInternalAddr  = "127.0.0.1:9101"
 	maxHTTPBodyBytes     = 16 * 1024 * 1024 // 16 MiB (supports screenshot artifacts)
 	maxStoppedRunHistory = 256
+
+	EnvCallerGitIdentityMarker      = "LITCHI_CALLER_GIT_IDENTITY"
+	EnvRunExplicitGitIdentityMarker = "LITCHI_RUN_EXPLICIT_GIT_IDENTITY"
 )
 
 // Config configures the optional Layer 2 Autonomous Agent Runner attached to an
@@ -377,7 +380,23 @@ func (r *Runner) snapshotAgentRuntimeLocked() (runID, envID, internalURL string,
 	internalURL = r.internalURL
 
 	envCopy = r.daemon.EnvSnapshot()
+	preserveCallerGitIdentity := strings.TrimSpace(envCopy[EnvCallerGitIdentityMarker]) == "1" &&
+		strings.TrimSpace(r.runEnv[EnvRunExplicitGitIdentityMarker]) != "1"
 	for k, v := range r.runEnv {
+		if preserveCallerGitIdentity {
+			switch k {
+			case "GIT_AUTHOR_NAME",
+				"GIT_AUTHOR_EMAIL",
+				"GIT_COMMITTER_NAME",
+				"GIT_COMMITTER_EMAIL",
+				EnvCallerGitIdentityMarker:
+				continue
+			case "GIT_CONFIG_GLOBAL":
+				if strings.TrimSpace(envCopy["GIT_CONFIG_GLOBAL"]) != "" {
+					continue
+				}
+			}
+		}
 		envCopy[k] = v
 	}
 	if r.claudeAuth != nil {
@@ -540,6 +559,16 @@ func (r *Runner) rpcAgentStart(ctx context.Context, raw json.RawMessage) (any, e
 	if len(params.Env) > 0 {
 		if r.runEnv == nil {
 			r.runEnv = make(map[string]string, len(params.Env))
+		} else {
+			for _, gitKey := range []string{
+				"GIT_AUTHOR_NAME",
+				"GIT_AUTHOR_EMAIL",
+				"GIT_COMMITTER_NAME",
+				"GIT_COMMITTER_EMAIL",
+				EnvRunExplicitGitIdentityMarker,
+			} {
+				delete(r.runEnv, gitKey)
+			}
 		}
 		for k, v := range params.Env {
 			r.runEnv[k] = v

@@ -39,6 +39,45 @@ const (
 
 var errRunTerminal = errors.New("run is already in a terminal state")
 
+type prHeadCheckoutSpec struct {
+	branch      string
+	fetchRef    string
+	headRepoURL string
+	headSHA     string
+}
+
+var runPRHeadSpecs sync.Map // map[string]prHeadCheckoutSpec keyed by runID
+
+func (m *Module) setRunPRHeadSpec(runID string, spec prHeadCheckoutSpec) {
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		return
+	}
+	spec.branch = strings.TrimSpace(spec.branch)
+	spec.fetchRef = strings.TrimSpace(spec.fetchRef)
+	spec.headRepoURL = strings.TrimSpace(spec.headRepoURL)
+	spec.headSHA = strings.TrimSpace(spec.headSHA)
+	if spec.fetchRef == "" && spec.headRepoURL == "" {
+		return
+	}
+	runPRHeadSpecs.Store(runID, spec)
+}
+
+func (m *Module) getRunPRHeadSpec(runID string) (prHeadCheckoutSpec, bool) {
+	v, ok := runPRHeadSpecs.Load(strings.TrimSpace(runID))
+	if !ok {
+		return prHeadCheckoutSpec{}, false
+	}
+	spec, ok := v.(prHeadCheckoutSpec)
+	return spec, ok
+}
+
+func clearRunPRHeadSpec(runID string) {
+	if id := strings.TrimSpace(runID); id != "" {
+		runPRHeadSpecs.Delete(id)
+	}
+}
+
 type CreateRunRequest struct {
 	// Mode A: Attach to an existing Layer 1 Hub Environment.
 	EnvironmentID     string `json:"environment_id"`
@@ -52,9 +91,15 @@ type CreateRunRequest struct {
 	Region          string                    `json:"region"`
 	Repos           []l1store.EnvironmentRepo `json:"repos"`
 	RepoURL         string                    `json:"repo_url"`
-	DefaultBranch   string                    `json:"default_branch"`
-	BranchOverrides map[string]string         `json:"branch_overrides"`
-	RuntimeType     string                    `json:"runtime_type"`
+	DefaultBranch        string                    `json:"default_branch"`
+	BranchOverrides      map[string]string         `json:"branch_overrides"`
+	RefOverrides         map[string]string         `json:"ref_overrides,omitempty"`
+	HeadRepoURLOverrides map[string]string         `json:"head_repo_url_overrides,omitempty"`
+	Branch               string                    `json:"branch,omitempty"`
+	FetchRef             string                    `json:"fetch_ref,omitempty"`
+	HeadRepoURL          string                    `json:"head_repo_url,omitempty"`
+	HeadSHA              string                    `json:"head_sha,omitempty"`
+	RuntimeType          string                    `json:"runtime_type"`
 	VCPU            int                       `json:"vcpu"`
 	MemoryMB        int                       `json:"memory_mb"`
 	DiskGB          int                       `json:"disk_gb"`
@@ -476,7 +521,29 @@ func (m *Module) createAndStartRun(
 			branchOverrides[k] = v
 		}
 		if len(branchOverrides) == 0 {
-			branchOverrides["*"] = "litchi/" + shortID
+			if b := strings.TrimSpace(req.Branch); b != "" {
+				branchOverrides["*"] = b
+			} else {
+				branchOverrides["*"] = "litchi/" + shortID
+			}
+		}
+		refOverrides := make(map[string]string, len(req.RefOverrides)+1)
+		for k, v := range req.RefOverrides {
+			if strings.TrimSpace(v) != "" {
+				refOverrides[k] = strings.TrimSpace(v)
+			}
+		}
+		if len(refOverrides) == 0 && strings.TrimSpace(req.FetchRef) != "" {
+			refOverrides["*"] = strings.TrimSpace(req.FetchRef)
+		}
+		headRepoOverrides := make(map[string]string, len(req.HeadRepoURLOverrides)+1)
+		for k, v := range req.HeadRepoURLOverrides {
+			if strings.TrimSpace(v) != "" {
+				headRepoOverrides[k] = strings.TrimSpace(v)
+			}
+		}
+		if len(headRepoOverrides) == 0 && strings.TrimSpace(req.HeadRepoURL) != "" {
+			headRepoOverrides["*"] = strings.TrimSpace(req.HeadRepoURL)
 		}
 		repos := req.Repos
 		if len(repos) == 0 && strings.TrimSpace(req.RepoURL) != "" {
@@ -485,13 +552,28 @@ func (m *Module) createAndStartRun(
 				strings.TrimSpace(branchOverrides["workspace"]),
 				strings.TrimSpace(branchOverrides["*"]),
 				strings.TrimSpace(branchOverrides[""]),
+				strings.TrimSpace(req.Branch),
 				"litchi/"+shortID,
+			)
+			workRef := firstNonEmpty(
+				strings.TrimSpace(refOverrides["workspace"]),
+				strings.TrimSpace(refOverrides["*"]),
+				strings.TrimSpace(refOverrides[""]),
+				strings.TrimSpace(req.FetchRef),
+			)
+			workHeadRepo := firstNonEmpty(
+				strings.TrimSpace(headRepoOverrides["workspace"]),
+				strings.TrimSpace(headRepoOverrides["*"]),
+				strings.TrimSpace(headRepoOverrides[""]),
+				strings.TrimSpace(req.HeadRepoURL),
 			)
 			repos = []l1store.EnvironmentRepo{{
 				Name:          "workspace",
 				URL:           strings.TrimSpace(req.RepoURL),
 				Branch:        workBranch,
 				DefaultBranch: defBranch,
+				Ref:           workRef,
+				HeadRepoURL:   workHeadRepo,
 				Path:          "/workspace",
 				Primary:       true,
 			}}
@@ -502,24 +584,26 @@ func (m *Module) createAndStartRun(
 			envName = "run-" + shortID
 		}
 		envResp, _, err := m.hub.CreateEnvironment(ctx, hub.CreateEnvironmentRequest{
-			Name:              envName,
-			ProjectID:         projectID,
-			NodeID:            strings.TrimSpace(req.NodeID),
-			Provider:          strings.TrimSpace(req.Provider),
-			Region:            strings.TrimSpace(req.Region),
-			Repos:             repos,
-			BranchOverrides:   branchOverrides,
-			RuntimeType:       strings.TrimSpace(req.RuntimeType),
-			VCPU:              req.VCPU,
-			MemoryMB:          req.MemoryMB,
-			DiskGB:            req.DiskGB,
-			BlueprintYAML:     blueprintYAML,
-			Env:               req.Env,
-			Persistent:        req.Persistent,
-			PublicPreviews:    req.PublicPreviews,
-			IdleTimeoutSec:    req.IdleTimeoutSec,
-			WaitReady:         false,
-			RequireAutonomous: true,
+			Name:                 envName,
+			ProjectID:            projectID,
+			NodeID:               strings.TrimSpace(req.NodeID),
+			Provider:             strings.TrimSpace(req.Provider),
+			Region:               strings.TrimSpace(req.Region),
+			Repos:                repos,
+			BranchOverrides:      branchOverrides,
+			RefOverrides:         refOverrides,
+			HeadRepoURLOverrides: headRepoOverrides,
+			RuntimeType:          strings.TrimSpace(req.RuntimeType),
+			VCPU:                 req.VCPU,
+			MemoryMB:             req.MemoryMB,
+			DiskGB:               req.DiskGB,
+			BlueprintYAML:        blueprintYAML,
+			Env:                  req.Env,
+			Persistent:           req.Persistent,
+			PublicPreviews:       req.PublicPreviews,
+			IdleTimeoutSec:       req.IdleTimeoutSec,
+			WaitReady:            false,
+			RequireAutonomous:    true,
 		})
 		if err != nil {
 			status := http.StatusServiceUnavailable
@@ -640,6 +724,12 @@ func (m *Module) createAndStartRun(
 		extraEnv:      extraEnvCopy,
 		forceLLMProxy: req.UseLLMProxy,
 	})
+	m.setRunPRHeadSpec(runID, prHeadCheckoutSpec{
+		branch:      req.Branch,
+		fetchRef:    req.FetchRef,
+		headRepoURL: req.HeadRepoURL,
+		headSHA:     req.HeadSHA,
+	})
 
 	runExecCtx, runCancel := context.WithCancel(m.hub.Context())
 	ctrl := &provisioningRunCtrl{
@@ -688,6 +778,10 @@ func (m *Module) startRunAsync(run autostore.AgentRun, timeoutSec int, extraEnv 
 		return
 	}
 
+	if prSpec, ok := m.getRunPRHeadSpec(run.ID); ok {
+		m.ensurePRHeadCheckedOut(runExecCtx, env, prSpec.branch, prSpec.fetchRef, prSpec.headRepoURL, prSpec.headSHA)
+	}
+
 	// 2. Build runtime env and selective per-provider LLM proxy configuration.
 	runEnv, _ := m.hub.Vault().EnvSecrets(ctx, env.ProjectID)
 	if runEnv == nil {
@@ -698,7 +792,7 @@ func (m *Module) startRunAsync(run autostore.AgentRun, timeoutSec int, extraEnv 
 			runEnv[k] = v
 		}
 	}
-	m.injectRunGitIdentityEnv(ctx, firstNonEmpty(strings.TrimSpace(run.ProjectID), strings.TrimSpace(env.ProjectID)), runEnv)
+	m.injectRunGitIdentityEnv(ctx, firstNonEmpty(strings.TrimSpace(run.ProjectID), strings.TrimSpace(env.ProjectID)), run.OwnsEnvironment, runEnv)
 	llmCfg := m.buildLLMProxyConfig(ctx, run.ID, env.ID, env.ProjectID, run.CLIAdapter, run.BudgetUSD, runEnv, forceLLMProxy)
 
 	// 3. Dispatch node.run.start to the node's Layer 2 plugin.
@@ -1043,6 +1137,7 @@ func (m *Module) enqueueProvisioningFollowupIfNotStarted(ctx context.Context, ru
 func (m *Module) releaseRunLease(ctx context.Context, runID, envID string, clearPrior bool) {
 	if clearPrior {
 		_ = m.cancelProvisioningRun(runID)
+		clearRunPRHeadSpec(runID)
 	}
 	m.priorMu.Lock()
 	prior, hasPrior := m.priorLeases[runID]
@@ -1513,7 +1608,10 @@ func (m *Module) reinitAndStartRunWithPrompt(
 			runEnv[k] = v
 		}
 	}
-	m.injectRunGitIdentityEnv(ctx, firstNonEmpty(strings.TrimSpace(run.ProjectID), strings.TrimSpace(env.ProjectID)), runEnv)
+	if prSpec, ok := m.getRunPRHeadSpec(run.ID); ok {
+		m.ensurePRHeadCheckedOut(ctx, env, prSpec.branch, prSpec.fetchRef, prSpec.headRepoURL, prSpec.headSHA)
+	}
+	m.injectRunGitIdentityEnv(ctx, firstNonEmpty(strings.TrimSpace(run.ProjectID), strings.TrimSpace(env.ProjectID)), run.OwnsEnvironment, runEnv)
 	llmCfg := m.buildLLMProxyConfig(ctx, run.ID, env.ID, env.ProjectID, canonicalAdapter, run.BudgetUSD, runEnv, opts.forceLLMProxy)
 	timeoutSec := opts.timeoutSec
 	if timeoutSec <= 0 {
@@ -3019,23 +3117,265 @@ func decodeBase64Flexible(s string) ([]byte, error) {
 	return base64.RawStdEncoding.DecodeString(cleaned)
 }
 
-func (m *Module) injectRunGitIdentityEnv(ctx context.Context, projectID string, runEnv map[string]string) {
+func (m *Module) injectRunGitIdentityEnv(ctx context.Context, projectID string, ownsEnvironment bool, runEnv map[string]string) {
 	if m == nil || m.hub == nil || runEnv == nil {
 		return
 	}
+	hasCallerIdentity := strings.TrimSpace(runEnv["GIT_AUTHOR_NAME"]) != "" ||
+		strings.TrimSpace(runEnv["GIT_AUTHOR_EMAIL"]) != "" ||
+		strings.TrimSpace(runEnv["GIT_COMMITTER_NAME"]) != "" ||
+		strings.TrimSpace(runEnv["GIT_COMMITTER_EMAIL"]) != ""
+
+	// If caller supplied GIT_CONFIG_GLOBAL (e.g. a forwarded git/gitconfig) without
+	// explicit GIT_AUTHOR_* env overrides, preserve GIT_CONFIG_GLOBAL rather than
+	// overriding it with Hub's identity.
+	if strings.TrimSpace(runEnv["GIT_CONFIG_GLOBAL"]) != "" && !hasCallerIdentity {
+		return
+	}
+	if hasCallerIdentity {
+		runEnv["LITCHI_RUN_EXPLICIT_GIT_IDENTITY"] = "1"
+		if strings.TrimSpace(runEnv["GIT_COMMITTER_NAME"]) == "" && strings.TrimSpace(runEnv["GIT_AUTHOR_NAME"]) != "" {
+			runEnv["GIT_COMMITTER_NAME"] = runEnv["GIT_AUTHOR_NAME"]
+		}
+		if strings.TrimSpace(runEnv["GIT_COMMITTER_EMAIL"]) == "" && strings.TrimSpace(runEnv["GIT_AUTHOR_EMAIL"]) != "" {
+			runEnv["GIT_COMMITTER_EMAIL"] = runEnv["GIT_AUTHOR_EMAIL"]
+		}
+		if strings.TrimSpace(runEnv["GIT_AUTHOR_NAME"]) == "" && strings.TrimSpace(runEnv["GIT_COMMITTER_NAME"]) != "" {
+			runEnv["GIT_AUTHOR_NAME"] = runEnv["GIT_COMMITTER_NAME"]
+		}
+		if strings.TrimSpace(runEnv["GIT_AUTHOR_EMAIL"]) == "" && strings.TrimSpace(runEnv["GIT_COMMITTER_EMAIL"]) != "" {
+			runEnv["GIT_AUTHOR_EMAIL"] = runEnv["GIT_COMMITTER_EMAIL"]
+		}
+		return
+	}
+	// When attaching to a pre-existing Layer 1 Environment (!ownsEnvironment),
+	// Hub.CreateEnvironment / Hub.ResumeEnvironment already ran injectEnvironmentGitIdentity
+	// (respecting any CLI-forwarded git/gitconfig + SSH signing key in the VM's base env).
+	// Do not override the VM's base GIT_AUTHOR_* with Hub's default identity.
+	if !ownsEnvironment {
+		return
+	}
+
 	id := m.hub.ResolveGitIdentity(ctx, projectID)
-	if strings.TrimSpace(runEnv["GIT_AUTHOR_NAME"]) == "" && strings.TrimSpace(id.EffectiveName) != "" {
+	if strings.TrimSpace(id.EffectiveName) != "" {
 		runEnv["GIT_AUTHOR_NAME"] = id.EffectiveName
-	}
-	if strings.TrimSpace(runEnv["GIT_AUTHOR_EMAIL"]) == "" && strings.TrimSpace(id.EffectiveEmail) != "" {
-		runEnv["GIT_AUTHOR_EMAIL"] = id.EffectiveEmail
-	}
-	if strings.TrimSpace(runEnv["GIT_COMMITTER_NAME"]) == "" && strings.TrimSpace(id.EffectiveName) != "" {
 		runEnv["GIT_COMMITTER_NAME"] = id.EffectiveName
 	}
-	if strings.TrimSpace(runEnv["GIT_COMMITTER_EMAIL"]) == "" && strings.TrimSpace(id.EffectiveEmail) != "" {
+	if strings.TrimSpace(id.EffectiveEmail) != "" {
+		runEnv["GIT_AUTHOR_EMAIL"] = id.EffectiveEmail
 		runEnv["GIT_COMMITTER_EMAIL"] = id.EffectiveEmail
 	}
+}
+
+const prHeadSyncShellScript = `set -eu
+repo_dir="$1"
+branch="$2"
+fetch_ref="$3"
+head_repo="$4"
+head_sha="$5"
+[ -d "$repo_dir/.git" ] || exit 0
+cd "$repo_dir"
+if [ -n "$head_sha" ]; then
+  cur_sha="$(git rev-parse --verify --quiet HEAD 2>/dev/null || true)"
+  if [ "$cur_sha" = "$head_sha" ]; then
+    if [ -z "$branch" ] || [ "$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)" = "$branch" ]; then
+      exit 0
+    fi
+  fi
+fi
+export GIT_TERMINAL_PROMPT=0
+tok="${GITHUB_TOKEN:-${GH_TOKEN:-${GIT_TOKEN:-}}}"
+askpass=""
+if [ -n "$tok" ] && [ -z "${GIT_ASKPASS:-}" ]; then
+  askpass="$(mktemp /tmp/litchi-askpass.XXXXXX)"
+  trap 'rm -f "$askpass"' EXIT INT TERM
+  chmod 700 "$askpass"
+  cat >"$askpass" <<'EOF'
+#!/bin/sh
+case "$1" in
+  *Username*|*username*) printf '%s\n' "x-access-token" ;;
+  *) printf '%s\n' "${GITHUB_TOKEN:-${GH_TOKEN:-${GIT_TOKEN:-}}}" ;;
+esac
+EOF
+  export GIT_ASKPASS="$askpass"
+fi
+fetched=0
+if [ -n "$fetch_ref" ]; then
+  if git fetch --no-tags -- origin "$fetch_ref" >/dev/null 2>&1; then
+    fetched=1
+  fi
+fi
+if [ "$fetched" -eq 0 ] && [ -n "$head_repo" ]; then
+  spec="$branch"
+  [ -n "$spec" ] || spec="$fetch_ref"
+  if [ -n "$spec" ] && git fetch --no-tags -- "$head_repo" "$spec" >/dev/null 2>&1; then
+    fetched=1
+  fi
+fi
+[ "$fetched" -eq 1 ] || exit 0
+if [ -z "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+  if [ -n "$branch" ]; then
+    git checkout -q -B "$branch" FETCH_HEAD >/dev/null 2>&1 || true
+  else
+    git checkout -q --detach FETCH_HEAD >/dev/null 2>&1 || true
+  fi
+fi
+if [ -n "$head_repo" ] && [ -n "$branch" ]; then
+  orig_url="$(git remote get-url origin 2>/dev/null || true)"
+  norm_orig="${orig_url%/}"
+  norm_orig="${norm_orig%.git}"
+  norm_head="${head_repo%/}"
+  norm_head="${norm_head%.git}"
+  if [ "$norm_orig" != "$norm_head" ]; then
+    if git remote get-url fork >/dev/null 2>&1; then
+      git remote set-url fork "$head_repo" >/dev/null 2>&1 || true
+    else
+      git remote add fork "$head_repo" >/dev/null 2>&1 || true
+    fi
+    git config "branch.$branch.remote" fork >/dev/null 2>&1 || true
+    git config "branch.$branch.pushRemote" fork >/dev/null 2>&1 || true
+    git config "branch.$branch.merge" "refs/heads/$branch" >/dev/null 2>&1 || true
+  fi
+fi
+`
+
+func isSafePRSyncArg(s string) bool {
+	if strings.HasPrefix(s, "-") {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func isSafePRSyncNoSpace(s string) bool {
+	if !isSafePRSyncArg(s) {
+		return false
+	}
+	return !strings.ContainsAny(s, " \t\r\n")
+}
+
+func isHexCommitSHA(s string) bool {
+	if len(s) < 7 || len(s) > 64 {
+		return false
+	}
+	for _, r := range s {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveEnvPrimaryRepoDirAndBranch(env *l1store.Environment) (repoDir, repoBranch string) {
+	workspaceRoot := "/workspace"
+	projectRoot := workspaceRoot
+	if env == nil {
+		return projectRoot, ""
+	}
+	if bp, err := corebp.Parse([]byte(env.BlueprintYAML)); err == nil {
+		if wsRoot := strings.TrimSpace(bp.Workspace.Root); wsRoot != "" {
+			workspaceRoot = wsRoot
+			projectRoot = workspaceRoot
+		}
+	}
+	if len(env.Repos) > 0 {
+		target := env.Repos[0]
+		found := false
+		for _, r := range env.Repos {
+			if strings.TrimSpace(r.HeadRepoURL) != "" || strings.TrimSpace(r.Ref) != "" {
+				target = r
+				found = true
+				break
+			}
+		}
+		if !found {
+			for _, r := range env.Repos {
+				if r.Primary {
+					target = r
+					break
+				}
+			}
+		}
+		repoBranch = strings.TrimSpace(target.Branch)
+		if p := strings.TrimSpace(target.Path); p != "" && p != "." {
+			if strings.HasPrefix(p, "/") {
+				projectRoot = p
+			} else {
+				projectRoot = strings.TrimRight(workspaceRoot, "/") + "/" + strings.TrimPrefix(p, "/")
+			}
+		} else if len(env.Repos) > 1 && strings.TrimSpace(target.Name) != "" {
+			projectRoot = strings.TrimRight(workspaceRoot, "/") + "/" + strings.TrimSpace(target.Name)
+		}
+	}
+	return projectRoot, repoBranch
+}
+
+// ensurePRHeadCheckedOut ensures that a reused environment or older remote VM agent
+// has fetched and checked out the PR head (via origin refs/pull/<num>/head or fork
+// headRepoURL) when the working tree is clean.
+func (m *Module) ensurePRHeadCheckedOut(
+	ctx context.Context,
+	env *l1store.Environment,
+	branch, fetchRef, headRepoURL, headSHA string,
+) {
+	if m == nil || m.hub == nil || env == nil || strings.TrimSpace(env.NodeID) == "" {
+		return
+	}
+	fetchRef = strings.TrimSpace(fetchRef)
+	headRepoURL = strings.TrimSpace(headRepoURL)
+	branch = strings.TrimSpace(branch)
+	headSHA = strings.TrimSpace(headSHA)
+	if fetchRef == "" && headRepoURL == "" {
+		return
+	}
+	if !m.hub.NodeHub().IsNodeOnline(env.NodeID) {
+		return
+	}
+
+	repoDir, envBranch := resolveEnvPrimaryRepoDirAndBranch(env)
+	if branch == "" {
+		branch = envBranch
+	}
+	if !isSafePRSyncArg(repoDir) || !isSafePRSyncNoSpace(branch) || !isSafePRSyncNoSpace(fetchRef) || !isSafePRSyncNoSpace(headRepoURL) {
+		return
+	}
+	if headSHA != "" && !isHexCommitSHA(headSHA) {
+		headSHA = ""
+	}
+
+	execCtx, cancel := context.WithTimeout(ctx, runNodeCallTimeout)
+	defer cancel()
+
+	stream, err := m.hub.NodeHub().OpenNodeStream(env.NodeID, l1proto.StreamHeader{
+		Kind:  l1proto.StreamPTY,
+		EnvID: env.ID,
+		Command: []string{
+			"/bin/sh",
+			"-c",
+			prHeadSyncShellScript,
+			"litchi-pr-sync",
+			repoDir,
+			branch,
+			fetchRef,
+			headRepoURL,
+			headSHA,
+		},
+	})
+	if err != nil {
+		return
+	}
+	stopClose := context.AfterFunc(execCtx, func() {
+		_ = stream.Close()
+	})
+	defer func() {
+		stopClose()
+		_ = stream.Close()
+	}()
+	_, _ = io.Copy(io.Discard, io.LimitReader(stream, 16*1024))
 }
 
 func spliceBidirectional(ctx context.Context, cancel context.CancelFunc, a, b io.ReadWriteCloser) {

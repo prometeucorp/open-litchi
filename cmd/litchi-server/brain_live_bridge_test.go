@@ -8,10 +8,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/hashicorp/yamux"
 	autoproto "github.com/prometeucorp/open-litchi/internal/autonomous/protocol"
 	autoserver "github.com/prometeucorp/open-litchi/internal/autonomous/server"
 	autostore "github.com/prometeucorp/open-litchi/internal/autonomous/store"
@@ -330,5 +333,251 @@ drainLoop:
 	}
 	if err := bridge.DestroyWorkspace(ctx, "env_nonexistent_idempotent"); err != nil {
 		t.Fatalf("expected idempotent nil error on missing environment, got %v", err)
+	}
+}
+
+func TestBrainWorkspaceBridgeUnregisteredRepoAndForkPRForwarding(t *testing.T) {
+	dir := t.TempDir()
+	st, err := l1store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open memory store: %v", err)
+	}
+	defer st.Close()
+
+	h := hub.New(hub.Config{
+		Store:             st,
+		DataDir:           dir,
+		NodeToken:         "node-bridge-secret",
+		AutonomousEnabled: true,
+		BrainEnabled:      true,
+		IdleSweepInterval: -1,
+	})
+	defer h.Close()
+
+	autoMod, err := autoserver.Attach(h, autoserver.Config{
+		ArtifactDir:  filepath.Join(dir, "artifacts"),
+		CronInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("attach autonomous: %v", err)
+	}
+
+	srv := httptest.NewServer(h.Handler())
+	defer srv.Close()
+
+	// Connect an in-process mock node so Hub.CreateEnvironment & LaunchWorkspace succeed end-to-end.
+	nodeCtx, nodeCancel := context.WithCancel(context.Background())
+	defer nodeCancel()
+	wsURL := "ws" + srv.URL[len("http"):] + "/ws/node"
+	ws, _, err := websocket.Dial(nodeCtx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer node-bridge-secret"}},
+	})
+	if err != nil {
+		t.Fatalf("dial /ws/node: %v", err)
+	}
+	ymx, err := yamux.Client(websocket.NetConn(nodeCtx, ws, websocket.MessageBinary), l1proto.YamuxConfig())
+	if err != nil {
+		t.Fatalf("yamux client: %v", err)
+	}
+	defer ymx.Close()
+
+	rpcStream, err := ymx.OpenStream()
+	if err != nil {
+		t.Fatalf("open rpc stream: %v", err)
+	}
+	if err := l1proto.WriteStreamHeader(rpcStream, l1proto.StreamHeader{Kind: l1proto.StreamRPC}); err != nil {
+		t.Fatalf("write rpc header: %v", err)
+	}
+	rpc := l1proto.NewRPCConn(rpcStream)
+	defer rpc.Close()
+
+	var mu sync.Mutex
+	var envCreates []l1proto.EnvCreateParams
+	rpc.Handle(l1proto.RPCNodeEnvCreate, func(_ context.Context, params json.RawMessage) (any, error) {
+		var p l1proto.EnvCreateParams
+		_ = json.Unmarshal(params, &p)
+		mu.Lock()
+		envCreates = append(envCreates, p)
+		mu.Unlock()
+		return l1proto.EnvCreateResult{
+			InstanceName:     "litchi-" + p.EnvID,
+			SSHHostPublicKey: "ssh-ed25519 AAAAC3Fake",
+		}, nil
+	})
+	rpc.Handle(autoproto.RPCNodeRunStart, func(_ context.Context, _ json.RawMessage) (any, error) {
+		return map[string]bool{"ok": true}, nil
+	})
+	go func() { _ = rpc.Serve() }()
+	go func() {
+		for {
+			s, aErr := ymx.AcceptStream()
+			if aErr != nil {
+				return
+			}
+			_ = s.Close()
+		}
+	}()
+
+	var regRes l1proto.NodeRegisterResult
+	if err := rpc.Call(nodeCtx, l1proto.RPCServerNodeRegister, l1proto.NodeRegisterParams{
+		NodeID: "node-brain-bridge-1",
+		Name:   "node-brain-bridge-1",
+		Capabilities: l1proto.NodeCapabilities{
+			Driver:              "incus",
+			Provider:            "incus",
+			AutonomousSupported: true,
+			MemoryFreeMB:        16384,
+		},
+	}, &regRes); err != nil || !regRes.Accepted {
+		t.Fatalf("register node: %v", err)
+	}
+
+	ctx := context.Background()
+	// Register two unrelated projects so projects[0] would be picked if the bug regressed.
+	for _, p := range []l1store.Project{
+		{
+			ID:            "proj_first_unrelated",
+			Slug:          "first-unrelated",
+			Name:          "First Unregistered Trap",
+			RepoURL:       "https://github.com/acme/first-unrelated.git",
+			DefaultBranch: "main",
+			BlueprintYAML: "version: 2\nagent:\n  default_cli: claude-code\n",
+		},
+		{
+			ID:            "proj_capim",
+			Slug:          "capim-backend",
+			Name:          "Capim Backend",
+			RepoURL:       "https://github.com/capim/capim-backend.git",
+			DefaultBranch: "main",
+			BlueprintYAML: "version: 2\nagent:\n  default_cli: claude-code\n",
+		},
+	} {
+		if err := st.CreateProject(ctx, p); err != nil {
+			t.Fatalf("CreateProject(%s): %v", p.Slug, err)
+		}
+	}
+
+	fullBridge := &litchiWorkspaceBridge{hub: h, auto: autoMod}
+	l1FallbackBridge := &litchiWorkspaceBridge{hub: h, auto: nil}
+
+	const unregRepo = "https://github.com/external-org/unregistered-oss.git"
+	const forkHeadRepo = "https://github.com/fork-author/unregistered-oss.git"
+
+	// 1. Full bridge (b.auto != nil): unregistered RepoURL + Fork PR metadata does NOT open projects[0]!
+	resAuto, err := fullBridge.LaunchWorkspace(ctx, circuit.WorkspaceLaunchInput{
+		ThreadID:    "thr_unreg_auto",
+		ProjectSlug: "auto",
+		Title:       "Unregistered Fork PR #44",
+		Prompt:      "Review fork PR #44",
+		CLIAdapter:  "claude-code",
+		RunMode:     "agent_run",
+		RepoURL:     unregRepo,
+		Branch:      "feat/fork-44",
+		FetchRef:    "refs/pull/44/head",
+		HeadRepoURL: forkHeadRepo,
+		HeadSHA:     "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+	})
+	if err != nil {
+		t.Fatalf("fullBridge.LaunchWorkspace(unregistered fork PR): %v", err)
+	}
+	if resAuto.ProjectID != "" || resAuto.ProjectSlug != "" {
+		t.Fatalf("expected unregistered repo NOT to bind to projects[0], got %+v", resAuto)
+	}
+	storedEnvAuto, err := st.GetEnvironment(ctx, resAuto.EnvironmentID)
+	if err != nil {
+		t.Fatalf("GetEnvironment(auto): %v", err)
+	}
+	if len(storedEnvAuto.Repos) != 1 ||
+		storedEnvAuto.Repos[0].URL != unregRepo ||
+		storedEnvAuto.Repos[0].Branch != "feat/fork-44" ||
+		storedEnvAuto.Repos[0].Ref != "refs/pull/44/head" ||
+		storedEnvAuto.Repos[0].HeadRepoURL != forkHeadRepo {
+		t.Fatalf("unexpected stored repos for fullBridge unregistered fork PR: %+v", storedEnvAuto.Repos)
+	}
+
+	// 2. Pure Layer 1 fallback bridge (b.auto == nil, environment_only):
+	//    (a) Ambiguous empty project_slug + empty repo_url with >1 project rejects cleanly!
+	if _, err := l1FallbackBridge.LaunchWorkspace(ctx, circuit.WorkspaceLaunchInput{
+		ThreadID:    "thr_l1_ambiguous",
+		ProjectSlug: "auto",
+		Title:       "Ambiguous L1 Launch",
+		RunMode:     "environment_only",
+	}); err == nil || !strings.Contains(err.Error(), "multiple projects registered") {
+		t.Fatalf("expected Layer-1 fallback to reject ambiguous multi-project launch, got %v", err)
+	}
+
+	//    (b) Unregistered RepoURL + Fork PR metadata in Layer 1 fallback clones RepoURL directly with Ref & HeadRepoURL!
+	resL1Unreg, err := l1FallbackBridge.LaunchWorkspace(ctx, circuit.WorkspaceLaunchInput{
+		ThreadID:    "thr_unreg_l1",
+		ProjectSlug: "auto",
+		Title:       "L1 Unregistered Fork PR #45",
+		RunMode:     "environment_only",
+		RepoURL:     unregRepo,
+		Branch:      "feat/fork-45",
+		FetchRef:    "refs/pull/45/head",
+		HeadRepoURL: forkHeadRepo,
+	})
+	if err != nil {
+		t.Fatalf("l1FallbackBridge.LaunchWorkspace(unregistered): %v", err)
+	}
+	if resL1Unreg.ProjectID != "" || resL1Unreg.ProjectSlug != "" {
+		t.Fatalf("expected Layer-1 fallback unregistered repo NOT to bind to projects[0], got %+v", resL1Unreg)
+	}
+	storedEnvL1Unreg, err := st.GetEnvironment(ctx, resL1Unreg.EnvironmentID)
+	if err != nil {
+		t.Fatalf("GetEnvironment(L1 unreg): %v", err)
+	}
+	if len(storedEnvL1Unreg.Repos) != 1 ||
+		storedEnvL1Unreg.Repos[0].URL != unregRepo ||
+		storedEnvL1Unreg.Repos[0].Branch != "feat/fork-45" ||
+		storedEnvL1Unreg.Repos[0].Ref != "refs/pull/45/head" ||
+		storedEnvL1Unreg.Repos[0].HeadRepoURL != forkHeadRepo {
+		t.Fatalf("unexpected stored repos for L1 fallback unregistered fork PR: %+v", storedEnvL1Unreg.Repos)
+	}
+
+	//    (c) Registered project Fork PR in Layer 1 fallback applies RefOverrides & HeadRepoURLOverrides!
+	resL1ProjFork, err := l1FallbackBridge.LaunchWorkspace(ctx, circuit.WorkspaceLaunchInput{
+		ThreadID:    "thr_proj_fork_l1",
+		ProjectSlug: "auto",
+		Title:       "L1 Capim Fork PR #77",
+		RunMode:     "environment_only",
+		RepoURL:     "https://github.com/capim/capim-backend.git",
+		Branch:      "feat/capim-fork-77",
+		FetchRef:    "refs/pull/77/head",
+		HeadRepoURL: "https://github.com/contributor/capim-backend.git",
+	})
+	if err != nil {
+		t.Fatalf("l1FallbackBridge.LaunchWorkspace(registered fork PR): %v", err)
+	}
+	if resL1ProjFork.ProjectSlug != "capim-backend" {
+		t.Fatalf("expected capim-backend match, got %+v", resL1ProjFork)
+	}
+	storedEnvL1Proj, err := st.GetEnvironment(ctx, resL1ProjFork.EnvironmentID)
+	if err != nil {
+		t.Fatalf("GetEnvironment(L1 proj fork): %v", err)
+	}
+	if len(storedEnvL1Proj.Repos) != 1 ||
+		storedEnvL1Proj.Repos[0].Branch != "feat/capim-fork-77" ||
+		storedEnvL1Proj.Repos[0].Ref != "refs/pull/77/head" ||
+		storedEnvL1Proj.Repos[0].HeadRepoURL != "https://github.com/contributor/capim-backend.git" {
+		t.Fatalf("unexpected stored repos for L1 fallback registered fork PR: %+v", storedEnvL1Proj.Repos)
+	}
+
+	// Wait briefly for async EnvCreate RPCs to arrive on mock node and verify wire params too.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(envCreates)
+		mu.Unlock()
+		if n >= 3 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	mu.Lock()
+	gotCreates := len(envCreates)
+	mu.Unlock()
+	if gotCreates != 3 {
+		t.Fatalf("expected 3 node.env.create RPCs, got %d", gotCreates)
 	}
 }

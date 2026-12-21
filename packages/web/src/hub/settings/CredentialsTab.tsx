@@ -254,7 +254,7 @@ export function CredentialsTab({
       /^(ssh-(ed25519|rsa)|ecdsa-sha2-|sk-ssh-)/i.test(trimmedSigningKey)
     ) {
       setGitError(
-        'Paste an unencrypted OpenSSH private key (-----BEGIN OPENSSH PRIVATE KEY-----), not a .pub public key.',
+        'Paste an unencrypted OpenSSH private key PEM, not a .pub public key.',
       );
       setGitNotice(null);
       return;
@@ -942,7 +942,7 @@ export function CredentialsTab({
                       if (gitNotice) setGitNotice(null);
                     }}
                     placeholder={
-                      '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ...\n-----END OPENSSH PRIVATE KEY-----'
+                      'Paste your unencrypted OpenSSH private key PEM...\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ...'
                     }
                     autoComplete="off"
                     spellCheck={false}

@@ -50,12 +50,15 @@ type GitHubThreadMeta struct {
 	State          string          `json:"state,omitempty"`           // "open" | "closed" | "merged" | "active"
 	Draft          bool            `json:"draft,omitempty"`
 	MergedAt       *time.Time      `json:"merged_at,omitempty"`
-	AuthorLogin    string          `json:"author_login,omitempty"`
-	IsAuthoredByMe bool            `json:"is_authored_by_me,omitempty"`
-	HeadBranch     string          `json:"head_branch,omitempty"`
-	BaseBranch     string          `json:"base_branch,omitempty"`
-	HeadSHA        string          `json:"head_sha,omitempty"`
-	CIStatus       string          `json:"ci_status,omitempty"`       // "success" | "failure" | "pending" | ""
+	AuthorLogin      string          `json:"author_login,omitempty"`
+	IsAuthoredByMe   bool            `json:"is_authored_by_me,omitempty"`
+	HeadBranch       string          `json:"head_branch,omitempty"`
+	BaseBranch       string          `json:"base_branch,omitempty"`
+	HeadSHA          string          `json:"head_sha,omitempty"`
+	HeadRepoFullName string          `json:"head_repo_full_name,omitempty"`
+	HeadRepoCloneURL string          `json:"head_repo_clone_url,omitempty"`
+	IsFork           bool            `json:"is_fork,omitempty"`
+	CIStatus         string          `json:"ci_status,omitempty"` // "success" | "failure" | "pending" | ""
 	CITotalCount   int             `json:"ci_total_count,omitempty"`
 	CIPassedCount  int             `json:"ci_passed_count,omitempty"`
 	CIFailedCount  int             `json:"ci_failed_count,omitempty"`
