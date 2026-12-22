@@ -998,7 +998,7 @@ func TestStaleRunStopAndStoppedRunStartDoNotKillNewRunAdapter(t *testing.T) {
 func TestSendMessageWithNonAgyAdapterCancelsStrayAgyLoginAndOverridesDefaultCLI(t *testing.T) {
 	binDir := t.TempDir()
 	fakeClaude := filepath.Join(binDir, "fake-claude")
-	script := "#!/bin/sh\nprintf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\"}\\n'\n"
+	script := "#!/bin/sh\nIFS= read -r _line || true\nprintf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\"}\\n'\n"
 	if err := os.WriteFile(fakeClaude, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake claude: %v", err)
 	}

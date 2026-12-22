@@ -1047,4 +1047,142 @@ func TestSetupReposPinnedRefChecksOutExactTagAndSHAWhenMainIsAhead(t *testing.T)
 			t.Fatalf("expected local commit %s preserved on PR 7 resume, got %s", localPRSHA, got)
 		}
 	})
+
+	t.Run("older Golden Snapshot detached at tag without litchi config updates cleanly to changed pin", func(t *testing.T) {
+		// Create a release-only tag v0.9.0 not reachable from origin/main (diverged off C1),
+		// simulating an older Golden Snapshot detached at v0.9.0 before v2.0.0 even existed
+		// in the snapshot's local tag cache and with zero litchi.* git config markers.
+		runTestGit(t, seedDir, "checkout", "--detach", c1SHA)
+		if err := os.WriteFile(filepath.Join(seedDir, "release.txt"), []byte("v0.9.0-hotfix\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runTestGit(t, seedDir, "add", "release.txt")
+		runTestGit(t, seedDir, "-c", "commit.gpgsign=false", "commit", "-m", "release v0.9.0 on hotfix line")
+		v09SHA := runTestGit(t, seedDir, "rev-parse", "HEAD")
+		runTestGit(t, seedDir, "tag", "v0.9.0")
+		runTestGit(t, seedDir, "push", "origin", "refs/tags/v0.9.0")
+		runTestGit(t, seedDir, "checkout", "main")
+
+		ws := filepath.Join(t.TempDir(), "workspace")
+		runTestGit(t, "", "clone", bareOrigin, ws)
+		runTestGit(t, ws, "checkout", "--detach", "v0.9.0")
+		// Simulate an older snapshot that had not fetched v2.0.0 yet and had NO litchi.* config keys.
+		runTestGit(t, ws, "tag", "-d", "v2.0.0")
+
+		d := New(Config{
+			Workspace: ws,
+			RunDir:    t.TempDir(),
+			HomeDir:   t.TempDir(),
+		})
+		normV2, err := normalizeRepoSpecs(ws, []protocol.RepoSpec{{
+			Name:          "workspace",
+			URL:           bareOrigin,
+			Branch:        "main",
+			DefaultBranch: "main",
+			Ref:           "v2.0.0",
+			Path:          "/workspace",
+			Primary:       true,
+		}})
+		if err != nil {
+			t.Fatalf("normalizeRepoSpecs: %v", err)
+		}
+		if err := d.setupRepos(ctx, normV2, "", "", false); err != nil {
+			t.Fatalf("setupRepos on older detached-tag snapshot without litchi.* markers failed: %v", err)
+		}
+		if got := runTestGit(t, ws, "rev-parse", "HEAD"); got != c3SHA {
+			t.Fatalf("expected updated pin v2.0.0 (%s), got %s (old snapshot=%s)", c3SHA, got, v09SHA)
+		}
+		if gotBranch := runTestGit(t, ws, "rev-parse", "--abbrev-ref", "HEAD"); gotBranch != "main" {
+			t.Fatalf("expected branch main, got %q", gotBranch)
+		}
+		if gotCfg := runTestGit(t, ws, "config", "--get", "litchi.lastPinnedSHA"); gotCfg != c3SHA {
+			t.Fatalf("expected litchi.lastPinnedSHA=%s, got %q", c3SHA, gotCfg)
+		}
+	})
+
+	t.Run("older Golden Snapshot with legacy litchi.lastSyncedPRHead updates cleanly to changed pin", func(t *testing.T) {
+		// Push an unreferenced commit SHA (not on any branch or tag) to origin via a custom ref,
+		// clone into ws, detach at that SHA with ONLY legacy litchi.lastSyncedPRHead set (no litchi.lastPinnedSHA),
+		// then delete the custom ref so the commit is not reachable from any branch or tag!
+		runTestGit(t, seedDir, "checkout", "--detach", c1SHA)
+		if err := os.WriteFile(filepath.Join(seedDir, "legacy_pin.txt"), []byte("pinned-sha-only\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runTestGit(t, seedDir, "add", "legacy_pin.txt")
+		runTestGit(t, seedDir, "-c", "commit.gpgsign=false", "commit", "-m", "legacy pinned commit")
+		legacyPinSHA := runTestGit(t, seedDir, "rev-parse", "HEAD")
+		runTestGit(t, seedDir, "push", "origin", legacyPinSHA+":refs/custom/legacy-pin")
+		runTestGit(t, seedDir, "checkout", "main")
+
+		ws := filepath.Join(t.TempDir(), "workspace")
+		runTestGit(t, "", "clone", bareOrigin, ws)
+		runTestGit(t, ws, "fetch", "--no-tags", "origin", "refs/custom/legacy-pin")
+		runTestGit(t, ws, "checkout", "--detach", legacyPinSHA)
+		runTestGit(t, ws, "config", "litchi.lastSyncedPRHead", legacyPinSHA)
+		runTestGit(t, bareOrigin, "update-ref", "-d", "refs/custom/legacy-pin")
+
+		d := New(Config{
+			Workspace: ws,
+			RunDir:    t.TempDir(),
+			HomeDir:   t.TempDir(),
+		})
+		normV2, err := normalizeRepoSpecs(ws, []protocol.RepoSpec{{
+			Name:          "workspace",
+			URL:           bareOrigin,
+			Branch:        "main",
+			DefaultBranch: "main",
+			Ref:           "v2.0.0",
+			Path:          "/workspace",
+			Primary:       true,
+		}})
+		if err != nil {
+			t.Fatalf("normalizeRepoSpecs: %v", err)
+		}
+		if err := d.setupRepos(ctx, normV2, "", "", false); err != nil {
+			t.Fatalf("setupRepos on older snapshot with legacy litchi.lastSyncedPRHead failed: %v", err)
+		}
+		if got := runTestGit(t, ws, "rev-parse", "HEAD"); got != c3SHA {
+			t.Fatalf("expected updated pin v2.0.0 (%s), got %s", c3SHA, got)
+		}
+		if gotCfg := runTestGit(t, ws, "config", "--get", "litchi.lastPinnedSHA"); gotCfg != c3SHA {
+			t.Fatalf("expected litchi.lastPinnedSHA=%s, got %q", c3SHA, gotCfg)
+		}
+	})
+
+	t.Run("unmarked or legacy-marked workspace with unpushed local commit refuses pin change and preserves commit", func(t *testing.T) {
+		ws := filepath.Join(t.TempDir(), "workspace")
+		runTestGit(t, "", "clone", bareOrigin, ws)
+		runTestGit(t, ws, "checkout", "-B", "main", "v1.0.0")
+		// No litchi.* config markers at all, plus an unpushed local commit L on top of v1.0.0!
+		if err := os.WriteFile(filepath.Join(ws, "unpushed_local.txt"), []byte("keep-me\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runTestGit(t, ws, "add", "unpushed_local.txt")
+		runTestGit(t, ws, "-c", "commit.gpgsign=false", "commit", "-m", "feat: unpushed local work on v1.0.0")
+		localSHA := runTestGit(t, ws, "rev-parse", "HEAD")
+
+		d := New(Config{
+			Workspace: ws,
+			RunDir:    t.TempDir(),
+			HomeDir:   t.TempDir(),
+		})
+		normV2, err := normalizeRepoSpecs(ws, []protocol.RepoSpec{{
+			Name:          "workspace",
+			URL:           bareOrigin,
+			Branch:        "main",
+			DefaultBranch: "main",
+			Ref:           "v2.0.0",
+			Path:          "/workspace",
+			Primary:       true,
+		}})
+		if err != nil {
+			t.Fatalf("normalizeRepoSpecs: %v", err)
+		}
+		if err := d.setupRepos(ctx, normV2, "", "", false); err == nil {
+			t.Fatalf("expected setupRepos to refuse overwriting unpushed local commit when changing pin to v2.0.0")
+		}
+		if got := runTestGit(t, ws, "rev-parse", "HEAD"); got != localSHA {
+			t.Fatalf("expected unpushed local commit %s preserved, got %s", localSHA, got)
+		}
+	})
 }

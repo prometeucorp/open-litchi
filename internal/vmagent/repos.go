@@ -236,8 +236,16 @@ func (d *Daemon) setupRepoAtDir(ctx context.Context, repo trackedRepo, fallbackB
 
 	if hasValidRepo {
 		if repo.URL != "" {
-			if out, err := runGitWithAuth(ctx, repo.AbsDir, baseEnv, gitToken, "fetch", "--all"); err != nil {
-				return fmt.Errorf("git fetch failed: %w (%s)", err, strings.TrimSpace(out))
+			if out, err := runGitWithAuth(ctx, repo.AbsDir, baseEnv, gitToken, "fetch", "--all", "--tags"); err != nil {
+				// Fall back to `fetch --all` if `--tags` fails due to a conflicting local tag.
+				if out2, err2 := runGitWithAuth(ctx, repo.AbsDir, baseEnv, gitToken, "fetch", "--all"); err2 != nil {
+					msg1 := strings.TrimSpace(out)
+					msg2 := strings.TrimSpace(out2)
+					if msg1 == "" || msg1 == msg2 {
+						return fmt.Errorf("git fetch failed: %w (%s)", err2, msg2)
+					}
+					return fmt.Errorf("git fetch failed: %w (%s / %s)", err2, msg1, msg2)
+				}
 			}
 		}
 	} else if repo.URL != "" {
@@ -469,6 +477,31 @@ func resolveLocalExactRefSHA(ctx context.Context, repoDir string, baseEnv []stri
 	}
 }
 
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+// isUntouchedUpstreamOrRecordedSHA reports whether sha is empty, matches a
+// previously recorded pin/sync SHA, or contains zero commits outside origin's
+// remote-tracking refs and fetched tags (i.e. an untouched snapshot checkout
+// with no unpushed local commits).
+func isUntouchedUpstreamOrRecordedSHA(ctx context.Context, repoDir string, baseEnv []string, sha, recordedPinSHA string) bool {
+	sha = strings.TrimSpace(sha)
+	if sha == "" {
+		return true
+	}
+	if recordedPinSHA != "" && strings.EqualFold(sha, strings.TrimSpace(recordedPinSHA)) {
+		return true
+	}
+	out, err := runGitInDir(ctx, repoDir, baseEnv, "rev-list", "-n", "1", sha, "--not", "--remotes=origin", "--tags")
+	return err == nil && strings.TrimSpace(out) == ""
+}
+
 func checkoutExactGitRef(ctx context.Context, repoDir string, baseEnv []string, gitToken, ref, branch string, freshlyCloned bool) error {
 	ref = strings.TrimSpace(ref)
 	branch = strings.TrimSpace(branch)
@@ -513,21 +546,17 @@ func checkoutExactGitRef(ctx context.Context, repoDir string, baseEnv []string, 
 	if lpOut, lpErr := runGitInDir(ctx, repoDir, baseEnv, "config", "--get", "litchi.lastPinnedSHA"); lpErr == nil {
 		lastPinnedSHA = strings.TrimSpace(lpOut)
 	}
+	lastSyncedPRHead := ""
+	if lsOut, lsErr := runGitInDir(ctx, repoDir, baseEnv, "config", "--get", "litchi.lastSyncedPRHead"); lsErr == nil {
+		lastSyncedPRHead = strings.TrimSpace(lsOut)
+	}
+	// Recognize both litchi.lastPinnedSHA and the earlier litchi.lastSyncedPRHead marker saved by older snapshots.
+	recordedPinSHA := firstNonEmpty(lastPinnedSHA, lastSyncedPRHead)
 
 	localBranchSHA := ""
-	originTargetBranchSHA := ""
 	if branch != "" {
 		if lbOut, lbErr := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch+"^{commit}"); lbErr == nil {
 			localBranchSHA = strings.TrimSpace(lbOut)
-		}
-		if obOut, obErr := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+branch+"^{commit}"); obErr == nil {
-			originTargetBranchSHA = strings.TrimSpace(obOut)
-		}
-	}
-	originCurBranchSHA := ""
-	if curBranch != "" {
-		if ocbOut, ocbErr := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+curBranch+"^{commit}"); ocbErr == nil {
-			originCurBranchSHA = strings.TrimSpace(ocbOut)
 		}
 	}
 
@@ -545,32 +574,33 @@ func checkoutExactGitRef(ctx context.Context, repoDir string, baseEnv []string, 
 		return nil
 	}
 
-	headAtUntouchedOrigin := curHeadSHA == "" ||
-		(originTargetBranchSHA != "" && curHeadSHA == originTargetBranchSHA) ||
-		(originCurBranchSHA != "" && curHeadSHA == originCurBranchSHA)
-	branchAtUntouchedOrigin := branch == "" ||
+	headIsUntouched := isUntouchedUpstreamOrRecordedSHA(ctx, repoDir, baseEnv, curHeadSHA, recordedPinSHA)
+	branchIsUntouched := branch == "" ||
 		localBranchSHA == "" ||
-		localBranchSHA == targetSHA ||
-		(originTargetBranchSHA != "" && localBranchSHA == originTargetBranchSHA)
+		strings.EqualFold(localBranchSHA, targetSHA) ||
+		isUntouchedUpstreamOrRecordedSHA(ctx, repoDir, baseEnv, localBranchSHA, recordedPinSHA)
 
-	if freshlyCloned || (lastPinnedSHA == "" && !isDirty && headAtUntouchedOrigin && branchAtUntouchedOrigin) {
+	if freshlyCloned || (recordedPinSHA == "" && !isDirty && headIsUntouched && branchIsUntouched) {
 		if isDirty {
 			return fmt.Errorf("working tree has uncommitted changes; refusing to overwrite while checking out pinned ref %q", ref)
 		}
 		return checkoutExact()
 	}
 
-	if curHeadSHA == targetSHA {
+	if strings.EqualFold(curHeadSHA, targetSHA) {
 		if branch != "" && curBranch != branch {
 			if isDirty {
 				return fmt.Errorf("working tree has uncommitted changes; refusing to switch to %q", branch)
 			}
-			if branchAtUntouchedOrigin || (lastPinnedSHA != "" && localBranchSHA == lastPinnedSHA) {
+			if branchIsUntouched {
 				return checkoutExact()
 			}
-			if lastPinnedSHA == targetSHA {
+			if strings.EqualFold(recordedPinSHA, targetSHA) {
 				if out, err := runGitInDir(ctx, repoDir, baseEnv, "checkout", branch); err != nil {
 					return fmt.Errorf("git checkout %q failed: %w (%s)", branch, err, strings.TrimSpace(out))
+				}
+				if !strings.EqualFold(lastPinnedSHA, targetSHA) {
+					_, _ = runGitInDir(ctx, repoDir, baseEnv, "config", "litchi.lastPinnedSHA", targetSHA)
 				}
 				return nil
 			}
@@ -581,13 +611,13 @@ func checkoutExactGitRef(ctx context.Context, repoDir string, baseEnv []string, 
 			}
 			return checkoutExact()
 		}
-		if lastPinnedSHA != targetSHA {
+		if !strings.EqualFold(lastPinnedSHA, targetSHA) {
 			_, _ = runGitInDir(ctx, repoDir, baseEnv, "config", "litchi.lastPinnedSHA", targetSHA)
 		}
 		return nil
 	}
 
-	if lastPinnedSHA != "" && lastPinnedSHA == targetSHA {
+	if recordedPinSHA != "" && strings.EqualFold(recordedPinSHA, targetSHA) {
 		// Exact pin was already checked out when the workspace was initialized; preserve any local commits or edits on top of it.
 		if branch != "" && curBranch != branch {
 			if isDirty {
@@ -603,13 +633,13 @@ func checkoutExactGitRef(ctx context.Context, repoDir string, baseEnv []string, 
 				}
 			}
 		}
+		if !strings.EqualFold(lastPinnedSHA, targetSHA) {
+			_, _ = runGitInDir(ctx, repoDir, baseEnv, "config", "litchi.lastPinnedSHA", targetSHA)
+		}
 		return nil
 	}
 
-	hasLocalWork := isDirty ||
-		(lastPinnedSHA != "" && curHeadSHA != lastPinnedSHA) ||
-		(lastPinnedSHA != "" && branch != "" && localBranchSHA != "" && localBranchSHA != lastPinnedSHA && !branchAtUntouchedOrigin) ||
-		(lastPinnedSHA == "" && (!headAtUntouchedOrigin || !branchAtUntouchedOrigin))
+	hasLocalWork := isDirty || !headIsUntouched || !branchIsUntouched
 	if hasLocalWork {
 		return fmt.Errorf("local workspace has uncommitted changes or local commits; refusing to overwrite while changing pinned ref to %q (%s)", ref, targetSHA)
 	}
@@ -713,25 +743,31 @@ func checkoutPRHeadRef(ctx context.Context, repoDir string, baseEnv []string, gi
 	if cbOut, cbErr := runGitInDir(ctx, repoDir, baseEnv, "symbolic-ref", "--quiet", "--short", "HEAD"); cbErr == nil {
 		curBranch = strings.TrimSpace(cbOut)
 	}
+	curHeadSHA := ""
+	if hOut, hErr := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); hErr == nil {
+		curHeadSHA = strings.TrimSpace(hOut)
+	}
 	lastSynced := ""
 	if lsOut, lsErr := runGitInDir(ctx, repoDir, baseEnv, "config", "--get", "litchi.lastSyncedPRHead"); lsErr == nil {
 		lastSynced = strings.TrimSpace(lsOut)
 	}
+	lastPinned := ""
+	if lpOut, lpErr := runGitInDir(ctx, repoDir, baseEnv, "config", "--get", "litchi.lastPinnedSHA"); lpErr == nil {
+		lastPinned = strings.TrimSpace(lpOut)
+	}
+	headIsUntouched := isUntouchedUpstreamOrRecordedSHA(ctx, repoDir, baseEnv, curHeadSHA, lastPinned)
 
 	if branch != "" {
 		branchSHA := ""
 		if bOut, bErr := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch+"^{commit}"); bErr == nil {
 			branchSHA = strings.TrimSpace(bOut)
 		}
-		originBranchSHA := ""
-		if obOut, obErr := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+branch+"^{commit}"); obErr == nil {
-			originBranchSHA = strings.TrimSpace(obOut)
-		}
+		branchIsUntouched := isUntouchedUpstreamOrRecordedSHA(ctx, repoDir, baseEnv, branchSHA, lastPinned)
 
 		switch {
 		case branchSHA == "":
-			if isDirty {
-				return fmt.Errorf("working tree has uncommitted changes; refusing to overwrite while checking out %q", branch)
+			if isDirty || (curBranch == "" && !headIsUntouched) {
+				return fmt.Errorf("working tree has uncommitted changes or detached local commits; refusing to overwrite while checking out %q", branch)
 			}
 			if out, err := runGitInDir(ctx, repoDir, baseEnv, "checkout", "-b", branch, targetSHA); err != nil {
 				return fmt.Errorf("git checkout -b %q %q failed: %w (%s)", branch, targetSHA, err, strings.TrimSpace(out))
@@ -749,7 +785,7 @@ func checkoutPRHeadRef(ctx context.Context, repoDir string, baseEnv []string, gi
 			}
 			_, _ = runGitInDir(ctx, repoDir, baseEnv, "config", "litchi.lastSyncedPRHead", targetSHA)
 
-		case freshlyCloned || (lastSynced == "" && originBranchSHA != "" && branchSHA == originBranchSHA):
+		case freshlyCloned || (lastSynced == "" && (curBranch != "" || headIsUntouched) && branchIsUntouched):
 			if isDirty {
 				return fmt.Errorf("working tree has uncommitted changes; refusing to overwrite %q", branch)
 			}
@@ -796,17 +832,6 @@ func checkoutPRHeadRef(ctx context.Context, repoDir string, baseEnv []string, gi
 		return nil
 	}
 
-	curHeadSHA := ""
-	if hOut, hErr := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); hErr == nil {
-		curHeadSHA = strings.TrimSpace(hOut)
-	}
-	originCurSHA := ""
-	if curBranch != "" {
-		if ocOut, ocErr := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+curBranch+"^{commit}"); ocErr == nil {
-			originCurSHA = strings.TrimSpace(ocOut)
-		}
-	}
-
 	switch {
 	case curHeadSHA == targetSHA:
 		if curBranch != "" {
@@ -819,7 +844,7 @@ func checkoutPRHeadRef(ctx context.Context, repoDir string, baseEnv []string, gi
 		}
 		_, _ = runGitInDir(ctx, repoDir, baseEnv, "config", "litchi.lastSyncedPRHead", targetSHA)
 
-	case freshlyCloned || (lastSynced == "" && curBranch != "" && originCurSHA != "" && curHeadSHA == originCurSHA):
+	case freshlyCloned || (lastSynced == "" && headIsUntouched):
 		if isDirty {
 			return errors.New("working tree has uncommitted changes; refusing to detach HEAD")
 		}
