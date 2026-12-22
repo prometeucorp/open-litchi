@@ -157,21 +157,30 @@ func TestBrainWorkspaceRealtimeHooksAndLayer1Fallback(t *testing.T) {
 		}
 	}()
 
-	readNextWorkspaceUpdate := func(timeout time.Duration) brainserver.BrainStreamEnvelope {
+	readNextFrameOfKind := func(kind string, timeout time.Duration) brainserver.BrainStreamEnvelope {
 		t.Helper()
 		timer := time.NewTimer(timeout)
 		defer timer.Stop()
 		for {
 			select {
 			case frame := <-framesCh:
-				if frame.Kind == "workspace_updated" {
+				if frame.Kind == kind {
 					return frame
 				}
 			case <-timer.C:
-				t.Fatalf("timed out waiting for workspace_updated")
+				t.Fatalf("timed out waiting for %s", kind)
 			}
 		}
 	}
+
+	readNextWorkspaceUpdate := func(timeout time.Duration) brainserver.BrainStreamEnvelope {
+		t.Helper()
+		return readNextFrameOfKind("workspace_updated", timeout)
+	}
+
+	// Wait for initial WS handshake frames (subscribed -> brain_config -> slack_status -> github_status)
+	// to finish executing CLI probing before starting sub-second workspace update assertions.
+	readNextFrameOfKind("github_status", 10*time.Second)
 
 	// Create and publish an active AgentRun triggered by brain_thread=threadID (even before UpsertThreadWorkspace!).
 	// NotifyWorkspaceActivity should auto-link triggerThreadID and push workspace_updated!
