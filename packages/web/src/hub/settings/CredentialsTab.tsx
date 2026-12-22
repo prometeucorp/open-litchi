@@ -1,10 +1,22 @@
-import { useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from 'react';
 import {
   CheckCircle2,
   Cpu,
   Eye,
   EyeOff,
+  GitCommitHorizontal,
   Github,
+  KeyRound,
+  RotateCcw,
+  ShieldCheck,
   Sparkles,
   Terminal,
   Trash2,
@@ -28,9 +40,18 @@ import {
   StatusDot,
   Tabs,
   Textarea,
+  type BadgeTone,
   type StatusTone,
 } from '../../shared/components/ui';
-import type { CreateSecretRequest, SecretMeta } from '../types';
+import { getGitIdentity, updateGitIdentity } from '../api';
+import type {
+  CreateSecretRequest,
+  GitIdentitySettings,
+  GitIdentitySource,
+  GitSigningSource,
+  SecretMeta,
+  UpdateGitIdentityRequest,
+} from '../types';
 
 type CredentialId = 'github' | 'claude' | 'openai' | 'antigravity' | 'typesafe';
 type ClaudeAuthMode = 'oauth' | 'api_key';
@@ -42,6 +63,34 @@ export interface CredentialsTabProps {
   nowMs: number;
   onCreateSecret: (req: CreateSecretRequest) => Promise<void>;
   onDeleteSecret: (id: string) => Promise<void>;
+  onRefreshSecrets?: () => void | Promise<void>;
+}
+
+const GIT_IDENTITY_SOURCE_META: Record<
+  GitIdentitySource,
+  { label: string; tone: BadgeTone }
+> = {
+  local_git: { label: 'Auto-detected from local Git', tone: 'success' },
+  github: { label: 'Auto-detected from GitHub', tone: 'success' },
+  vault: { label: 'Custom override', tone: 'info' },
+  default: { label: 'Default fallback', tone: 'neutral' },
+};
+
+const GIT_SIGNING_SOURCE_META: Partial<
+  Record<GitSigningSource, { label: string; tone: BadgeTone }>
+> = {
+  local_git: { label: 'Auto-detected from local Git', tone: 'success' },
+  vault: { label: 'Vault SSH signing key', tone: 'info' },
+};
+
+function formatEffectiveGitIdentity(identity: GitIdentitySettings | null): string {
+  if (!identity) return '';
+  const name = (identity.effective_name || '').trim();
+  const email = (identity.effective_email || '').trim();
+  if (name && email) return `${name} <${email}>`;
+  if (name) return name;
+  if (email) return `<${email}>`;
+  return 'Not configured';
 }
 
 const CLAUDE_SETUP_CMD = 'claude setup-token';
@@ -76,7 +125,18 @@ export function CredentialsTab({
   nowMs,
   onCreateSecret,
   onDeleteSecret,
+  onRefreshSecrets,
 }: CredentialsTabProps) {
+  const [gitIdentity, setGitIdentity] = useState<GitIdentitySettings | null>(null);
+  const [gitLoading, setGitLoading] = useState(true);
+  const [authorNameInput, setAuthorNameInput] = useState('');
+  const [authorEmailInput, setAuthorEmailInput] = useState('');
+  const [sshSigningKeyInput, setSshSigningKeyInput] = useState('');
+  const [gitAction, setGitAction] = useState<'save' | 'reset' | 'clear_signing' | null>(null);
+  const [gitError, setGitError] = useState<string | null>(null);
+  const [gitNotice, setGitNotice] = useState<string | null>(null);
+  const identityDirtyRef = useRef(false);
+
   const [activeId, setActiveId] = useState<CredentialId | null>(null);
   const [claudeMode, setClaudeMode] = useState<ClaudeAuthMode>('oauth');
   const [codexMode, setCodexMode] = useState<CodexAuthMode>('oauth_json');
@@ -103,6 +163,9 @@ export function CredentialsTab({
     }
     return {
       githubToken: map.GITHUB_TOKEN,
+      gitUserName: map.GIT_USER_NAME,
+      gitUserEmail: map.GIT_USER_EMAIL,
+      gitSshSigningKey: map.GIT_SSH_SIGNING_KEY,
       claudeOAuth: map.CLAUDE_CODE_OAUTH_TOKEN,
       anthropicApiKey: map.ANTHROPIC_API_KEY,
       codexAuthJson: map.CODEX_AUTH_JSON,
@@ -114,6 +177,201 @@ export function CredentialsTab({
       typesafeApiKey: map.TYPESAFE_API_KEY,
     };
   }, [secrets]);
+
+  const applyIdentityToInputs = useCallback((data: GitIdentitySettings) => {
+    const prefillFromEffective = data.source !== 'default';
+    setAuthorNameInput(
+      data.configured_name || (prefillFromEffective ? data.effective_name : ''),
+    );
+    setAuthorEmailInput(
+      data.configured_email || (prefillFromEffective ? data.effective_email : ''),
+    );
+    identityDirtyRef.current = false;
+  }, []);
+
+  const gitSecretSignature = `${providerSecrets.githubToken?.updated_at ?? ''}|${
+    providerSecrets.gitUserName?.updated_at ?? ''
+  }|${providerSecrets.gitUserEmail?.updated_at ?? ''}|${
+    providerSecrets.gitSshSigningKey?.updated_at ?? ''
+  }`;
+
+  useEffect(() => {
+    let cancelled = false;
+    setGitLoading(true);
+    getGitIdentity()
+      .then((data) => {
+        if (cancelled || !data) return;
+        setGitIdentity(data);
+        setGitError(null);
+        if (!identityDirtyRef.current) {
+          applyIdentityToInputs(data);
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setGitError(
+          err instanceof Error ? err.message : 'Failed to load Git commit identity.',
+        );
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setGitLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [gitSecretSignature, applyIdentityToInputs]);
+
+  const hasCustomGitOverride = Boolean(
+    gitIdentity &&
+      (gitIdentity.source === 'vault' ||
+        Boolean(gitIdentity.configured_name?.trim()) ||
+        Boolean(gitIdentity.configured_email?.trim())),
+  );
+
+  const trimmedAuthorName = authorNameInput.trim();
+  const trimmedAuthorEmail = authorEmailInput.trim();
+  const trimmedSigningKey = sshSigningKeyInput.trim();
+  const hasSigningKeyInput = Boolean(trimmedSigningKey);
+  const hasAnyAuthorInput = Boolean(trimmedAuthorName || trimmedAuthorEmail);
+  const matchesConfiguredIdentity = Boolean(
+    gitIdentity &&
+      trimmedAuthorName === (gitIdentity.configured_name || '').trim() &&
+      trimmedAuthorEmail === (gitIdentity.configured_email || '').trim(),
+  );
+  const canSaveAuthorIdentity =
+    !matchesConfiguredIdentity && (hasAnyAuthorInput || hasCustomGitOverride);
+  const canSaveGitIdentity =
+    !gitLoading &&
+    gitAction === null &&
+    (canSaveAuthorIdentity || hasSigningKeyInput);
+
+  const handleSaveGitIdentity = async (e: FormEvent) => {
+    e.preventDefault();
+    if (
+      hasSigningKeyInput &&
+      /^(ssh-(ed25519|rsa)|ecdsa-sha2-|sk-ssh-)/i.test(trimmedSigningKey)
+    ) {
+      setGitError(
+        'Paste an unencrypted OpenSSH private key PEM, not a .pub public key.',
+      );
+      setGitNotice(null);
+      return;
+    }
+
+    const shouldUpdateAuthor = identityDirtyRef.current || !hasSigningKeyInput;
+    const nameToSave = shouldUpdateAuthor
+      ? trimmedAuthorName
+      : (gitIdentity?.configured_name || '').trim();
+    const emailToSave = shouldUpdateAuthor
+      ? trimmedAuthorEmail
+      : (gitIdentity?.configured_email || '').trim();
+
+    if (emailToSave && !emailToSave.includes('@')) {
+      setGitError('Enter a valid author email address.');
+      setGitNotice(null);
+      return;
+    }
+
+    const payload: UpdateGitIdentityRequest = {
+      name: nameToSave,
+      email: emailToSave,
+    };
+    if (hasSigningKeyInput) {
+      payload.ssh_signing_key = `${trimmedSigningKey}\n`;
+    }
+
+    setGitAction('save');
+    setGitError(null);
+    setGitNotice(null);
+    try {
+      const updated = await updateGitIdentity(payload);
+      setGitIdentity(updated);
+      applyIdentityToInputs(updated);
+      if (hasSigningKeyInput) {
+        setSshSigningKeyInput('');
+      }
+      if (hasSigningKeyInput && shouldUpdateAuthor && identityDirtyRef.current) {
+        setGitNotice('Custom Git commit identity and SSH signing key saved.');
+      } else if (hasSigningKeyInput) {
+        setGitNotice('Custom SSH signing key saved for Verified commits.');
+      } else {
+        setGitNotice(
+          nameToSave || emailToSave
+            ? 'Custom Git commit identity saved.'
+            : 'Reverted to auto-detected Git commit identity.',
+        );
+      }
+      void onRefreshSecrets?.();
+    } catch (err) {
+      setGitError(
+        err instanceof Error ? err.message : 'Failed to save Git commit identity.',
+      );
+    } finally {
+      setGitAction(null);
+    }
+  };
+
+  const handleClearSigningKey = async () => {
+    setGitAction('clear_signing');
+    setGitError(null);
+    setGitNotice(null);
+    try {
+      const updated = await updateGitIdentity({
+        name: (gitIdentity?.configured_name || '').trim(),
+        email: (gitIdentity?.configured_email || '').trim(),
+        ssh_signing_key: '',
+      });
+      setGitIdentity(updated);
+      setSshSigningKeyInput('');
+      if (!identityDirtyRef.current) {
+        applyIdentityToInputs(updated);
+      }
+      setGitNotice(
+        updated.signing_enabled && updated.signing_source === 'local_git'
+          ? 'Cleared custom SSH signing key. Reverted to local Git SSH signing key.'
+          : 'Cleared custom SSH signing key.',
+      );
+      void onRefreshSecrets?.();
+    } catch (err) {
+      setGitError(
+        err instanceof Error ? err.message : 'Failed to clear custom SSH signing key.',
+      );
+    } finally {
+      setGitAction(null);
+    }
+  };
+
+  const handleResetGitIdentity = async () => {
+    setGitAction('reset');
+    setGitError(null);
+    setGitNotice(null);
+    try {
+      const updated = await updateGitIdentity({ name: '', email: '' });
+      setGitIdentity(updated);
+      applyIdentityToInputs(updated);
+      setGitNotice('Reverted to auto-detected Git commit identity.');
+      void onRefreshSecrets?.();
+    } catch (err) {
+      setGitError(
+        err instanceof Error ? err.message : 'Failed to reset Git commit identity.',
+      );
+    } finally {
+      setGitAction(null);
+    }
+  };
+
+  const gitSourceMeta = gitIdentity
+    ? GIT_IDENTITY_SOURCE_META[gitIdentity.source] ?? GIT_IDENTITY_SOURCE_META.default
+    : null;
+
+  const isCommitSigningEnabled = Boolean(gitIdentity?.signing_enabled);
+  const hasVaultSigningKey = gitIdentity?.signing_source === 'vault';
+  const gitSigningSourceMeta =
+    isCommitSigningEnabled && gitIdentity?.signing_source
+      ? GIT_SIGNING_SOURCE_META[gitIdentity.signing_source] ?? null
+      : null;
 
   const resetFormFields = () => {
     setTokenInput('');
@@ -453,18 +711,295 @@ export function CredentialsTab({
   );
 
   return (
-    <div className="space-y-4">
-      <div>
-        <h2 className="text-[14.5px] font-semibold tracking-tight text-ink">
-          Git &amp; Runtime Credentials
-        </h2>
-        <p className="mt-0.5 text-[12.5px] text-ink-secondary">
-          Encrypted credentials injected into RAM-only tmpfs (<code className="font-mono text-ink">/run/litchi/</code>)
-          at environment boot for Git cloning, interactive SSH workflows, and optional autonomous runs.
-        </p>
-      </div>
+    <div className="space-y-6">
+      <section className="space-y-3">
+        <div>
+          <h2 className="text-[14.5px] font-semibold tracking-tight text-ink">
+            Git Commit Identity
+          </h2>
+          <p className="mt-0.5 text-[12.5px] text-ink-secondary">
+            Automatically configured inside every workspace VM and agent run so commits work out of
+            the box.
+          </p>
+        </div>
 
-      <div className="divide-y divide-line-subtle overflow-hidden rounded-xl border border-line bg-surface">
+        <div className="divide-y divide-line-subtle overflow-hidden rounded-xl border border-line bg-surface">
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+            <div className="flex min-w-0 items-center gap-3">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-line bg-rail text-ink-secondary">
+                <GitCommitHorizontal className="h-4 w-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-[12px] font-medium text-ink-secondary">Effective Identity</div>
+                <div className="truncate font-mono text-[13px] font-medium text-ink">
+                  {gitLoading && !gitIdentity
+                    ? 'Detecting Git identity…'
+                    : formatEffectiveGitIdentity(gitIdentity)}
+                </div>
+              </div>
+            </div>
+
+            {gitSourceMeta && (
+              <Badge tone={gitSourceMeta.tone} dot>
+                {gitSourceMeta.label}
+              </Badge>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
+            <div className="flex min-w-0 items-center gap-3">
+              <div
+                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border ${
+                  isCommitSigningEnabled
+                    ? 'border-status-success/30 bg-status-success-soft text-status-success'
+                    : 'border-line bg-rail text-ink-secondary'
+                }`}
+              >
+                {isCommitSigningEnabled ? (
+                  <ShieldCheck className="h-4 w-4" />
+                ) : (
+                  <KeyRound className="h-4 w-4" />
+                )}
+              </div>
+              <div className="min-w-0 space-y-0.5">
+                <div className="text-[12px] font-medium text-ink-secondary">Commit Signing</div>
+                {gitLoading && !gitIdentity ? (
+                  <div className="text-[12.5px] text-ink-muted">
+                    Detecting SSH signing key…
+                  </div>
+                ) : isCommitSigningEnabled ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-status-success/45 bg-status-success-soft px-2 py-0.5 text-[11px] font-semibold leading-tight tracking-tight text-status-success">
+                      <ShieldCheck className="h-3 w-3" />
+                      Verified
+                    </span>
+                    <span className="text-[12.5px] font-medium text-ink">SSH Signing Key</span>
+                    {gitIdentity?.signing_key_fingerprint && (
+                      <code className="truncate rounded border border-line-subtle bg-rail px-1.5 py-0.5 font-mono text-[11.5px] text-ink-secondary">
+                        {gitIdentity.signing_key_fingerprint}
+                      </code>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge tone="neutral" size="sm">
+                      Unsigned commits
+                    </Badge>
+                    <span className="text-[12px] text-ink-secondary">
+                      Configure an unencrypted SSH signing key in local Git (
+                      <code className="rounded bg-rail px-1 py-0.5 font-mono text-[11px] text-ink">
+                        gpg.format = ssh
+                      </code>
+                      ) or paste a custom SSH signing key below for GitHub Verified commits.
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {isCommitSigningEnabled && (
+              <div className="flex flex-wrap items-center gap-2">
+                {gitIdentity?.signing_public_key && (
+                  <CopyButton
+                    value={gitIdentity.signing_public_key}
+                    label="Copy public key"
+                    copiedLabel="Copied public key"
+                    size="xs"
+                    variant="ghost"
+                    title="Copy SSH public key for GitHub → Settings → SSH Signing Keys"
+                  />
+                )}
+                {gitSigningSourceMeta && (
+                  <Badge tone={gitSigningSourceMeta.tone} dot>
+                    {gitSigningSourceMeta.label}
+                  </Badge>
+                )}
+              </div>
+            )}
+          </div>
+
+          <form onSubmit={(e) => void handleSaveGitIdentity(e)} className="space-y-3.5 px-4 py-4">
+            {gitError && (
+              <div className="rounded-lg border border-status-danger/30 bg-status-danger-soft px-3 py-2 text-[12.5px] text-status-danger">
+                {gitError}
+              </div>
+            )}
+
+            {gitNotice && (
+              <div className="flex items-center gap-2 rounded-lg border border-status-success/30 bg-status-success-soft px-3 py-2 text-[12.5px] text-status-success">
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <span>{gitNotice}</span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <Field
+                label="Author Name"
+                htmlFor="git-author-name"
+                labelRight={<code className="font-mono text-[11px] text-ink-muted">user.name</code>}
+              >
+                <Input
+                  id="git-author-name"
+                  value={authorNameInput}
+                  onChange={(e) => {
+                    identityDirtyRef.current = true;
+                    setAuthorNameInput(e.target.value);
+                    if (gitError) setGitError(null);
+                    if (gitNotice) setGitNotice(null);
+                  }}
+                  placeholder={gitIdentity?.effective_name || 'Your Name'}
+                  autoComplete="name"
+                  spellCheck={false}
+                />
+              </Field>
+
+              <Field
+                label="Author Email"
+                htmlFor="git-author-email"
+                labelRight={
+                  <code className="font-mono text-[11px] text-ink-muted">user.email</code>
+                }
+              >
+                <Input
+                  id="git-author-email"
+                  type="email"
+                  mono
+                  value={authorEmailInput}
+                  onChange={(e) => {
+                    identityDirtyRef.current = true;
+                    setAuthorEmailInput(e.target.value);
+                    if (gitError) setGitError(null);
+                    if (gitNotice) setGitNotice(null);
+                  }}
+                  placeholder={
+                    gitIdentity?.effective_email || 'you@users.noreply.github.com'
+                  }
+                  autoComplete="email"
+                  spellCheck={false}
+                />
+              </Field>
+            </div>
+
+            <Disclosure
+              title={
+                hasVaultSigningKey
+                  ? 'Override SSH signing key'
+                  : 'Custom SSH signing key (optional)'
+              }
+              summary={
+                hasVaultSigningKey
+                  ? 'Vault key active'
+                  : isCommitSigningEnabled && gitIdentity?.signing_source === 'local_git'
+                    ? 'Using local Git key'
+                    : 'gpg.format = ssh'
+              }
+              variant="subtle"
+            >
+              <div className="space-y-3">
+                {hasVaultSigningKey && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line-subtle bg-surface px-3 py-2 text-[12px]">
+                    <span className="inline-flex min-w-0 items-center gap-2 text-ink">
+                      <StatusDot tone="info" size="sm" />
+                      <span className="font-medium">Vault SSH signing key active</span>
+                      {gitIdentity?.signing_key_fingerprint && (
+                        <code className="truncate font-mono text-[11px] text-ink-muted">
+                          ({gitIdentity.signing_key_fingerprint})
+                        </code>
+                      )}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="danger"
+                      size="xs"
+                      loading={gitAction === 'clear_signing'}
+                      disabled={gitAction !== null || gitLoading}
+                      icon={<Trash2 className="h-3.5 w-3.5" />}
+                      onClick={() => void handleClearSigningKey()}
+                    >
+                      Clear custom signing key
+                    </Button>
+                  </div>
+                )}
+
+                <Field
+                  label="OpenSSH Private Signing Key"
+                  htmlFor="git-ssh-signing-key"
+                  labelRight={
+                    <code className="font-mono text-[11px] text-ink-muted">
+                      GIT_SSH_SIGNING_KEY
+                    </code>
+                  }
+                  hint="Unencrypted OpenSSH private key injected into RAM-only tmpfs (/run/litchi/) at runtime — never written to disk or snapshots. Add the matching public key on GitHub under Settings → SSH and GPG keys as a Signing Key."
+                >
+                  <Textarea
+                    id="git-ssh-signing-key"
+                    mono
+                    rows={5}
+                    value={sshSigningKeyInput}
+                    onChange={(e) => {
+                      setSshSigningKeyInput(e.target.value);
+                      if (gitError) setGitError(null);
+                      if (gitNotice) setGitNotice(null);
+                    }}
+                    placeholder={
+                      'Paste your unencrypted OpenSSH private key PEM...\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQ...'
+                    }
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                </Field>
+              </div>
+            </Disclosure>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+              <span className="text-[12px] text-ink-muted">
+                {hasCustomGitOverride
+                  ? 'Using custom Vault override for git user.name and user.email.'
+                  : 'Save an optional custom override or leave automatic detection active.'}
+              </span>
+
+              <div className="ml-auto flex items-center gap-2">
+                {hasCustomGitOverride && (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    loading={gitAction === 'reset'}
+                    disabled={gitAction !== null || gitLoading}
+                    icon={<RotateCcw className="h-3.5 w-3.5" />}
+                    onClick={() => void handleResetGitIdentity()}
+                  >
+                    Use auto-detected
+                  </Button>
+                )}
+
+                <Button
+                  type="submit"
+                  variant="primary"
+                  size="sm"
+                  loading={gitAction === 'save'}
+                  disabled={!canSaveGitIdentity}
+                >
+                  Save
+                </Button>
+              </div>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <section className="space-y-3">
+        <div>
+          <h2 className="text-[14.5px] font-semibold tracking-tight text-ink">
+            Git &amp; Runtime Credentials
+          </h2>
+          <p className="mt-0.5 text-[12.5px] text-ink-secondary">
+            Encrypted credentials injected into RAM-only tmpfs (<code className="font-mono text-ink">/run/litchi/</code>)
+            at environment boot for Git cloning, interactive SSH workflows, and optional autonomous runs.
+          </p>
+        </div>
+
+        <div className="divide-y divide-line-subtle overflow-hidden rounded-xl border border-line bg-surface">
         {rows.map((row) => (
           <div
             key={row.id}
@@ -498,6 +1033,7 @@ export function CredentialsTab({
           </div>
         ))}
       </div>
+      </section>
 
       <Drawer
         open={activeId !== null}

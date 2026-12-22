@@ -4,8 +4,9 @@ import type { Environment } from '../../hub/types';
 import { environmentDisplayName } from '../../hub/format';
 import { formatRelativeTime, shortRepoLabel } from '../../shared/lib/format';
 import { Button, StatusDot } from '../../shared/components/ui';
-import { isRunActive, runDisplayTitle, sortRunsATC } from '../format';
+import { getCodingAgentMeta, isRunActive, runDisplayTitle, sortRunsATC } from '../format';
 import type { AgentRun } from '../types';
+import { CodingAgentBadge } from './CodingAgentBadge';
 import { getRunStateMeta } from './RunStateBadge';
 
 type FilterMode = 'all' | 'needs_human' | 'active' | 'review';
@@ -14,6 +15,7 @@ export interface RunQueuePaneProps {
   runs: AgentRun[];
   environments: Environment[];
   selectedRunId: string | null;
+  selectedRunAdapter?: string;
   nowMs: number;
   mobileOpen?: boolean;
   onSelectRun: (runId: string) => void;
@@ -25,6 +27,7 @@ export function RunQueuePane({
   runs,
   environments,
   selectedRunId,
+  selectedRunAdapter,
   nowMs,
   mobileOpen = false,
   onSelectRun,
@@ -57,7 +60,19 @@ export function RunQueuePane({
       const repo = (r.repo_url || '').toLowerCase();
       const branch = (r.branch_name || '').toLowerCase();
       const envName = env ? environmentDisplayName(env).toLowerCase() : '';
-      return title.includes(q) || repo.includes(q) || branch.includes(q) || envName.includes(q);
+      const rawAdapter = (r.cli_adapter || '').toLowerCase();
+      const agentMeta = getCodingAgentMeta(r.cli_adapter);
+      const agentFull = agentMeta.label.toLowerCase();
+      const agentShort = agentMeta.shortLabel.toLowerCase();
+      return (
+        title.includes(q) ||
+        repo.includes(q) ||
+        branch.includes(q) ||
+        envName.includes(q) ||
+        rawAdapter.includes(q) ||
+        agentFull.includes(q) ||
+        agentShort.includes(q)
+      );
     });
   }, [runs, filter, query, envMap]);
 
@@ -202,8 +217,16 @@ export function RunQueuePane({
                   </span>
                 </div>
 
-                <div className="mt-0.5 flex items-center justify-between gap-2 pl-3.5 text-[11.5px] text-ink-muted">
-                  <span className="min-w-0 truncate">{contextLeft}</span>
+                <div className="mt-1 flex items-center justify-between gap-1.5 pl-3.5 text-[11.5px] text-ink-muted">
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                    <CodingAgentBadge
+                      adapter={
+                        isSelected && selectedRunAdapter ? selectedRunAdapter : run.cli_adapter
+                      }
+                      size="xs"
+                    />
+                    <span className="min-w-0 truncate">{contextLeft}</span>
+                  </div>
                   <span className="shrink-0 font-mono text-[10.5px] tabular-nums">{timeAgo}</span>
                 </div>
               </button>

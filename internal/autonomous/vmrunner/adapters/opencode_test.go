@@ -134,20 +134,24 @@ fi
 		t.Errorf("turn 2 missing --session oc_sess_77: %s", lines[1])
 	}
 
-	// Verify canonical events + base64 truncation.
+	// Verify canonical events, cli_adapter metadata, + base64 truncation.
 	events := rec.snapshotEvents()
-	var sawPlan, sawMsg1, sawMsg2, sawToolCall, sawTruncated bool
+	var sawInitLog, sawPlan, sawMsg1, sawMsg2, sawToolCall, sawTruncated bool
 	for _, ev := range events {
 		switch ev.Type {
+		case aprotocol.EventLog:
+			if ev.Payload["subtype"] == "init" && ev.Payload["cli_adapter"] == "opencode" && ev.Payload["sessionID"] == "oc_sess_77" {
+				sawInitLog = true
+			}
 		case aprotocol.EventPlan:
 			if ev.Payload["text"] == "Analyzing codebase" {
 				sawPlan = true
 			}
 		case aprotocol.EventAssistantMessage:
-			if ev.Payload["text"] == "Initial implementation ready." {
+			if ev.Payload["text"] == "Initial implementation ready." && ev.Payload["cli_adapter"] == "opencode" {
 				sawMsg1 = true
 			}
-			if ev.Payload["text"] == "Follow-up applied cleanly." {
+			if ev.Payload["text"] == "Follow-up applied cleanly." && ev.Payload["cli_adapter"] == "opencode" {
 				sawMsg2 = true
 			}
 		case aprotocol.EventToolCall:
@@ -162,9 +166,9 @@ fi
 			}
 		}
 	}
-	if !sawPlan || !sawMsg1 || !sawMsg2 || !sawToolCall || !sawTruncated {
-		t.Fatalf("missing expected opencode events: plan=%v msg1=%v msg2=%v toolCall=%v trunc=%v (all=%+v)",
-			sawPlan, sawMsg1, sawMsg2, sawToolCall, sawTruncated, events)
+	if !sawInitLog || !sawPlan || !sawMsg1 || !sawMsg2 || !sawToolCall || !sawTruncated {
+		t.Fatalf("missing expected opencode events: init=%v plan=%v msg1=%v msg2=%v toolCall=%v trunc=%v (all=%+v)",
+			sawInitLog, sawPlan, sawMsg1, sawMsg2, sawToolCall, sawTruncated, events)
 	}
 }
 

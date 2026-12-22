@@ -118,20 +118,24 @@ fi
 		t.Errorf("turn 2 should invoke codex exec resume with thread ID, got: %s", argsLines[1])
 	}
 
-	// Verify canonical events and oversized base64 truncation.
+	// Verify canonical events, cli_adapter metadata, and oversized base64 truncation.
 	events := rec.snapshotEvents()
-	var sawPlan, sawMsg1, sawMsg2, sawBashCall, sawMCPCall, sawTruncated bool
+	var sawThreadInit, sawPlan, sawMsg1, sawMsg2, sawBashCall, sawMCPCall, sawTruncated bool
 	for _, ev := range events {
 		switch ev.Type {
+		case aprotocol.EventLog:
+			if ev.Payload["subtype"] == "thread.started" && ev.Payload["cli_adapter"] == "codex" && ev.Payload["thread_id"] == "thr_abc123" {
+				sawThreadInit = true
+			}
 		case aprotocol.EventPlan:
 			if ev.Payload["text"] == "Checking repo layout" {
 				sawPlan = true
 			}
 		case aprotocol.EventAssistantMessage:
-			if ev.Payload["text"] == "Implemented feature and verified tests." {
+			if ev.Payload["text"] == "Implemented feature and verified tests." && ev.Payload["cli_adapter"] == "codex" {
 				sawMsg1 = true
 			}
-			if ev.Payload["text"] == "Updated PR after review." {
+			if ev.Payload["text"] == "Updated PR after review." && ev.Payload["cli_adapter"] == "codex" {
 				sawMsg2 = true
 			}
 		case aprotocol.EventToolCall:
@@ -151,9 +155,9 @@ fi
 			}
 		}
 	}
-	if !sawPlan || !sawMsg1 || !sawMsg2 || !sawBashCall || !sawMCPCall || !sawTruncated {
-		t.Fatalf("missing expected codex events: plan=%v msg1=%v msg2=%v bash=%v mcp=%v trunc=%v (all=%+v)",
-			sawPlan, sawMsg1, sawMsg2, sawBashCall, sawMCPCall, sawTruncated, events)
+	if !sawThreadInit || !sawPlan || !sawMsg1 || !sawMsg2 || !sawBashCall || !sawMCPCall || !sawTruncated {
+		t.Fatalf("missing expected codex events: init=%v plan=%v msg1=%v msg2=%v bash=%v mcp=%v trunc=%v (all=%+v)",
+			sawThreadInit, sawPlan, sawMsg1, sawMsg2, sawBashCall, sawMCPCall, sawTruncated, events)
 	}
 }
 

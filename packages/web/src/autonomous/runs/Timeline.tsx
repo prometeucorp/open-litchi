@@ -32,15 +32,19 @@ import {
 import { Badge, Button, CopyButton, StatusDot } from '../../shared/components/ui';
 import {
   artifactUrl,
+  detectCodingAgentsFromEvents,
   extractLatestHumanRequest,
+  getCodingAgentMeta,
   isRunActive,
   isRunTerminal,
   parseHumanRequestPayload,
   splitTextWithHttpsLinks,
+  type DetectedTurnAgent,
   type HumanRequestInfo,
 } from '../format';
 import type { AgentRun, AgentRunState, RunEvent } from '../types';
 import type { LightboxImage } from './ArtifactLightbox';
+import { CodingAgentBadge, CodingAgentIcon } from './CodingAgentBadge';
 import { getRunStateMeta } from './RunStateBadge';
 
 export interface TimelineProps {
@@ -275,6 +279,48 @@ function pairActivitySteps(groupEvents: RunEvent[]): ActivityStep[] {
   return steps;
 }
 
+function findLatestUnansweredHumanRequestSeq(events: RunEvent[]): number | null {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (ev.type === 'human_request') {
+      return ev.seq;
+    }
+    if (
+      ev.type === 'human_reply' ||
+      ev.type === 'assistant_message' ||
+      ev.type === 'tool_call' ||
+      ev.type === 'tool_result' ||
+      ev.type === 'plan' ||
+      ev.type === 'progress'
+    ) {
+      return null;
+    }
+    if (ev.type === 'state_change') {
+      const obj = parsePayloadObject(ev.payload);
+      const st = pickString(obj, ['state']);
+      const reason = pickString(obj, ['reason']);
+      if (
+        st === 'ready_for_review' ||
+        st === 'completed' ||
+        st === 'failed' ||
+        st === 'cancelled' ||
+        st === 'verifying'
+      ) {
+        return null;
+      }
+      if (
+        st === 'running' &&
+        (reason === 'human replied' ||
+          reason === 'agent starting' ||
+          reason === 'processing follow-up message')
+      ) {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
 function buildTimelineItems(events: RunEvent[]): TimelineItem[] {
   const items: TimelineItem[] = [];
   let buffer: RunEvent[] = [];
@@ -418,10 +464,12 @@ function ActivityGroupBlock({
   events,
   steps,
   isLatestActive,
+  activeAgentLabel,
 }: {
   events: RunEvent[];
   steps: ActivityStep[];
   isLatestActive: boolean;
+  activeAgentLabel?: string;
 }) {
   const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
   const expanded = userExpanded ?? isLatestActive;
@@ -433,18 +481,24 @@ function ActivityGroupBlock({
   ).length;
 
   const activeSummary = useMemo(() => {
+    const prefix = activeAgentLabel || 'Agent';
     const last = steps[steps.length - 1];
-    if (!last) return 'Working…';
+    if (!last) return `${prefix} is working…`;
     if (last.kind === 'tool') {
-      return `Running ${last.name}${last.inputSummary ? ` · ${last.inputSummary}` : '…'}`;
+      return `${prefix} · Running ${last.name}${last.inputSummary ? ` · ${last.inputSummary}` : '…'}`;
     }
-    if (last.kind === 'plan') return 'Thinking…';
-    if (last.kind === 'progress') return last.summary || `Working (${last.phase})…`;
+    if (last.kind === 'plan') return `${prefix} is thinking…`;
+    if (last.kind === 'progress') {
+      return last.summary
+        ? `${prefix} · ${last.summary}`
+        : `${prefix} is working (${last.phase})…`;
+    }
     if (last.kind === 'state_change' && last.state) {
+      if (last.state === 'running') return `${prefix} is working…`;
       return `${getRunStateMeta(last.state).label}…`;
     }
-    return 'Working…';
-  }, [steps]);
+    return `${prefix} is working…`;
+  }, [steps, activeAgentLabel]);
 
   const completedLabel = useMemo(() => {
     const countLabel = `${stepCount} ${stepCount === 1 ? 'step' : 'steps'}`;
@@ -711,18 +765,45 @@ export function Timeline({
 
   const isNeedsHuman = run.state === 'needs_human';
   const isTerminal = isRunTerminal(run.state);
-  const isRunning = isRunActive(run.state) && !isNeedsHuman;
+  const hasPendingHuman = !isTerminal && (isNeedsHuman || Boolean(run.pending_human_request_id));
+  const isRunning = isRunActive(run.state) && !hasPendingHuman;
 
   const activeHumanRequest = useMemo(() => {
-    if (!isNeedsHuman && !run.pending_human_request_id) return null;
+    if (!hasPendingHuman) return null;
     return extractLatestHumanRequest(events, run.pending_human_request_id);
-  }, [events, isNeedsHuman, run.pending_human_request_id]);
+  }, [events, hasPendingHuman, run.pending_human_request_id]);
 
   const isActiveAuthLogin = Boolean(
-    isNeedsHuman && activeHumanRequest?.kind === 'auth_login' && activeHumanRequest.authUrl,
+    hasPendingHuman && activeHumanRequest?.kind === 'auth_login' && activeHumanRequest.authUrl,
+  );
+
+  const latestUnansweredHumanReqSeq = useMemo(
+    () => (isTerminal ? null : findLatestUnansweredHumanRequestSeq(events)),
+    [events, isTerminal],
   );
 
   const timelineItems = useMemo(() => buildTimelineItems(events), [events]);
+
+  const agentDetection = useMemo(
+    () => detectCodingAgentsFromEvents(events, run.cli_adapter, run.state),
+    [events, run.cli_adapter, run.state],
+  );
+  const activeAgent = agentDetection.effective;
+
+  const switchedTurnBySeq = useMemo(() => {
+    const map = new Map<number, DetectedTurnAgent>();
+    let prevAdapter: string | null = null;
+    for (const item of timelineItems) {
+      if (item.kind === 'event' && item.event.type === 'assistant_message') {
+        const turn = agentDetection.bySeq.get(item.event.seq) ?? agentDetection.latest;
+        if (prevAdapter !== null && turn.adapter !== prevAdapter) {
+          map.set(item.event.seq, turn);
+        }
+        prevAdapter = turn.adapter;
+      }
+    }
+    return map;
+  }, [timelineItems, agentDetection]);
 
   useEffect(() => {
     if (!stickToBottom || !scrollRef.current) return;
@@ -839,6 +920,7 @@ export function Timeline({
                     events={item.events}
                     steps={item.steps}
                     isLatestActive={isLatestActive}
+                    activeAgentLabel={activeAgent.label}
                   />
                 );
               }
@@ -850,16 +932,55 @@ export function Timeline({
                 case 'assistant_message': {
                   const text =
                     pickString(obj, ['text', 'message', 'content']) || stringifyCompact(obj);
+                  const turnAgent = agentDetection.bySeq.get(ev.seq) ?? activeAgent;
+                  const switchedTo = switchedTurnBySeq.get(ev.seq);
+                  const switchedMeta = switchedTo ? getCodingAgentMeta(switchedTo.adapter) : null;
+
                   return (
-                    <div key={item.key} className="space-y-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11.5px] font-medium text-ink-secondary">Agent</span>
-                        <span className="font-mono text-[10.5px] text-ink-muted tabular-nums">
-                          {formatClock(ev.created_at)}
-                        </span>
-                      </div>
-                      <div className="whitespace-pre-wrap break-words text-[13.5px] leading-[1.58] text-ink">
-                        <TextWithHttpsLinks text={text} />
+                    <div key={item.key} className="space-y-3">
+                      {switchedTo && switchedMeta && (
+                        <div className="flex items-center gap-2.5 py-0.5 text-[11px] text-ink-muted">
+                          <div className="h-px flex-1 bg-line-subtle" />
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-line-subtle bg-surface px-2.5 py-0.5 font-medium text-ink-secondary">
+                            <CodingAgentIcon
+                              adapter={switchedTo.adapter}
+                              className={`h-3 w-3 shrink-0 ${switchedMeta.accentTextClass}`}
+                            />
+                            <span>
+                              Coding agent:{' '}
+                              <strong className={`font-semibold ${switchedMeta.accentTextClass}`}>
+                                {switchedTo.label}
+                              </strong>
+                            </span>
+                          </span>
+                          <div className="h-px flex-1 bg-line-subtle" />
+                        </div>
+                      )}
+
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <CodingAgentBadge
+                              adapter={turnAgent.adapter}
+                              model={turnAgent.model}
+                              size="sm"
+                            />
+                            {turnAgent.model && (
+                              <span
+                                title={`Model: ${turnAgent.model}`}
+                                className="truncate rounded border border-line-subtle bg-surface px-1.5 py-0 font-mono text-[10px] leading-[16px] text-ink-muted"
+                              >
+                                {turnAgent.model}
+                              </span>
+                            )}
+                          </div>
+                          <span className="shrink-0 font-mono text-[10.5px] text-ink-muted tabular-nums">
+                            {formatClock(ev.created_at)}
+                          </span>
+                        </div>
+                        <div className="whitespace-pre-wrap break-words text-[13.5px] leading-[1.58] text-ink">
+                          <TextWithHttpsLinks text={text} />
+                        </div>
                       </div>
                     </div>
                   );
@@ -910,7 +1031,7 @@ export function Timeline({
                 case 'human_request': {
                   const req = parseHumanRequestPayload(obj, undefined, ev.seq);
                   const isEventActivePending =
-                    isNeedsHuman &&
+                    hasPendingHuman &&
                     activeHumanRequest !== null &&
                     (activeHumanRequest.seq > 0
                       ? ev.seq === activeHumanRequest.seq
@@ -918,15 +1039,31 @@ export function Timeline({
 
                   if (isEventActivePending) return null;
 
+                  const isLatestUnansweredAuthLogin =
+                    req.kind === 'auth_login' &&
+                    !isTerminal &&
+                    latestUnansweredHumanReqSeq === ev.seq &&
+                    Boolean(req.authUrl);
+
                   return (
                     <div
                       key={item.key}
-                      className="rounded-xl border border-line-subtle bg-surface/60 px-3.5 py-2.5 text-[12.5px] text-ink-secondary"
+                      className={`rounded-xl border px-3.5 py-2.5 text-[12.5px] text-ink-secondary ${
+                        isLatestUnansweredAuthLogin
+                          ? 'border-status-attention/35 bg-surface'
+                          : 'border-line-subtle bg-surface/60'
+                      }`}
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="inline-flex items-center gap-1.5 font-medium text-ink-secondary">
                           {req.kind === 'auth_login' ? (
-                            <KeyRound className="h-3.5 w-3.5 text-ink-muted" />
+                            <KeyRound
+                              className={`h-3.5 w-3.5 ${
+                                isLatestUnansweredAuthLogin
+                                  ? 'text-status-attention'
+                                  : 'text-ink-muted'
+                              }`}
+                            />
                           ) : (
                             <AlertTriangle className="h-3.5 w-3.5 text-ink-muted" />
                           )}
@@ -936,10 +1073,40 @@ export function Timeline({
                           {formatClock(ev.created_at)}
                         </span>
                       </div>
-                      {req.question && req.kind !== 'auth_login' && (
-                        <p className="mt-1 whitespace-pre-wrap break-words text-[12.5px] leading-relaxed text-ink-secondary">
-                          <TextWithHttpsLinks text={req.question} />
-                        </p>
+                      {req.kind === 'auth_login' ? (
+                        <div className="mt-1.5 space-y-2">
+                          <p className="whitespace-pre-wrap break-words text-[12px] leading-relaxed text-ink-secondary">
+                            {isLatestUnansweredAuthLogin
+                              ? req.question ||
+                                'Sign in to authenticate the CLI, then paste the authorization code or callback URL below.'
+                              : req.question || 'OAuth sign-in was requested for this run.'}
+                          </p>
+                          {isLatestUnansweredAuthLogin && req.authUrl && (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <a
+                                href={req.authUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-line bg-canvas px-2.5 text-[12px] font-medium text-ink transition-colors hover:bg-elevated"
+                              >
+                                <span>Open sign-in link ↗</span>
+                              </a>
+                              <CopyButton
+                                value={req.authUrl}
+                                label="Copy link"
+                                copiedLabel="Copied"
+                                variant="ghost"
+                                size="xs"
+                              />
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        req.question && (
+                          <p className="mt-1 whitespace-pre-wrap break-words text-[12.5px] leading-relaxed text-ink-secondary">
+                            <TextWithHttpsLinks text={req.question} />
+                          </p>
+                        )
                       )}
                     </div>
                   );
@@ -1114,9 +1281,23 @@ export function Timeline({
             {events.length === 0 && !isTerminal && (
               <div className="flex items-center gap-2.5 py-2 text-[12.5px] text-ink-secondary">
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-ink-muted" />
-                <span>Starting autonomous run…</span>
+                <span>
+                  {run.state === 'running'
+                    ? `${activeAgent.label} is working…`
+                    : `Starting ${activeAgent.label}…`}
+                </span>
               </div>
             )}
+
+            {events.length > 0 &&
+              run.state === 'running' &&
+              !hasPendingHuman &&
+              timelineItems[timelineItems.length - 1]?.kind !== 'activity' && (
+                <div className="flex items-center gap-2 py-1 text-[12px] text-ink-secondary">
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-ink-muted" />
+                  <span className="font-medium">{activeAgent.label} is working…</span>
+                </div>
+              )}
           </div>
         </div>
 
@@ -1132,7 +1313,7 @@ export function Timeline({
         )}
       </div>
 
-      {isNeedsHuman &&
+      {hasPendingHuman &&
         activeHumanRequest &&
         (activeHumanRequest.kind === 'auth_login' && activeHumanRequest.authUrl ? (
           <AuthLoginCard
@@ -1197,7 +1378,7 @@ export function Timeline({
 
           <div
             className={`overflow-hidden rounded-xl border bg-surface transition-colors focus-within:border-accent ${
-              isNeedsHuman ? 'border-status-attention/50' : 'border-line'
+              hasPendingHuman ? 'border-status-attention/50' : 'border-line'
             }`}
           >
             <textarea
@@ -1222,9 +1403,9 @@ export function Timeline({
                     ? 'Environment hibernated — send a message to wake and continue…'
                     : isActiveAuthLogin
                       ? 'Paste authorization code or callback URL…'
-                      : isNeedsHuman
-                        ? 'Reply to the agent…'
-                        : 'Message the agent…'
+                      : hasPendingHuman
+                        ? `Reply to ${activeAgent.label}…`
+                        : `Message ${activeAgent.label}…`
               }
               className={`block w-full resize-none bg-transparent px-3.5 pt-2.5 pb-1 text-[13.5px] leading-relaxed text-ink placeholder:text-ink-muted focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 ${
                 isActiveAuthLogin ? 'font-mono text-[12.5px]' : ''
@@ -1252,7 +1433,7 @@ export function Timeline({
                   )
                 }
               >
-                {isActiveAuthLogin ? 'Complete sign-in' : isNeedsHuman ? 'Reply' : 'Send'}
+                {isActiveAuthLogin ? 'Complete sign-in' : hasPendingHuman ? 'Reply' : 'Send'}
               </Button>
             </div>
           </div>

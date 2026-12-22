@@ -832,6 +832,9 @@ func (w *workspaceWorker) handleMessageFrame(creds *BrowserWorkspaceCreds, raw [
 		log.Printf("[brain-slack] upsert incoming message failed (%s/%s): %v", w.profile, channelID, uErr)
 		return
 	}
+	if uRes == nil || uRes.Thread == nil {
+		return
+	}
 
 	w.manager.notifyThreadUpsert(uRes.Thread, uRes.Messages, uRes.RemovedThreadIDs, "ws")
 	w.scheduleHydration(uRes.Thread.ID)

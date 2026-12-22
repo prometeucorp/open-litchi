@@ -66,19 +66,22 @@ func TestEnsureBootstrappedAndIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListFlows: %v", err)
 	}
-	if len(flows) != 2 {
-		t.Fatalf("expected 2 starter flows, got %d", len(flows))
+	if len(flows) != 3 {
+		t.Fatalf("expected 3 starter flows, got %d", len(flows))
 	}
 	if flows[0].ID != "10-incidents" || flows[0].Priority != 10 || !flows[0].Enabled || flows[0].RawYAML == "" {
 		t.Fatalf("unexpected first flow: %+v", flows[0])
 	}
-	if flows[1].ID != "90-default-triage" || flows[1].Priority != 90 || !flows[1].Enabled || flows[1].RawYAML == "" {
+	if flows[1].ID != "35-github-prs" || flows[1].Priority != 35 || !flows[1].Enabled || flows[1].RawYAML == "" || flows[1].Name != "GitHub PR Reviews & CI Auto-Resolver" {
 		t.Fatalf("unexpected second flow: %+v", flows[1])
+	}
+	if flows[2].ID != "90-default-triage" || flows[2].Priority != 90 || !flows[2].Enabled || flows[2].RawYAML == "" {
+		t.Fatalf("unexpected third flow: %+v", flows[2])
 	}
 
 	seenNodeTypes := make(map[string]bool)
 	var classifierNode workspace.NodeSpec
-	for _, n := range flows[1].Nodes {
+	for _, n := range flows[2].Nodes {
 		seenNodeTypes[n.Type] = true
 		if n.Type == workspace.NodeTypeClassifier {
 			classifierNode = n
@@ -306,19 +309,20 @@ edges:
 	}
 
 	// Verify ListFlows sorts by Priority ASC, ID ASC:
-	// priority 10: "10-incidents" then "vip-dms", then priority 90: "90-default-triage".
+	// priority 10: "10-incidents" then "vip-dms", priority 35: "35-github-prs", then priority 90: "90-default-triage".
 	flows, err := mgr.ListFlows()
 	if err != nil {
 		t.Fatalf("ListFlows: %v", err)
 	}
-	if len(flows) != 3 {
-		t.Fatalf("expected 3 flows, got %d", len(flows))
+	if len(flows) != 4 {
+		t.Fatalf("expected 4 flows, got %d", len(flows))
 	}
-	if flows[0].ID != "10-incidents" || flows[1].ID != "vip-dms" || flows[2].ID != "90-default-triage" {
-		t.Fatalf("unexpected flow sort order: [%s(%d), %s(%d), %s(%d)]",
+	if flows[0].ID != "10-incidents" || flows[1].ID != "vip-dms" || flows[2].ID != "35-github-prs" || flows[3].ID != "90-default-triage" {
+		t.Fatalf("unexpected flow sort order: [%s(%d), %s(%d), %s(%d), %s(%d)]",
 			flows[0].ID, flows[0].Priority,
 			flows[1].ID, flows[1].Priority,
 			flows[2].ID, flows[2].Priority,
+			flows[3].ID, flows[3].Priority,
 		)
 	}
 
@@ -535,5 +539,57 @@ func TestPrivatePermissionsAndPreservation(t *testing.T) {
 	}
 	if got := stStrict.Mode().Perm(); got != 0o400 {
 		t.Fatalf("learned_memory.md mode after strict rewrite = %04o, want 0400", got)
+	}
+}
+
+func TestEnsureStarterFlowInstallsMissingAndPreservesCustomized(t *testing.T) {
+	mgr := workspace.NewManager(t.TempDir())
+	if err := mgr.EnsureBootstrapped(); err != nil {
+		t.Fatalf("EnsureBootstrapped: %v", err)
+	}
+
+	// Simulate an upgraded existing Brain workspace where 35-github-prs.yaml wasn't present yet.
+	if err := mgr.DeleteFlow("35-github-prs"); err != nil {
+		t.Fatalf("DeleteFlow 35-github-prs: %v", err)
+	}
+	if _, err := mgr.GetFlow("35-github-prs"); !errors.Is(err, workspace.ErrNotFound) {
+		t.Fatalf("expected 35-github-prs deleted, got %v", err)
+	}
+
+	// EnsureStarterFlow restores 35-github-prs atomically.
+	if err := mgr.EnsureStarterFlow("35-github-prs"); err != nil {
+		t.Fatalf("EnsureStarterFlow(35-github-prs): %v", err)
+	}
+	restored, err := mgr.GetFlow("35-github-prs")
+	if err != nil {
+		t.Fatalf("GetFlow 35-github-prs after EnsureStarterFlow: %v", err)
+	}
+	if restored.Name != "GitHub PR Reviews & CI Auto-Resolver" || restored.Priority != 35 || !restored.Enabled {
+		t.Fatalf("unexpected restored 35-github-prs flow: %+v", restored)
+	}
+
+	// Customize 35-github-prs and confirm EnsureStarterFlow is idempotent and does NOT overwrite user edits.
+	restored.Name = "Customized GitHub PR Flow"
+	restored.Priority = 25
+	if _, err := mgr.PutFlow(*restored); err != nil {
+		t.Fatalf("PutFlow customized 35-github-prs: %v", err)
+	}
+	if err := mgr.EnsureStarterFlow("35-github-prs"); err != nil {
+		t.Fatalf("second EnsureStarterFlow(35-github-prs): %v", err)
+	}
+	afterIdempotent, err := mgr.GetFlow("35-github-prs")
+	if err != nil {
+		t.Fatalf("GetFlow after second EnsureStarterFlow: %v", err)
+	}
+	if afterIdempotent.Name != "Customized GitHub PR Flow" || afterIdempotent.Priority != 25 {
+		t.Fatalf("EnsureStarterFlow overwrote customized flow: %+v", afterIdempotent)
+	}
+
+	// Unknown starter flow ID returns ErrNotFound; invalid ID returns ErrInvalidName.
+	if err := mgr.EnsureStarterFlow("nonexistent-starter"); !errors.Is(err, workspace.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for unknown starter flow, got %v", err)
+	}
+	if err := mgr.EnsureStarterFlow("../bad"); !errors.Is(err, workspace.ErrInvalidName) {
+		t.Fatalf("expected ErrInvalidName for invalid flow ID, got %v", err)
 	}
 }

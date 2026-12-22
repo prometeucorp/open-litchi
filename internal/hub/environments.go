@@ -104,6 +104,8 @@ type CreateEnvironmentRequest struct {
 	ExternalID            string                  `json:"external_id"`
 	Repos                 []store.EnvironmentRepo `json:"repos"`
 	BranchOverrides       map[string]string       `json:"branch_overrides"`
+	RefOverrides          map[string]string       `json:"ref_overrides,omitempty"`
+	HeadRepoURLOverrides  map[string]string       `json:"head_repo_url_overrides,omitempty"`
 	RuntimeType           string                  `json:"runtime_type"`
 	VCPU                  int                     `json:"vcpu"`
 	MemoryMB              int                     `json:"memory_mb"`
@@ -989,8 +991,8 @@ func (h *Hub) CreateEnvironment(ctx context.Context, req CreateEnvironmentReques
 		return nil, false, &envOpError{status: http.StatusBadRequest, body: APIErrorBody{Error: fmt.Sprintf("invalid blueprint_yaml: %v", err)}}
 	}
 
-	// Resolve repositories + apply branch_overrides (supporting exact name and "*"/"")
-	envRepos := resolveEnvironmentRepos(req.Repos, proj, bp, req.BranchOverrides)
+	// Resolve repositories + apply branch_overrides / ref_overrides / head_repo_url_overrides (supporting exact name and "*"/"")
+	envRepos := resolveEnvironmentRepos(req.Repos, proj, bp, req.BranchOverrides, req.RefOverrides, req.HeadRepoURLOverrides)
 
 	runtimeType := strings.ToLower(strings.TrimSpace(req.RuntimeType))
 	if runtimeType == "" {
@@ -1208,10 +1210,11 @@ func (h *Hub) CreateEnvironment(ctx context.Context, req CreateEnvironmentReques
 	for k, v := range prep.ExtraEnv {
 		runtimeEnv[k] = v
 	}
+	h.injectEnvironmentGitIdentity(ctx, projectID, runtimeEnv, &prep.RuntimeFiles, req.EphemeralRuntimeFiles)
 
 	gitToken := h.vault.LookupGitToken(ctx, projectID)
 	protoRepos := toProtocolRepos(envRepos)
-	primaryURL, primaryBranch := primaryRepoSummary(envRepos)
+	primaryURL, primaryDefaultBranch, primaryBranch := primaryRepoSummary(envRepos)
 	protectBranches := collectProtectBranches(envRepos)
 
 	createParams := protocol.EnvCreateParams{
@@ -1221,7 +1224,7 @@ func (h *Hub) CreateEnvironment(ctx context.Context, req CreateEnvironmentReques
 		Slug:                  storedEnv.Slug,
 		Repos:                 protoRepos,
 		RepoURL:               primaryURL,
-		DefaultBranch:         primaryBranch,
+		DefaultBranch:         primaryDefaultBranch,
 		BranchName:            primaryBranch,
 		RuntimeType:           runtimeType,
 		Region:                decision.Region,
@@ -1607,6 +1610,7 @@ func (h *Hub) ResumeEnvironment(ctx context.Context, idOrSlug string, req Resume
 	for k, v := range prep.ExtraEnv {
 		runtimeEnv[k] = v
 	}
+	h.injectEnvironmentGitIdentity(ctx, env.ProjectID, runtimeEnv, &prep.RuntimeFiles, req.EphemeralRuntimeFiles)
 
 	blueprintYAML := env.BlueprintYAML
 	if strings.TrimSpace(blueprintYAML) == "" && proj != nil {
@@ -1994,6 +1998,8 @@ func resolveEnvironmentRepos(
 	proj *store.Project,
 	bp blueprint.Blueprint,
 	branchOverrides map[string]string,
+	refOverrides map[string]string,
+	headRepoURLOverrides map[string]string,
 ) []store.EnvironmentRepo {
 	var out []store.EnvironmentRepo
 
@@ -2060,14 +2066,20 @@ func resolveEnvironmentRepos(
 	if wildcardBranch == "" {
 		wildcardBranch = strings.TrimSpace(branchOverrides[""])
 	}
+	wildcardRef := strings.TrimSpace(refOverrides["*"])
+	if wildcardRef == "" {
+		wildcardRef = strings.TrimSpace(refOverrides[""])
+	}
+	wildcardHeadRepoURL := strings.TrimSpace(headRepoURLOverrides["*"])
+	if wildcardHeadRepoURL == "" {
+		wildcardHeadRepoURL = strings.TrimSpace(headRepoURLOverrides[""])
+	}
 
 	for i := range out {
 		if out[i].Name == "" {
 			out[i].Name = inferRepoNameFromURL(out[i].URL, i)
 		}
-		if out[i].DefaultBranch == "" {
-			out[i].DefaultBranch = out[i].Branch
-		}
+		out[i].DefaultBranch = strings.TrimSpace(out[i].DefaultBranch)
 		if out[i].DefaultBranch == "" {
 			out[i].DefaultBranch = "main"
 		}
@@ -2079,17 +2091,61 @@ func resolveEnvironmentRepos(
 			}
 		}
 
-		// Apply branch_overrides: exact repo name wins, else "*" / "" on primary or single repo.
-		if ov := strings.TrimSpace(branchOverrides[out[i].Name]); ov != "" {
+		// Apply branch_overrides: exact repo name wins, then inferred URL basename or
+		// project slug (so single-repo projects whose synthesized name is "workspace"
+		// also match `{"capim-backend": "feat/pr"}`), else "*" / "" on primary or single repo.
+		if ov := lookupRepoBranchOverride(out[i], i, proj, len(out), branchOverrides, wildcardBranch); ov != "" {
 			out[i].Branch = ov
-		} else if wildcardBranch != "" && (out[i].Primary || len(out) == 1) {
-			out[i].Branch = wildcardBranch
 		} else if strings.TrimSpace(out[i].Branch) == "" {
 			out[i].Branch = out[i].DefaultBranch
+		}
+
+		if ov := lookupRepoBranchOverride(out[i], i, proj, len(out), refOverrides, wildcardRef); ov != "" {
+			out[i].Ref = ov
+		} else {
+			out[i].Ref = strings.TrimSpace(out[i].Ref)
+		}
+
+		if ov := lookupRepoBranchOverride(out[i], i, proj, len(out), headRepoURLOverrides, wildcardHeadRepoURL); ov != "" {
+			out[i].HeadRepoURL = ov
+		} else {
+			out[i].HeadRepoURL = strings.TrimSpace(out[i].HeadRepoURL)
 		}
 	}
 
 	return out
+}
+
+func lookupRepoBranchOverride(
+	repo store.EnvironmentRepo,
+	idx int,
+	proj *store.Project,
+	totalRepos int,
+	branchOverrides map[string]string,
+	wildcardBranch string,
+) string {
+	if len(branchOverrides) == 0 {
+		return ""
+	}
+	if ov := strings.TrimSpace(branchOverrides[repo.Name]); ov != "" {
+		return ov
+	}
+	if inferred := inferRepoNameFromURL(repo.URL, idx); inferred != "" {
+		if ov := strings.TrimSpace(branchOverrides[inferred]); ov != "" {
+			return ov
+		}
+	}
+	if proj != nil && (repo.Primary || totalRepos == 1) {
+		if slug := strings.TrimSpace(proj.Slug); slug != "" {
+			if ov := strings.TrimSpace(branchOverrides[slug]); ov != "" {
+				return ov
+			}
+		}
+	}
+	if wildcardBranch != "" && (repo.Primary || totalRepos == 1) {
+		return wildcardBranch
+	}
+	return ""
 }
 
 func toProtocolRepos(repos []store.EnvironmentRepo) []protocol.RepoSpec {
@@ -2101,6 +2157,7 @@ func toProtocolRepos(repos []store.EnvironmentRepo) []protocol.RepoSpec {
 		out = append(out, protocol.RepoSpec{
 			Name:            r.Name,
 			URL:             r.URL,
+			HeadRepoURL:     r.HeadRepoURL,
 			Branch:          r.Branch,
 			DefaultBranch:   r.DefaultBranch,
 			Ref:             r.Ref,
@@ -2113,9 +2170,9 @@ func toProtocolRepos(repos []store.EnvironmentRepo) []protocol.RepoSpec {
 	return out
 }
 
-func primaryRepoSummary(repos []store.EnvironmentRepo) (repoURL, branch string) {
+func primaryRepoSummary(repos []store.EnvironmentRepo) (repoURL, defaultBranch, branch string) {
 	if len(repos) == 0 {
-		return "", ""
+		return "", "", ""
 	}
 	primary := repos[0]
 	for _, r := range repos {
@@ -2124,11 +2181,15 @@ func primaryRepoSummary(repos []store.EnvironmentRepo) (repoURL, branch string) 
 			break
 		}
 	}
-	branch = primary.Branch
-	if branch == "" {
-		branch = primary.DefaultBranch
+	defaultBranch = strings.TrimSpace(primary.DefaultBranch)
+	if defaultBranch == "" {
+		defaultBranch = "main"
 	}
-	return primary.URL, branch
+	branch = strings.TrimSpace(primary.Branch)
+	if branch == "" {
+		branch = defaultBranch
+	}
+	return primary.URL, defaultBranch, branch
 }
 
 func collectProtectBranches(repos []store.EnvironmentRepo) []string {
@@ -2212,21 +2273,38 @@ func collectRedactionTokens(gitToken string, env map[string]string, runtimeFiles
 	if gitToken != "" {
 		tokens = append(tokens, gitToken)
 	}
-	for _, v := range env {
+	for k, v := range env {
+		if IsGitIdentityEnvKey(k) {
+			continue
+		}
 		if len(v) >= 8 {
 			tokens = append(tokens, v)
 		}
 	}
-	for _, f := range runtimeFiles {
-		if len(f.Content) >= 8 {
-			tokens = append(tokens, f.Content)
+	appendRuntimeFileRedactionTokens := func(files []protocol.RuntimeFile) {
+		for _, f := range files {
+			relPath := strings.TrimPrefix(strings.TrimSpace(f.Path), "./")
+			if relPath == RuntimeGitConfigRelPath || relPath == RuntimeGitSigningPubKeyRelPath {
+				continue
+			}
+			if len(f.Content) >= 8 {
+				tokens = append(tokens, f.Content)
+				if trimmed := strings.TrimSpace(f.Content); len(trimmed) >= 8 && trimmed != f.Content {
+					tokens = append(tokens, trimmed)
+				}
+			}
+			if relPath == RuntimeGitSigningKeyRelPath {
+				for _, line := range strings.Split(f.Content, "\n") {
+					line = strings.TrimSpace(line)
+					if len(line) >= 16 && !strings.HasPrefix(line, "-----") {
+						tokens = append(tokens, line)
+					}
+				}
+			}
 		}
 	}
-	for _, f := range ephemeral {
-		if len(f.Content) >= 8 {
-			tokens = append(tokens, f.Content)
-		}
-	}
+	appendRuntimeFileRedactionTokens(runtimeFiles)
+	appendRuntimeFileRedactionTokens(ephemeral)
 	return tokens
 }
 

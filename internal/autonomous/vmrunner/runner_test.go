@@ -994,3 +994,305 @@ func TestStaleRunStopAndStoppedRunStartDoNotKillNewRunAdapter(t *testing.T) {
 		t.Fatalf("expected run_new adapter stopped once on matching RunID stop, got %d", stoppedAfterNew)
 	}
 }
+
+func TestSendMessageWithNonAgyAdapterCancelsStrayAgyLoginAndOverridesDefaultCLI(t *testing.T) {
+	binDir := t.TempDir()
+	fakeClaude := filepath.Join(binDir, "fake-claude")
+	script := "#!/bin/sh\nIFS= read -r _line || true\nprintf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\"}\\n'\n"
+	if err := os.WriteFile(fakeClaude, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake claude: %v", err)
+	}
+
+	sockPath := shortTestSock(t)
+	_, r, cancel, runDone := startTestDaemonWithRunner(t,
+		vmagent.Config{
+			SockPath:  sockPath,
+			Workspace: t.TempDir(),
+			RunDir:    t.TempDir(),
+			HomeDir:   t.TempDir(),
+		},
+		Config{
+			InternalAddr:    "127.0.0.1:0",
+			LLMProxyAddr:    "127.0.0.1:0",
+			ClaudeBin:       fakeClaude,
+			DisplayStartBin: filepath.Join(binDir, "no-display"),
+		},
+	)
+	defer stopTestDaemon(t, cancel, runDone)
+
+	up := newUpstreamMock()
+	sess, rpc := dialDaemonYamux(t, sockPath, up)
+	defer sess.Close()
+	defer rpc.Close()
+
+	ctx := context.Background()
+	if err := rpc.Call(ctx, protocol.RPCVMSetup, protocol.VMSetupParams{
+		EnvID:         "env-post-resume",
+		BlueprintYAML: "version: 1\nagent:\n  default_cli: antigravity\n  browser: false\n",
+	}, nil); err != nil {
+		t.Fatalf("vm.setup: %v", err)
+	}
+
+	// Simulate uninitialized post-resume Runner state where a stray agy login was active.
+	loginCanceled := false
+	doneCh := make(chan struct{})
+	authReplyCh := make(chan string, 1)
+	r.mu.Lock()
+	r.cliAdapter = ""
+	r.adapter = nil
+	r.agyLoginActive = true
+	r.agyLoginDone = doneCh
+	r.agyLoginCancel = func() {
+		loginCanceled = true
+		close(doneCh)
+	}
+	r.pendingHuman["agy-auth-stray"] = authReplyCh
+	r.lastHumanReqID = "agy-auth-stray"
+	r.mu.Unlock()
+
+	if err := rpc.Call(ctx, aprotocol.RPCVMAgentSendMessage, aprotocol.RunMessageParams{
+		RunID:      "run-claude-1",
+		EnvID:      "env-post-resume",
+		CLIAdapter: "claude-code",
+		Message:    "Continue with claude-code",
+	}, nil); err != nil {
+		t.Fatalf("vm.agent.send_message with cli_adapter=claude-code failed: %v", err)
+	}
+	if !loginCanceled {
+		t.Fatalf("expected stray agy login to be canceled when cli_adapter=claude-code")
+	}
+	up.waitState(t, aprotocol.RunStateReadyForReview, 5*time.Second)
+
+	r.mu.Lock()
+	gotAdapter := r.cliAdapter
+	stillLogin := r.agyLoginActive
+	r.mu.Unlock()
+	if gotAdapter != "claude-code" || stillLogin {
+		t.Fatalf("expected cliAdapter=claude-code and agyLoginActive=false, got cliAdapter=%q agyLoginActive=%v", gotAdapter, stillLogin)
+	}
+}
+
+func TestRunnerPreservesCallerGitIdentityAcrossAgentRuns(t *testing.T) {
+	// Ensure host test runner git env vars do not pollute child adapter assertions.
+	t.Setenv("GIT_AUTHOR_NAME", "")
+	t.Setenv("GIT_AUTHOR_EMAIL", "")
+	t.Setenv("GIT_COMMITTER_NAME", "")
+	t.Setenv("GIT_COMMITTER_EMAIL", "")
+	t.Setenv("GIT_CONFIG_GLOBAL", "")
+
+	tmp := t.TempDir()
+	envDumpPath := filepath.Join(tmp, "captured-git-env.json")
+	fakeClaude := filepath.Join(tmp, "fake-claude-git-env.sh")
+	script := `#!/bin/sh
+set -eu
+IFS= read -r _turn || true
+cat > "` + envDumpPath + `" <<EOF
+{
+  "GIT_CONFIG_GLOBAL": "${GIT_CONFIG_GLOBAL-<UNSET>}",
+  "GIT_AUTHOR_NAME": "${GIT_AUTHOR_NAME-<UNSET>}",
+  "GIT_AUTHOR_EMAIL": "${GIT_AUTHOR_EMAIL-<UNSET>}",
+  "GIT_COMMITTER_NAME": "${GIT_COMMITTER_NAME-<UNSET>}",
+  "GIT_COMMITTER_EMAIL": "${GIT_COMMITTER_EMAIL-<UNSET>}",
+  "APP_RUN_VAR": "${APP_RUN_VAR-<UNSET>}"
+}
+EOF
+printf '{"type":"result","subtype":"success","is_error":false,"result":"done"}\n'
+`
+	if err := os.WriteFile(fakeClaude, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake claude: %v", err)
+	}
+
+	readCapturedEnv := func(t *testing.T) map[string]string {
+		t.Helper()
+		raw, err := os.ReadFile(envDumpPath)
+		if err != nil {
+			t.Fatalf("read captured env: %v", err)
+		}
+		var out map[string]string
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("decode captured env: %v\nraw:\n%s", err, string(raw))
+		}
+		return out
+	}
+
+	ctx := context.Background()
+
+	t.Run("caller full and partial git identity survives Hub fallback RunStartParams.Env", func(t *testing.T) {
+		sockPath := shortTestSock(t)
+		_, _, cancel, runDone := startTestDaemonWithRunner(t,
+			vmagent.Config{
+				SockPath:  sockPath,
+				Workspace: filepath.Join(tmp, "ws-caller"),
+				RunDir:    filepath.Join(tmp, "run-caller"),
+				HomeDir:   filepath.Join(tmp, "home-caller"),
+			},
+			Config{
+				InternalAddr:    "127.0.0.1:0",
+				LLMProxyAddr:    "127.0.0.1:0",
+				ClaudeBin:       fakeClaude,
+				DisplayStartBin: filepath.Join(tmp, "no-display"),
+			},
+		)
+		defer stopTestDaemon(t, cancel, runDone)
+
+		up := newUpstreamMock()
+		sess, rpc := dialDaemonYamux(t, sockPath, up)
+		defer sess.Close()
+		defer rpc.Close()
+
+		// 1. VM created via CLI --sync-git-identity with partial gitconfig (name set, email intentionally omitted so GIT_CONFIG_GLOBAL resolves it).
+		if err := rpc.Call(ctx, protocol.RPCVMSetup, protocol.VMSetupParams{
+			EnvID:         "env-cli-caller",
+			BlueprintYAML: "version: 1\nagent:\n  browser: false\n",
+			Env: map[string]string{
+				EnvCallerGitIdentityMarker: "1",
+				"GIT_CONFIG_GLOBAL":        "/run/litchi/runtime/git/gitconfig",
+				"GIT_AUTHOR_NAME":          "Alice CLI Caller",
+				"GIT_COMMITTER_NAME":       "Alice CLI Caller",
+			},
+		}, nil); err != nil {
+			t.Fatalf("vm.setup: %v", err)
+		}
+
+		// Start Run 1 with Hub's fallback GIT_AUTHOR_* / GIT_COMMITTER_* in VMAgentStartParams.Env.
+		if err := rpc.Call(ctx, aprotocol.RPCVMAgentStart, aprotocol.VMAgentStartParams{
+			RunID:      "run-hub-fallback-1",
+			EnvID:      "env-cli-caller",
+			CLIAdapter: "claude-code",
+			Prompt:     "Inspect git identity",
+			Env: map[string]string{
+				"GIT_AUTHOR_NAME":     "Hub Fallback Bot",
+				"GIT_AUTHOR_EMAIL":    "hub-fallback@open-litchi.local",
+				"GIT_COMMITTER_NAME":  "Hub Fallback Bot",
+				"GIT_COMMITTER_EMAIL": "hub-fallback@open-litchi.local",
+				"GIT_CONFIG_GLOBAL":   "/tmp/should-not-override-caller-gitconfig",
+				"APP_RUN_VAR":         "run-1-secret",
+			},
+		}, nil); err != nil {
+			t.Fatalf("vm.agent.start run 1: %v", err)
+		}
+		up.waitState(t, aprotocol.RunStateReadyForReview, 5*time.Second)
+
+		got1 := readCapturedEnv(t)
+		if got1["GIT_AUTHOR_NAME"] != "Alice CLI Caller" || got1["GIT_COMMITTER_NAME"] != "Alice CLI Caller" {
+			t.Fatalf("expected caller GIT_AUTHOR_NAME/GIT_COMMITTER_NAME preserved, got %+v", got1)
+		}
+		// Partial caller gitconfig omitted email in daemonEnv; Hub's fallback email MUST NOT clobber it!
+		if got1["GIT_AUTHOR_EMAIL"] != "" || got1["GIT_COMMITTER_EMAIL"] != "" {
+			if got1["GIT_AUTHOR_EMAIL"] != "<UNSET>" || got1["GIT_COMMITTER_EMAIL"] != "<UNSET>" {
+				t.Fatalf("expected caller unset email to remain unset (not overwritten by Hub fallback), got %+v", got1)
+			}
+		}
+		if got1["GIT_CONFIG_GLOBAL"] != "/run/litchi/runtime/git/gitconfig" {
+			t.Fatalf("expected caller GIT_CONFIG_GLOBAL preserved, got %q", got1["GIT_CONFIG_GLOBAL"])
+		}
+		if got1["APP_RUN_VAR"] != "run-1-secret" {
+			t.Fatalf("expected non-git run env var applied, got %q", got1["APP_RUN_VAR"])
+		}
+
+		// 2. Explicit per-run override (LITCHI_RUN_EXPLICIT_GIT_IDENTITY=1) DOES override for Run 2!
+		if err := rpc.Call(ctx, aprotocol.RPCVMAgentStart, aprotocol.VMAgentStartParams{
+			RunID:      "run-explicit-override-2",
+			EnvID:      "env-cli-caller",
+			CLIAdapter: "claude-code",
+			Prompt:     "Run with explicit per-run override",
+			Env: map[string]string{
+				EnvRunExplicitGitIdentityMarker: "1",
+				"GIT_AUTHOR_NAME":               "Explicit Run Bot",
+				"GIT_AUTHOR_EMAIL":              "explicit-run@example.com",
+				"GIT_COMMITTER_NAME":            "Explicit Run Bot",
+				"GIT_COMMITTER_EMAIL":           "explicit-run@example.com",
+				"APP_RUN_VAR":                   "run-2-secret",
+			},
+		}, nil); err != nil {
+			t.Fatalf("vm.agent.start run 2: %v", err)
+		}
+		up.waitState(t, aprotocol.RunStateReadyForReview, 5*time.Second)
+
+		got2 := readCapturedEnv(t)
+		if got2["GIT_AUTHOR_NAME"] != "Explicit Run Bot" || got2["GIT_AUTHOR_EMAIL"] != "explicit-run@example.com" {
+			t.Fatalf("expected explicit run git identity override to take effect, got %+v", got2)
+		}
+
+		// 3. Subsequent Run 3 WITHOUT LITCHI_RUN_EXPLICIT_GIT_IDENTITY reverts cleanly to caller git identity!
+		if err := rpc.Call(ctx, aprotocol.RPCVMAgentStart, aprotocol.VMAgentStartParams{
+			RunID:      "run-hub-fallback-3",
+			EnvID:      "env-cli-caller",
+			CLIAdapter: "claude-code",
+			Prompt:     "Verify Run 2 explicit marker did not leak",
+			Env: map[string]string{
+				"GIT_AUTHOR_NAME":     "Hub Fallback Bot",
+				"GIT_AUTHOR_EMAIL":    "hub-fallback@open-litchi.local",
+				"GIT_COMMITTER_NAME":  "Hub Fallback Bot",
+				"GIT_COMMITTER_EMAIL": "hub-fallback@open-litchi.local",
+				"APP_RUN_VAR":         "run-3-secret",
+			},
+		}, nil); err != nil {
+			t.Fatalf("vm.agent.start run 3: %v", err)
+		}
+		up.waitState(t, aprotocol.RunStateReadyForReview, 5*time.Second)
+
+		got3 := readCapturedEnv(t)
+		if got3["GIT_AUTHOR_NAME"] != "Alice CLI Caller" || got3["GIT_AUTHOR_EMAIL"] == "hub-fallback@open-litchi.local" {
+			t.Fatalf("expected Run 3 to revert to caller identity without Run 2 bleed, got %+v", got3)
+		}
+	})
+
+	t.Run("non-caller Hub environment still accepts updated Hub git identity from RunStartParams.Env", func(t *testing.T) {
+		sockPath := shortTestSock(t)
+		_, _, cancel, runDone := startTestDaemonWithRunner(t,
+			vmagent.Config{
+				SockPath:  sockPath,
+				Workspace: filepath.Join(tmp, "ws-hub"),
+				RunDir:    filepath.Join(tmp, "run-hub"),
+				HomeDir:   filepath.Join(tmp, "home-hub"),
+			},
+			Config{
+				InternalAddr:    "127.0.0.1:0",
+				LLMProxyAddr:    "127.0.0.1:0",
+				ClaudeBin:       fakeClaude,
+				DisplayStartBin: filepath.Join(tmp, "no-display"),
+			},
+		)
+		defer stopTestDaemon(t, cancel, runDone)
+
+		up := newUpstreamMock()
+		sess, rpc := dialDaemonYamux(t, sockPath, up)
+		defer sess.Close()
+		defer rpc.Close()
+
+		if err := rpc.Call(ctx, protocol.RPCVMSetup, protocol.VMSetupParams{
+			EnvID:         "env-hub-owned",
+			BlueprintYAML: "version: 1\nagent:\n  browser: false\n",
+			Env: map[string]string{
+				"GIT_AUTHOR_NAME":     "Old Hub Identity",
+				"GIT_AUTHOR_EMAIL":    "old@open-litchi.local",
+				"GIT_COMMITTER_NAME":  "Old Hub Identity",
+				"GIT_COMMITTER_EMAIL": "old@open-litchi.local",
+			},
+		}, nil); err != nil {
+			t.Fatalf("vm.setup: %v", err)
+		}
+
+		if err := rpc.Call(ctx, aprotocol.RPCVMAgentStart, aprotocol.VMAgentStartParams{
+			RunID:      "run-hub-updated",
+			EnvID:      "env-hub-owned",
+			CLIAdapter: "claude-code",
+			Prompt:     "Verify Hub identity update",
+			Env: map[string]string{
+				"GIT_AUTHOR_NAME":     "Updated Hub Identity",
+				"GIT_AUTHOR_EMAIL":    "updated@open-litchi.local",
+				"GIT_COMMITTER_NAME":  "Updated Hub Identity",
+				"GIT_COMMITTER_EMAIL": "updated@open-litchi.local",
+			},
+		}, nil); err != nil {
+			t.Fatalf("vm.agent.start: %v", err)
+		}
+		up.waitState(t, aprotocol.RunStateReadyForReview, 5*time.Second)
+
+		got := readCapturedEnv(t)
+		if got["GIT_AUTHOR_NAME"] != "Updated Hub Identity" || got["GIT_AUTHOR_EMAIL"] != "updated@open-litchi.local" {
+			t.Fatalf("expected Hub-owned VM without caller marker to accept RunStartParams git identity, got %+v", got)
+		}
+	})
+}

@@ -791,10 +791,40 @@ func TestEnvCreateAndResumeSyncGitIdentity(t *testing.T) {
 		t.Fatalf("env resume failed: stderr=%s", errBuf.String())
 	}
 
+	// 4. Configure unencrypted SSH signing key in homeDir -> env create & resume forward git/signing_key + git/signing_key.pub + signed git/gitconfig!
+	sshDir := filepath.Join(homeDir, ".ssh")
+	kpSign, err := GenerateEd25519Keypair(sshDir, "sign")
+	if err != nil {
+		t.Fatalf("generate signing keypair: %v", err)
+	}
+	signedGitCfg := "[user]\n\tname = Ada Lovelace\n\temail = ada@example.com\n\tsigningkey = " + quoteGitConfigValue(kpSign.PublicKeyPath) + "\n[gpg]\n\tformat = ssh\n[commit]\n\tgpgsign = true\n"
+	if err := os.WriteFile(filepath.Join(homeDir, ".gitconfig"), []byte(signedGitCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rt, _, errBuf = newRT()
+	if code := Run(context.Background(), []string{"env", "create", "--project", "demo", "--json"}, rt); code != 0 {
+		t.Fatalf("signed env create failed: stderr=%s", errBuf.String())
+	}
+	if strings.Contains(errBuf.String(), "PRIVATE KEY") {
+		t.Fatalf("stderr must never leak private key: %s", errBuf.String())
+	}
+
+	// 5. --no-git-identity also disables forwarding.
+	rt, _, errBuf = newRT()
+	if code := Run(context.Background(), []string{"env", "create", "--project", "demo", "--no-git-identity", "--json"}, rt); code != 0 {
+		t.Fatalf("env create --no-git-identity failed: stderr=%s", errBuf.String())
+	}
+
+	rt, _, errBuf = newRT()
+	if code := Run(context.Background(), []string{"env", "resume", "--env", envID, "--json"}, rt); code != 0 {
+		t.Fatalf("signed env resume failed: stderr=%s", errBuf.String())
+	}
+
 	mu.Lock()
 	defer mu.Unlock()
-	if len(createReqs) != 2 {
-		t.Fatalf("expected 2 create requests, got %d", len(createReqs))
+	if len(createReqs) != 4 {
+		t.Fatalf("expected 4 create requests, got %d", len(createReqs))
 	}
 	c1 := createReqs[0]
 	if c1.Env["GIT_CONFIG_GLOBAL"] != vmRuntimeGitConfigPath {
@@ -809,11 +839,32 @@ func TestEnvCreateAndResumeSyncGitIdentity(t *testing.T) {
 		t.Fatalf("create[1] opt-out must not send git identity: env=%+v files=%+v", c2.Env, c2.EphemeralRuntimeFiles)
 	}
 
-	if len(resumeReqs) != 1 {
-		t.Fatalf("expected 1 resume request, got %d", len(resumeReqs))
+	c3 := createReqs[2]
+	if len(c3.EphemeralRuntimeFiles) != 3 ||
+		c3.EphemeralRuntimeFiles[0].Path != runtimeGitSigningKeyRelPath ||
+		c3.EphemeralRuntimeFiles[0].Mode != "0600" ||
+		!strings.HasSuffix(c3.EphemeralRuntimeFiles[0].Content, "\n") ||
+		c3.EphemeralRuntimeFiles[1].Path != runtimeGitSigningPubRelPath ||
+		c3.EphemeralRuntimeFiles[1].Mode != "0600" ||
+		c3.EphemeralRuntimeFiles[2].Path != runtimeGitConfigRelPath ||
+		!strings.Contains(c3.EphemeralRuntimeFiles[2].Content, `signingkey = "/run/litchi/runtime/git/signing_key"`) {
+		t.Fatalf("create[2] missing signed git identity runtime files: %+v", c3.EphemeralRuntimeFiles)
+	}
+
+	c4 := createReqs[3]
+	if len(c4.Env) != 0 || len(c4.EphemeralRuntimeFiles) != 0 {
+		t.Fatalf("create[3] --no-git-identity must not send git identity: env=%+v files=%+v", c4.Env, c4.EphemeralRuntimeFiles)
+	}
+
+	if len(resumeReqs) != 2 {
+		t.Fatalf("expected 2 resume requests, got %d", len(resumeReqs))
 	}
 	r1 := resumeReqs[0]
 	if r1.Env["GIT_CONFIG_GLOBAL"] != vmRuntimeGitConfigPath || len(r1.EphemeralRuntimeFiles) != 1 || r1.EphemeralRuntimeFiles[0].Path != runtimeGitConfigRelPath {
 		t.Fatalf("resume[0] missing forwarded git identity: env=%+v files=%+v", r1.Env, r1.EphemeralRuntimeFiles)
+	}
+	r2 := resumeReqs[1]
+	if r2.Env["GIT_CONFIG_GLOBAL"] != vmRuntimeGitConfigPath || len(r2.EphemeralRuntimeFiles) != 3 || r2.EphemeralRuntimeFiles[0].Path != runtimeGitSigningKeyRelPath {
+		t.Fatalf("resume[1] missing forwarded signed git identity: env=%+v len(files)=%d", r2.Env, len(r2.EphemeralRuntimeFiles))
 	}
 }

@@ -1,6 +1,7 @@
 package circuit
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -145,8 +146,137 @@ func ValidateDAG(flow workspace.FlowSpec) (*DAGPlan, error) {
 	}, nil
 }
 
+func effectiveThreadSource(thread brainstore.IncomingThread) string {
+	src := strings.ToLower(strings.TrimSpace(thread.Source))
+	if src == "" {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(thread.ChannelKind)), "github_") {
+			return brainstore.ThreadSourceGitHub
+		}
+		return brainstore.ThreadSourceSlack
+	}
+	return src
+}
+
+func normalizeRepoFilterToken(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "#")
+	if strings.HasPrefix(s, "git@") {
+		if idx := strings.Index(s, ":"); idx >= 0 {
+			s = s[idx+1:]
+		}
+	} else if strings.HasPrefix(strings.ToLower(s), "https://") || strings.HasPrefix(strings.ToLower(s), "http://") {
+		if idx := strings.Index(s, "://"); idx >= 0 {
+			rest := s[idx+3:]
+			if slash := strings.Index(rest, "/"); slash >= 0 {
+				s = rest[slash+1:]
+			}
+		}
+	}
+	s = strings.Trim(s, "/")
+	s = strings.TrimSuffix(s, ".git")
+	return s
+}
+
+func threadMatchesRepoFilter(thread brainstore.IncomingThread, rawFilter string) bool {
+	filter := normalizeRepoFilterToken(rawFilter)
+	if filter == "" {
+		return false
+	}
+	candidates := make([]string, 0, 2)
+	if thread.GitHub != nil && strings.TrimSpace(thread.GitHub.RepoFullName) != "" {
+		candidates = append(candidates, normalizeRepoFilterToken(thread.GitHub.RepoFullName))
+	}
+	if strings.TrimSpace(thread.ChannelID) != "" {
+		candidates = append(candidates, normalizeRepoFilterToken(thread.ChannelID))
+	}
+	for _, cand := range candidates {
+		if cand == "" {
+			continue
+		}
+		if strings.EqualFold(filter, cand) {
+			return true
+		}
+		if idx := strings.LastIndex(cand, "/"); idx >= 0 {
+			owner := cand[:idx]
+			shortRepo := cand[idx+1:]
+			if shortRepo != "" && strings.EqualFold(filter, shortRepo) {
+				return true
+			}
+			if strings.HasSuffix(filter, "/*") && strings.EqualFold(strings.TrimSuffix(filter, "/*"), owner) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func deriveActiveGitHubEvents(thread brainstore.IncomingThread, messages []brainstore.ThreadMessage) map[string]bool {
+	active := make(map[string]bool, 9)
+	var lastMsg brainstore.ThreadMessage
+	for i := len(messages) - 1; i >= 0; i-- {
+		if !messages[i].IsSelf {
+			lastMsg = messages[i]
+			break
+		}
+	}
+	lastSrc := strings.ToLower(strings.TrimSpace(lastMsg.Source))
+	gh := thread.GitHub
+
+	if lastSrc == "gh_ci_failure" || (gh != nil && strings.EqualFold(strings.TrimSpace(gh.CIStatus), "failure")) {
+		active["ci_failure"] = true
+	}
+	if lastSrc == "gh_ci_success" {
+		active["ci_success"] = true
+	}
+	if lastSrc == "gh_review_changes_requested" || (gh != nil && strings.EqualFold(strings.TrimSpace(gh.ReviewDecision), "CHANGES_REQUESTED")) {
+		active["changes_requested"] = true
+	}
+	if lastSrc == "gh_review_approved" || (gh != nil && strings.EqualFold(strings.TrimSpace(gh.ReviewDecision), "APPROVED")) {
+		active["approved"] = true
+	}
+	if lastSrc == "gh_review_comment" {
+		active["review_comment"] = true
+	}
+	if lastSrc == "gh_issue_comment" || lastSrc == "gh_review_comment" || lastSrc == "gh_review_commented" {
+		active["pr_comment"] = true
+	}
+	if gh != nil && strings.EqualFold(strings.TrimSpace(gh.Reason), "review_requested") {
+		active["review_requested"] = true
+	}
+	if thread.MentionsSelf || strings.EqualFold(strings.TrimSpace(thread.CaptureReason), "mention") {
+		active["mention"] = true
+	}
+	if strings.EqualFold(strings.TrimSpace(thread.ChannelKind), brainstore.ChannelKindGitHubBranch) || lastSrc == "gh_branch_push" {
+		active["branch_push"] = true
+	}
+	return active
+}
+
 // EvaluateTriggerNode checks whether a trigger node config matches thread & messages.
 func EvaluateTriggerNode(config map[string]any, thread brainstore.IncomingThread, messages []brainstore.ThreadMessage) (bool, string) {
+	threadSource := effectiveThreadSource(thread)
+	isGitHub := threadSource == brainstore.ThreadSourceGitHub ||
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(thread.ChannelKind)), "github_") ||
+		thread.GitHub != nil
+
+	sources := cfgStringSlice(config, "sources")
+	if len(sources) > 0 && !containsWildcard(sources) {
+		matchedSource := false
+		for _, s := range sources {
+			s = strings.TrimSpace(s)
+			if s == "" {
+				continue
+			}
+			if strings.EqualFold(s, threadSource) {
+				matchedSource = true
+				break
+			}
+		}
+		if !matchedSource {
+			return false, fmt.Sprintf("source %q not in trigger sources", threadSource)
+		}
+	}
+
 	workspaces := cfgStringSlice(config, "workspaces")
 	if len(workspaces) > 0 && !containsWildcard(workspaces) {
 		matchedWS := false
@@ -178,13 +308,32 @@ func EvaluateTriggerNode(config map[string]any, thread brainstore.IncomingThread
 			}
 			if ck == tk ||
 				(ck == "dm" && (tk == "im" || tk == "dm")) ||
-				(ck == "channel" && (tk == "public_channel" || tk == "private_channel" || tk == "channel")) {
+				(ck == "channel" && (tk == "public_channel" || tk == "private_channel" || tk == "channel")) ||
+				(ck == "github" && (strings.HasPrefix(tk, "github_") || tk == "github")) {
 				matchedKind = true
 				break
 			}
 		}
 		if !matchedKind {
 			return false, fmt.Sprintf("channel_kind %q not in trigger channel_kinds", thread.ChannelKind)
+		}
+	}
+
+	repos := cfgStringSlice(config, "repos")
+	if len(repos) > 0 && !containsWildcard(repos) {
+		matchedRepo := false
+		for _, r := range repos {
+			if threadMatchesRepoFilter(thread, r) {
+				matchedRepo = true
+				break
+			}
+		}
+		if !matchedRepo {
+			repoLabel := thread.ChannelID
+			if thread.GitHub != nil && strings.TrimSpace(thread.GitHub.RepoFullName) != "" {
+				repoLabel = thread.GitHub.RepoFullName
+			}
+			return false, fmt.Sprintf("repo %q not in trigger repos", repoLabel)
 		}
 	}
 
@@ -199,13 +348,36 @@ func EvaluateTriggerNode(config map[string]any, thread brainstore.IncomingThread
 			}
 			cleanFilter := strings.TrimPrefix(ch, "#")
 			if strings.EqualFold(ch, thread.ChannelID) ||
-				(cleanThreadName != "" && strings.EqualFold(cleanFilter, cleanThreadName)) {
+				(cleanThreadName != "" && strings.EqualFold(cleanFilter, cleanThreadName)) ||
+				(isGitHub && threadMatchesRepoFilter(thread, cleanFilter)) {
 				matchedChan = true
 				break
 			}
 		}
 		if !matchedChan {
 			return false, fmt.Sprintf("channel %q (%s) not in trigger channels", thread.ChannelName, thread.ChannelID)
+		}
+	}
+
+	if cfgBool(config, "only_authored_by_me", false) {
+		if thread.GitHub == nil || !thread.GitHub.IsAuthoredByMe {
+			return false, "only_authored_by_me is true and thread is not authored by self"
+		}
+	}
+
+	githubEvents := cfgStringSlice(config, "github_events")
+	if len(githubEvents) > 0 && !containsWildcard(githubEvents) {
+		activeEvents := deriveActiveGitHubEvents(thread, messages)
+		matchedEvent := false
+		for _, ev := range githubEvents {
+			key := strings.ToLower(strings.TrimSpace(ev))
+			if key != "" && activeEvents[key] {
+				matchedEvent = true
+				break
+			}
+		}
+		if !matchedEvent {
+			return false, fmt.Sprintf("github_events %v did not match active thread events", githubEvents)
 		}
 	}
 
@@ -504,6 +676,38 @@ func cfgInt(cfg map[string]any, key string, fallback int) int {
 	}
 	if f, ok := toFloat64(raw); ok {
 		return int(f)
+	}
+	return fallback
+}
+
+func cfgInt64(cfg map[string]any, key string, fallback int64) int64 {
+	if len(cfg) == 0 {
+		return fallback
+	}
+	raw, ok := cfg[key]
+	if !ok || raw == nil {
+		return fallback
+	}
+	switch n := raw.(type) {
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	case int32:
+		return int64(n)
+	case uint64:
+		return int64(n)
+	case json.Number:
+		if v, err := n.Int64(); err == nil {
+			return v
+		}
+	case string:
+		if v, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64); err == nil {
+			return v
+		}
+	}
+	if f, ok := toFloat64(raw); ok {
+		return int64(f)
 	}
 	return fallback
 }

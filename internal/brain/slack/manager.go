@@ -10,6 +10,7 @@ import (
 	"time"
 
 	brainstore "github.com/prometeucorp/open-litchi/internal/brain/store"
+	l1store "github.com/prometeucorp/open-litchi/internal/store"
 )
 
 // ManagerOptions configures the multi-workspace Slack Realtime Manager.
@@ -241,6 +242,9 @@ func (m *Manager) HydrateThread(ctx context.Context, threadID string) (*brainsto
 	if err != nil {
 		return nil, nil, err
 	}
+	if res == nil || res.Thread == nil {
+		return nil, nil, l1store.ErrNotFound
+	}
 	return res.Thread, res.Messages, nil
 }
 
@@ -353,6 +357,9 @@ func (m *Manager) HydrateThreadEx(ctx context.Context, threadID string) (*brains
 		if uErr != nil {
 			return nil, uErr
 		}
+		if uRes == nil || uRes.Thread == nil {
+			return uRes, nil
+		}
 		m.notifyThreadUpsert(uRes.Thread, uRes.Messages, uRes.RemovedThreadIDs, "hydrated")
 		return uRes, nil
 	}
@@ -376,6 +383,9 @@ func (m *Manager) HydrateThreadEx(ctx context.Context, threadID string) (*brains
 	})
 	if err != nil {
 		return nil, err
+	}
+	if uRes == nil || uRes.Thread == nil {
+		return uRes, nil
 	}
 	m.notifyThreadUpsert(uRes.Thread, uRes.Messages, uRes.RemovedThreadIDs, "hydrated")
 	return uRes, nil
@@ -595,7 +605,7 @@ func (m *Manager) syncChannelRecent(ctx context.Context, ws brainstore.Workspace
 				MatchDMWindow:  dmGroupingWindow,
 				Messages:       tMsgs,
 			})
-			if uErr == nil {
+			if uErr == nil && uRes != nil && uRes.Thread != nil {
 				touched++
 				m.notifyThreadUpsert(uRes.Thread, uRes.Messages, uRes.RemovedThreadIDs, "sync")
 			}
@@ -654,7 +664,7 @@ func (m *Manager) syncChannelRecent(ctx context.Context, ws brainstore.Workspace
 			MarkHydrated:   true,
 			Messages:       tMsgs,
 		})
-		if uErr == nil {
+		if uErr == nil && uRes != nil && uRes.Thread != nil {
 			touched++
 			m.notifyThreadUpsert(uRes.Thread, uRes.Messages, uRes.RemovedThreadIDs, "sync")
 		}

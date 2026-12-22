@@ -127,6 +127,59 @@ func (m *Manager) EnsureBootstrapped() error {
 	return nil
 }
 
+// EnsureStarterFlow idempotently installs the built-in starter flow template matching flowID
+// if no flow with that ID currently exists on disk under <brain-dir>/flows/.
+// If the flow is already present on disk (including user-customized versions), it returns nil.
+func (m *Manager) EnsureStarterFlow(flowID string) error {
+	if strings.TrimSpace(m.dir) == "" {
+		return fmt.Errorf("%w: brain workspace directory is empty", ErrInvalidName)
+	}
+	cleanID, err := sanitizeID(flowID)
+	if err != nil {
+		return err
+	}
+
+	var matched *starterFile
+	for _, sf := range starterFlowFiles() {
+		stem := stripYAMLExt(sf.filename)
+		if stem == cleanID {
+			cp := sf
+			matched = &cp
+			break
+		}
+		if spec, pErr := parseFlowYAMLInternal(sf.content, stem); pErr == nil && spec.ID == cleanID {
+			cp := sf
+			matched = &cp
+			break
+		}
+	}
+	if matched == nil {
+		return fmt.Errorf("starter flow %q: %w", cleanID, ErrNotFound)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if _, _, found, err := m.locateFlowPathLocked(cleanID); err != nil {
+		return err
+	} else if found {
+		return nil
+	}
+
+	if err := os.MkdirAll(m.dir, 0o700); err != nil {
+		return fmt.Errorf("create brain workspace root %s: %w", m.dir, err)
+	}
+	if err := os.MkdirAll(m.FlowsDir(), 0o700); err != nil {
+		return fmt.Errorf("create brain flows dir %s: %w", m.FlowsDir(), err)
+	}
+
+	target, err := safeJoin(m.FlowsDir(), matched.filename)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(target, []byte(ensureTrailingNewline(matched.content)))
+}
+
 // ---------------------------------------------------------------------------
 // Context Docs (<brain-dir>/context/*.md)
 // ---------------------------------------------------------------------------

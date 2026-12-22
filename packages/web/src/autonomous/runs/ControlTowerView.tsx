@@ -41,7 +41,13 @@ import {
   type TabItem,
 } from '../../shared/components/ui';
 import { autonomousApi, buildRunEventsWsUrl } from '../api';
-import { formatUSD, isRunTerminal, runDisplayTitle } from '../format';
+import {
+  detectCodingAgentsFromEvents,
+  formatCodingAgentLabel,
+  formatUSD,
+  isRunTerminal,
+  runDisplayTitle,
+} from '../format';
 import type {
   AgentRun,
   Artifact,
@@ -53,6 +59,7 @@ import type {
 import { ArtifactLightbox, type LightboxImage } from './ArtifactLightbox';
 import { ArtifactsGrid } from './ArtifactsGrid';
 import { BrowserPanel } from './BrowserPanel';
+import { CodingAgentBadge } from './CodingAgentBadge';
 import { CreatePRModal } from './CreatePRModal';
 import { DiffPanel, parseUnifiedDiff } from './DiffPanel';
 import { RunQueuePane } from './RunQueuePane';
@@ -655,6 +662,13 @@ export function ControlTowerView({
   const spentUSD = currentRun?.spent_usd ?? 0;
   const budgetPct = budgetUSD > 0 ? Math.min(100, Math.round((spentUSD / budgetUSD) * 100)) : 0;
   const primaryBranch = currentRun?.branch_name || currentEnv?.repos?.[0]?.branch || '';
+  const agentDetection = useMemo(
+    () => detectCodingAgentsFromEvents(events, currentRun?.cli_adapter, currentRun?.state),
+    [events, currentRun?.cli_adapter, currentRun?.state],
+  );
+  const activeAgent = agentDetection.effective;
+  const isAgentActivelyRunning =
+    currentRun?.state === 'running' || currentRun?.state === 'verifying';
 
   return (
     <div className="flex h-full min-h-0 flex-1 overflow-hidden bg-canvas text-ink">
@@ -663,6 +677,7 @@ export function ControlTowerView({
         runs={runs}
         environments={environments}
         selectedRunId={selectedRunId}
+        selectedRunAdapter={currentRun ? activeAgent.adapter : undefined}
         nowMs={nowMs}
         mobileOpen={mobileQueueOpen}
         onSelectRun={(id) => {
@@ -694,6 +709,12 @@ export function ControlTowerView({
                 </h1>
 
                 <RunStateBadge state={currentRun.state} compact />
+
+                <CodingAgentBadge
+                  adapter={activeAgent.adapter}
+                  model={activeAgent.model}
+                  live={isAgentActivelyRunning}
+                />
 
                 {/* Clickable L1 Environment Pill */}
                 {currentEnv && (
@@ -796,11 +817,27 @@ export function ControlTowerView({
 
                       <dl className="space-y-2 text-[12px]">
                         <div className="flex items-center justify-between gap-3">
-                          <dt className="text-ink-secondary">Agent CLI</dt>
-                          <dd className="truncate font-mono text-[11.5px] text-ink">
-                            {currentRun.cli_adapter || 'claude-code'}
-                          </dd>
+                          <dt className="text-ink-secondary">Coding Agent</dt>
+                          <dd className="truncate font-medium text-ink">{activeAgent.label}</dd>
                         </div>
+                        {activeAgent.model && (
+                          <div className="flex items-center justify-between gap-3">
+                            <dt className="text-ink-secondary">Model</dt>
+                            <dd className="truncate font-mono text-[11.5px] text-ink">
+                              {activeAgent.model}
+                            </dd>
+                          </div>
+                        )}
+                        {agentDetection.historicalAdapters.length > 0 && (
+                          <div className="flex items-center justify-between gap-3">
+                            <dt className="text-ink-secondary">Earlier Turns</dt>
+                            <dd className="truncate text-ink-secondary">
+                              {agentDetection.historicalAdapters
+                                .map((a) => formatCodingAgentLabel(a))
+                                .join(', ')}
+                            </dd>
+                          </div>
+                        )}
                         <div className="flex items-center justify-between gap-3">
                           <dt className="text-ink-secondary">Node</dt>
                           <dd className="truncate font-mono text-[11.5px] text-ink">

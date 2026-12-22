@@ -11,6 +11,7 @@ import type {
   EnvironmentDetailResponse,
   EnvironmentEvent,
   EnvironmentPreview,
+  GitIdentitySettings,
   Node,
   NodeActionResponse,
   NodeEnrollmentResponse,
@@ -22,6 +23,7 @@ import type {
   SecretMeta,
   Snapshot,
   UpdateEnvironmentRequest,
+  UpdateGitIdentityRequest,
   UpdateNodeBaseImageRequest,
   UpdateNodeRequest,
   UpdateProjectRequest,
@@ -200,7 +202,23 @@ export const hubApi = {
     request<void>(`/api/v1/secrets/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     }),
+
+  // Git Commit Identity & Verified SSH Commit Signing (Layer 1)
+  getGitIdentity: () => request<GitIdentitySettings>('/api/v1/settings/git-identity'),
+
+  /**
+   * Updates Git commit author identity and optionally sets or clears a custom Vault
+   * SSH signing key (`ssh_signing_key`: omit to leave unchanged, `""` to clear).
+   */
+  updateGitIdentity: (body: UpdateGitIdentityRequest) =>
+    request<GitIdentitySettings>('/api/v1/settings/git-identity', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
 };
+
+export const getGitIdentity = hubApi.getGitIdentity;
+export const updateGitIdentity = hubApi.updateGitIdentity;
 
 export function buildEnvironmentEventsWsUrl(envId: string, afterSeq = 0): string {
   const qs = afterSeq > 0 ? `?after_seq=${afterSeq}` : '';

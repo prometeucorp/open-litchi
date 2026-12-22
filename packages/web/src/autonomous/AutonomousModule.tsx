@@ -241,10 +241,13 @@ export function AutonomousModule({
     callbacksRef.current.onNeedsAttentionChange(needsAttention);
   }, [needsAttention]);
 
-  // Report active run summaries & bridge handlers to Hub Environments views
+  // Report linked run summaries & bridge handlers to Hub Environments views.
+  // Prioritize active / ready_for_review runs via ATC priority first, then fall back
+  // to the most recent terminal run (completed / failed / cancelled) per environment.
   const activeRunByEnvId = useMemo<Record<string, ActiveRunBadgeSummary>>(() => {
     const map: Record<string, ActiveRunBadgeSummary> = {};
-    for (const run of sortRunsATC(runs)) {
+    const orderedATC = sortRunsATC(runs);
+    for (const run of orderedATC) {
       if (!run.environment_id || map[run.environment_id]) continue;
       if (isRunActive(run.state) || run.state === 'ready_for_review') {
         const meta = getRunStateMeta(run.state);
@@ -253,8 +256,25 @@ export function AutonomousModule({
           label: meta.label,
           tone: meta.tone,
           needsAttention: run.state === 'needs_human',
+          isActive: isRunActive(run.state),
         };
       }
+    }
+    const newestFirst = [...runs].sort(
+      (a, b) =>
+        (Date.parse(b.finished_at || b.created_at) || 0) -
+        (Date.parse(a.finished_at || a.created_at) || 0),
+    );
+    for (const run of newestFirst) {
+      if (!run.environment_id || map[run.environment_id]) continue;
+      const meta = getRunStateMeta(run.state);
+      map[run.environment_id] = {
+        runId: run.id,
+        label: meta.label,
+        tone: meta.tone,
+        needsAttention: false,
+        isActive: false,
+      };
     }
     return map;
   }, [runs]);

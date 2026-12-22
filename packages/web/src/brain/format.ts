@@ -1,5 +1,5 @@
 import type { BadgeTone, StatusTone } from '../shared/components/ui';
-import type { SlackChannelKind, SlackWSState } from './types';
+import type { GitHubAccountState, SlackWSState, ThreadChannelKind } from './types';
 
 const EMOJI_SHORTCODES: Record<string, string> = {
   '+1': '👍',
@@ -49,6 +49,25 @@ export function getWSStateMeta(state: SlackWSState): {
   }
 }
 
+export function getGitHubStateMeta(state: GitHubAccountState): {
+  label: string;
+  tone: StatusTone;
+  badgeTone: BadgeTone;
+} {
+  switch (state) {
+    case 'connected':
+      return { label: 'Connected', tone: 'success', badgeTone: 'success' };
+    case 'polling':
+      return { label: 'Polling', tone: 'info', badgeTone: 'info' };
+    case 'auth_missing':
+      return { label: 'Auth Missing', tone: 'attention', badgeTone: 'attention' };
+    case 'error':
+      return { label: 'Poll Error', tone: 'danger', badgeTone: 'danger' };
+    default:
+      return { label: 'Disabled', tone: 'neutral', badgeTone: 'neutral' };
+  }
+}
+
 export function formatRelativeAgo(isoOrDate: string | undefined | null, nowMs: number): string {
   if (!isoOrDate) return '—';
   const ts = Date.parse(isoOrDate);
@@ -93,10 +112,16 @@ export function formatMessageTimestamp(iso: string): string {
   return `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} · ${timePart}`;
 }
 
-export function formatChannelTitle(name: string, kind: SlackChannelKind): string {
+export function formatChannelTitle(name: string, kind: ThreadChannelKind): string {
   const clean = (name || '').trim();
   if (!clean) return 'channel';
-  if (kind === 'dm' || kind === 'mpim') {
+  if (
+    kind === 'dm' ||
+    kind === 'mpim' ||
+    kind === 'github_pr' ||
+    kind === 'github_issue' ||
+    kind === 'github_branch'
+  ) {
     return clean;
   }
   if (clean.startsWith('#') || clean.startsWith('DM:') || clean.startsWith('Group:')) {
@@ -117,6 +142,14 @@ export function captureReasonMeta(reason: string): { label: string; tone: BadgeT
       return { label: 'Thread reply', tone: 'neutral' };
     case 'manual_sync':
       return { label: 'Synced', tone: 'neutral' };
+    case 'review_requested':
+      return { label: 'Review requested', tone: 'attention' };
+    case 'authored_pr':
+      return { label: 'My PR', tone: 'info' };
+    case 'ci_failure':
+      return { label: 'CI Failed', tone: 'danger' };
+    case 'branch_push':
+      return { label: 'Branch', tone: 'neutral' };
     default:
       return { label: reason || 'Slack', tone: 'neutral' };
   }

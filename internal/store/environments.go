@@ -33,6 +33,7 @@ const (
 type EnvironmentRepo struct {
 	Name            string   `json:"name"`
 	URL             string   `json:"url"`
+	HeadRepoURL     string   `json:"head_repo_url,omitempty"`
 	Branch          string   `json:"branch"`
 	DefaultBranch   string   `json:"default_branch,omitempty"`
 	Ref             string   `json:"ref,omitempty"`

@@ -30,6 +30,8 @@ type OpenCodeAdapter struct {
 	bin              string
 	started          bool
 	sessionID        string
+	model            string
+	emittedInit      bool
 	activeCmd        *exec.Cmd
 	turnCh           chan string
 	cancel           context.CancelFunc
@@ -334,13 +336,25 @@ func (a *OpenCodeAdapter) handleStdoutLine(line string, sawTerminal *atomic.Bool
 		return
 	}
 
+	part, _ := raw["part"].(map[string]any)
+	if m := strings.TrimSpace(stringField(raw, "model")); m != "" {
+		a.setModel(m)
+	} else if m := strings.TrimSpace(stringField(raw, "modelID")); m != "" {
+		a.setModel(m)
+	} else if part != nil {
+		if m := strings.TrimSpace(stringField(part, "model")); m != "" {
+			a.setModel(m)
+		} else if m := strings.TrimSpace(stringField(part, "modelID")); m != "" {
+			a.setModel(m)
+		}
+	}
+
 	if sid := stringField(raw, "sessionID"); sid != "" {
 		a.setSessionID(sid)
 	} else if sid := stringField(raw, "session_id"); sid != "" {
 		a.setSessionID(sid)
 	}
 
-	part, _ := raw["part"].(map[string]any)
 	if part != nil {
 		if sid := stringField(part, "sessionID"); sid != "" {
 			a.setSessionID(sid)
@@ -355,9 +369,7 @@ func (a *OpenCodeAdapter) handleStdoutLine(line string, sawTerminal *atomic.Bool
 			text = stringField(part, "text")
 		}
 		if strings.TrimSpace(text) != "" {
-			a.emitEvent(aprotocol.EventAssistantMessage, map[string]any{
-				"text": SanitizeString(text),
-			})
+			a.emitAssistantMessage(text)
 		}
 
 	case "reasoning":
@@ -421,7 +433,13 @@ func (a *OpenCodeAdapter) handleStdoutLine(line string, sawTerminal *atomic.Bool
 		})
 
 	case "step_finish":
-		meta := map[string]any{"subtype": "step_finish"}
+		meta := map[string]any{
+			"subtype":     "step_finish",
+			"cli_adapter": "opencode",
+		}
+		if sid := a.getSessionID(); sid != "" {
+			meta["sessionID"] = sid
+		}
 		if part != nil {
 			if reason := stringField(part, "reason"); reason != "" {
 				meta["reason"] = reason
@@ -461,8 +479,55 @@ func (a *OpenCodeAdapter) handleStdoutLine(line string, sawTerminal *atomic.Bool
 
 func (a *OpenCodeAdapter) setSessionID(id string) {
 	a.mu.Lock()
+	changed := a.sessionID != id
 	a.sessionID = id
+	shouldEmitInit := id != "" && (!a.emittedInit || changed)
+	if shouldEmitInit {
+		a.emittedInit = true
+	}
+	model := a.model
 	a.mu.Unlock()
+
+	if shouldEmitInit {
+		meta := map[string]any{
+			"subtype":     "init",
+			"cli_adapter": "opencode",
+			"sessionID":   SanitizeString(id),
+		}
+		if model != "" {
+			meta["model"] = SanitizeString(model)
+		}
+		a.emitEvent(aprotocol.EventLog, meta)
+	}
+}
+
+func (a *OpenCodeAdapter) getSessionID() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.sessionID
+}
+
+func (a *OpenCodeAdapter) setModel(model string) {
+	a.mu.Lock()
+	a.model = model
+	a.mu.Unlock()
+}
+
+func (a *OpenCodeAdapter) getModel() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.model
+}
+
+func (a *OpenCodeAdapter) emitAssistantMessage(text string) {
+	payload := map[string]any{
+		"text":        SanitizeString(text),
+		"cli_adapter": "opencode",
+	}
+	if model := a.getModel(); model != "" {
+		payload["model"] = SanitizeString(model)
+	}
+	a.emitEvent(aprotocol.EventAssistantMessage, payload)
 }
 
 func writeOpenCodeConfig(cfg StartConfig) (string, string, error) {

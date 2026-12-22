@@ -46,6 +46,7 @@ type ClaudeAdapter struct {
 	stdin         io.WriteCloser
 	stdinMu       sync.Mutex
 	mcpConfigPath string
+	model         string
 	started       bool
 	cb            Callbacks
 
@@ -339,8 +340,14 @@ func (a *ClaudeAdapter) handleStdoutLine(line string) {
 	typ, _ := raw["type"].(string)
 	switch typ {
 	case "system":
-		meta := map[string]any{"subtype": raw["subtype"]}
-		if model, ok := raw["model"]; ok {
+		meta := map[string]any{
+			"subtype":     raw["subtype"],
+			"cli_adapter": "claude-code",
+		}
+		if m := stringField(raw, "model"); strings.TrimSpace(m) != "" {
+			a.setModel(strings.TrimSpace(m))
+			meta["model"] = m
+		} else if model, ok := raw["model"]; ok {
 			meta["model"] = model
 		}
 		if sid, ok := raw["session_id"]; ok {
@@ -384,14 +391,15 @@ func (a *ClaudeAdapter) handleStdoutLine(line string) {
 
 func (a *ClaudeAdapter) handleAssistantEnvelope(raw map[string]any) {
 	if msgMap, ok := raw["message"].(map[string]any); ok {
+		if m := strings.TrimSpace(stringField(msgMap, "model")); m != "" {
+			a.setModel(m)
+		}
 		if content, ok := msgMap["content"]; ok {
 			switch c := content.(type) {
 			case string:
 				if strings.TrimSpace(c) != "" {
 					a.turnHasAssistant.Store(true)
-					a.emitEvent(aprotocol.EventAssistantMessage, map[string]any{
-						"text": SanitizeString(c),
-					})
+					a.emitAssistantMessage(c)
 				}
 			case []any:
 				for _, item := range c {
@@ -409,14 +417,10 @@ func (a *ClaudeAdapter) handleAssistantEnvelope(raw map[string]any) {
 	// Fallback for simplified synthetic assistant messages.
 	if text := stringField(raw, "text"); strings.TrimSpace(text) != "" {
 		a.turnHasAssistant.Store(true)
-		a.emitEvent(aprotocol.EventAssistantMessage, map[string]any{
-			"text": SanitizeString(text),
-		})
+		a.emitAssistantMessage(text)
 	} else if content := stringField(raw, "content"); strings.TrimSpace(content) != "" {
 		a.turnHasAssistant.Store(true)
-		a.emitEvent(aprotocol.EventAssistantMessage, map[string]any{
-			"text": SanitizeString(content),
-		})
+		a.emitAssistantMessage(content)
 	}
 }
 
@@ -450,9 +454,7 @@ func (a *ClaudeAdapter) handleContentBlock(block map[string]any) {
 		text := stringField(block, "text")
 		if strings.TrimSpace(text) != "" {
 			a.turnHasAssistant.Store(true)
-			a.emitEvent(aprotocol.EventAssistantMessage, map[string]any{
-				"text": SanitizeString(text),
-			})
+			a.emitAssistantMessage(text)
 		}
 	case "thinking":
 		thinking := stringField(block, "thinking")
@@ -504,11 +506,32 @@ func (a *ClaudeAdapter) handleResultEnvelope(raw map[string]any) {
 
 	if strings.TrimSpace(resultText) != "" && !a.turnHasAssistant.Load() {
 		a.turnHasAssistant.Store(true)
-		a.emitEvent(aprotocol.EventAssistantMessage, map[string]any{
-			"text": SanitizeString(resultText),
-		})
+		a.emitAssistantMessage(resultText)
 	}
 	a.emitState(aprotocol.RunStateReadyForReview, "agent turn completed")
+}
+
+func (a *ClaudeAdapter) setModel(model string) {
+	a.mu.Lock()
+	a.model = model
+	a.mu.Unlock()
+}
+
+func (a *ClaudeAdapter) getModel() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.model
+}
+
+func (a *ClaudeAdapter) emitAssistantMessage(text string) {
+	payload := map[string]any{
+		"text":        SanitizeString(text),
+		"cli_adapter": "claude-code",
+	}
+	if model := a.getModel(); model != "" {
+		payload["model"] = SanitizeString(model)
+	}
+	a.emitEvent(aprotocol.EventAssistantMessage, payload)
 }
 
 func (a *ClaudeAdapter) emitEvent(eventType aprotocol.EventType, payload any) {

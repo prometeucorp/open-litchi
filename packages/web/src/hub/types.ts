@@ -245,6 +245,28 @@ export interface SecretMeta {
   updated_at: string;
 }
 
+export type GitIdentitySource = 'vault' | 'local_git' | 'github' | 'default';
+export type GitSigningSource = 'vault' | 'local_git' | 'none';
+
+export interface GitIdentitySettings {
+  configured_name: string;
+  configured_email: string;
+  effective_name: string;
+  effective_email: string;
+  source: GitIdentitySource;
+  signing_enabled?: boolean;
+  signing_source?: GitSigningSource;
+  signing_format?: string;
+  signing_key_fingerprint?: string;
+  signing_public_key?: string;
+}
+
+export interface UpdateGitIdentityRequest {
+  name: string;
+  email: string;
+  ssh_signing_key?: string;
+}
+
 /* Request DTOs */
 
 export interface CreateProjectRequest {

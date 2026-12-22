@@ -131,13 +131,23 @@ type nodeUpdateBaseImageRequest struct {
 	Version        string `json:"version"`
 }
 
+type localGitSigningConfig struct {
+	gpgFormat  string
+	signingKey string
+	gpgSign    string
+}
+
 // discoveryHooks allows deterministic unit testing of host discovery without
 // shelling out or touching the user's real ~/.ssh directory.
 type discoveryHooks struct {
-	detectTailscale func(ctx context.Context) (dns string, ip string)
-	detectLANIPs    func(excludeIP string) []string
-	lookPathSSH     func() bool
-	sshDir          func() string
+	detectTailscale       func(ctx context.Context) (dns string, ip string)
+	detectLANIPs          func(excludeIP string) []string
+	lookPathSSH           func() bool
+	sshDir                func() string
+	detectLocalGit        func(ctx context.Context) (name string, email string)
+	detectLocalGitSigning func(ctx context.Context) localGitSigningConfig
+	detectGitHubCLI       func(ctx context.Context) (ghUserPayload, error)
+	fetchGitHubUser       func(ctx context.Context, token string) (ghUserPayload, error)
 }
 
 func defaultDiscoveryHooks() discoveryHooks {
@@ -155,7 +165,26 @@ func defaultDiscoveryHooks() discoveryHooks {
 			}
 			return filepath.Join(home, ".ssh")
 		},
+		detectLocalGit:        defaultDetectLocalGit,
+		detectLocalGitSigning: defaultDetectLocalGitSigning,
+		detectGitHubCLI:       defaultDetectGitHubCLI,
+		fetchGitHubUser:       defaultFetchGitHubUser,
 	}
+}
+
+func (h *Hub) effectiveDiscoveryHooks() discoveryHooks {
+	hooks := h.discovery
+	if hooks.detectTailscale == nil &&
+		hooks.detectLANIPs == nil &&
+		hooks.lookPathSSH == nil &&
+		hooks.sshDir == nil &&
+		hooks.detectLocalGit == nil &&
+		hooks.detectLocalGitSigning == nil &&
+		hooks.detectGitHubCLI == nil &&
+		hooks.fetchGitHubUser == nil {
+		return defaultDiscoveryHooks()
+	}
+	return hooks
 }
 
 func (h *Hub) handleInstallNodeScript(w http.ResponseWriter, r *http.Request) {

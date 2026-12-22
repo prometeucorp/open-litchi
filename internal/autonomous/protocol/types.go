@@ -148,9 +148,10 @@ type RunStartParams struct {
 }
 
 type RunMessageParams struct {
-	RunID   string `json:"run_id"`
-	EnvID   string `json:"env_id"`
-	Message string `json:"message"`
+	RunID      string `json:"run_id"`
+	EnvID      string `json:"env_id"`
+	CLIAdapter string `json:"cli_adapter,omitempty"`
+	Message    string `json:"message"`
 }
 
 type RunHumanReplyParams struct {

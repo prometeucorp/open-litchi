@@ -14,6 +14,7 @@ import (
 	autoproto "github.com/prometeucorp/open-litchi/internal/autonomous/protocol"
 	autostore "github.com/prometeucorp/open-litchi/internal/autonomous/store"
 	"github.com/prometeucorp/open-litchi/internal/hub"
+	l1proto "github.com/prometeucorp/open-litchi/internal/protocol"
 	l1store "github.com/prometeucorp/open-litchi/internal/store"
 )
 
@@ -56,6 +57,27 @@ func (c *provisioningRunCtrl) markDone() {
 	})
 }
 
+type envRunInitRecord struct {
+	runID      string
+	bootSeq    int64
+	cliAdapter string
+}
+
+func canonicalCLIAdapter(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "claude", "claude-code":
+		return "claude-code"
+	case "agy", "antigravity":
+		return "antigravity"
+	case "codex":
+		return "codex"
+	case "opencode":
+		return "opencode"
+	default:
+		return strings.ToLower(strings.TrimSpace(s))
+	}
+}
+
 // Module implements Layer 2 Autonomous Runner orchestration (AgentRuns, VNC
 // takeover, LLMProxy budget tracking, Automations, GitHub webhooks, and
 // Notifications) strictly on top of a Layer 1 *hub.Hub via its IoC extension surface.
@@ -73,6 +95,14 @@ type Module struct {
 
 	followupMu       sync.Mutex
 	provisioningRuns map[string]*provisioningRunCtrl
+
+	envInitMu          sync.Mutex
+	envInitializedRuns map[string]envRunInitRecord
+	envStartingRuns    map[string]envRunInitRecord
+	envNeedsReinit     map[string]bool
+
+	vncMu          sync.Mutex
+	activeVNCConns map[string]int
 }
 
 // Attach wires the Layer 2 Autonomous Server onto h.
@@ -93,16 +123,31 @@ func Attach(h *hub.Hub, cfg Config) (*Module, error) {
 	}
 
 	m := &Module{
-		hub:              h,
-		cfg:              cfg,
-		store:            as,
-		broker:           NewRunBroker(),
-		priorLeases:      make(map[string]priorLeaseOwner),
-		runOpts:          make(map[string]runRuntimeOpts),
-		provisioningRuns: make(map[string]*provisioningRunCtrl),
+		hub:                h,
+		cfg:                cfg,
+		store:              as,
+		broker:             NewRunBroker(),
+		priorLeases:        make(map[string]priorLeaseOwner),
+		runOpts:            make(map[string]runRuntimeOpts),
+		provisioningRuns:   make(map[string]*provisioningRunCtrl),
+		envInitializedRuns: make(map[string]envRunInitRecord),
+		envStartingRuns:    make(map[string]envRunInitRecord),
+		envNeedsReinit:     make(map[string]bool),
+		activeVNCConns:     make(map[string]int),
 	}
 	m.notifier = NewNotifier(m)
 	m.llmProxy = NewLLMProxy(m, cfg.AnthropicUpstream, cfg.OpenAIUpstream, cfg.GeminiUpstream)
+
+	// Self-heal any stale takeover_active=1 rows persisted before daemon restart (0 VNC WebSockets exist on Attach).
+	startupCtx := h.Context()
+	if startupCtx == nil {
+		startupCtx = context.Background()
+	}
+	if clearedCount, cErr := as.ClearAllRunTakeovers(startupCtx); cErr != nil {
+		log.Printf("[autonomous] failed to clear stale run takeovers on startup: %v", cErr)
+	} else if clearedCount > 0 {
+		log.Printf("[autonomous] cleared %d stale run takeover flag(s) on startup", clearedCount)
+	}
 
 	// 1. Register Layer 2 routes (strictly v2 paths — zero legacy /api/v1/sessions shims).
 	m.registerRoutes()
@@ -136,14 +181,61 @@ func Attach(h *hub.Hub, cfg Config) (*Module, error) {
 	//    base URLs (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`)
 	//    atomically via `RPCNodeRunStart`.
 
-	// 5. Register L1 EnvLifecycleHook so active runs are stopped, LLM tokens revoked,
-	//    and run state marked cancelled cleanly before hibernate or destroy.
+	// 5. Register L1 EnvPrepareHook & EnvLifecycleHook so Layer-2 per-boot
+	//    RPCNodeRunStart tracking is invalidated across create/hibernate/resume/destroy/error
+	//    and active runs are stopped, LLM tokens revoked, and run state marked cancelled
+	//    cleanly before hibernate or destroy.
+	h.RegisterEnvPrepareHook(func(_ context.Context, in *hub.EnvPrepareInput) error {
+		if in != nil && in.Env != nil {
+			if strings.EqualFold(strings.TrimSpace(in.Action), "resume") {
+				m.clearEnvRunInitialized(in.Env.ID)
+			} else {
+				m.resetEnvRunInitialized(in.Env.ID)
+			}
+		}
+		return nil
+	})
 	h.RegisterEnvLifecycleHook(hub.EnvLifecycleHook{
 		BeforeHibernate: func(ctx context.Context, env *l1store.Environment, reason string) {
+			if env != nil {
+				m.clearEnvRunInitialized(env.ID)
+				m.clearAndPublishEnvironmentTakeovers(ctx, env.ID, "environment_hibernating")
+			}
 			m.cleanupRunsOnEnvTeardown(ctx, env, "environment_hibernated:"+reason)
 		},
+		AfterResume: func(ctx context.Context, env *l1store.Environment) {
+			if env != nil {
+				curSeq, _, _, _ := m.inspectEnvBootHistory(ctx, env)
+				m.clearEnvRunInitializedBeforeSeq(env.ID, curSeq)
+				m.clearAndPublishEnvironmentTakeovers(ctx, env.ID, "environment_resumed")
+			}
+		},
 		BeforeDestroy: func(ctx context.Context, env *l1store.Environment) {
+			if env != nil {
+				m.resetEnvRunInitialized(env.ID)
+				m.clearAndPublishEnvironmentTakeovers(ctx, env.ID, "environment_destroying")
+			}
 			m.cleanupRunsOnEnvTeardown(ctx, env, "environment_destroyed")
+		},
+		OnStateChange: func(ctx context.Context, env *l1store.Environment, prev, next l1proto.EnvState, _ string) {
+			if env == nil {
+				return
+			}
+			if next != l1proto.EnvStateRunning {
+				m.clearAndPublishEnvironmentTakeovers(ctx, env.ID, "environment_state_"+string(next))
+			}
+			if next == l1proto.EnvStateCreating || next == l1proto.EnvStateDestroyed {
+				m.resetEnvRunInitialized(env.ID)
+				return
+			}
+			if next != l1proto.EnvStateRunning {
+				m.clearEnvRunInitialized(env.ID)
+				return
+			}
+			if prev != l1proto.EnvStateRunning && prev != l1proto.EnvStateCreating {
+				curSeq, _, _, _ := m.inspectEnvBootHistory(ctx, env)
+				m.clearEnvRunInitializedBeforeSeq(env.ID, curSeq)
+			}
 		},
 	})
 
@@ -204,6 +296,36 @@ func (m *Module) registerRoutes() {
 	h.RegisterProtectedRoute("POST /api/v1/notifications/{id}/test", http.HandlerFunc(m.handleTestNotification))
 }
 
+func (m *Module) clearAndPublishEnvironmentTakeovers(ctx context.Context, envID, reason string) {
+	envID = strings.TrimSpace(envID)
+	if m == nil || m.store == nil || envID == "" {
+		return
+	}
+	if ctx == nil || ctx.Err() != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+	}
+	cleared, err := m.store.ClearEnvironmentRunTakeovers(ctx, envID)
+	if err != nil {
+		log.Printf("[autonomous] clear environment takeovers for %s failed: %v", envID, err)
+		return
+	}
+	for _, r := range cleared {
+		if r == nil {
+			continue
+		}
+		evPayload, _ := json.Marshal(map[string]any{
+			"active": false,
+			"reason": reason,
+		})
+		if ev, aErr := m.store.AppendRunEvent(ctx, r.ID, autoproto.EventTakeoverChange, evPayload); aErr == nil {
+			m.broker.PublishEvent(r.ID, ev)
+		}
+		m.broker.PublishRun(r)
+	}
+}
+
 func (m *Module) cleanupRunsOnEnvTeardown(ctx context.Context, env *l1store.Environment, reason string) {
 	if env == nil {
 		return
@@ -243,6 +365,152 @@ func (m *Module) cleanupRunsOnEnvTeardown(ctx context.Context, env *l1store.Envi
 	if updated, gErr := m.store.GetRun(ctx, run.ID); gErr == nil {
 		m.broker.PublishRun(updated)
 	}
+}
+
+func (m *Module) markEnvRunInitialized(envID, runID string, bootSeq int64, cliAdapter string) {
+	envID = strings.TrimSpace(envID)
+	runID = strings.TrimSpace(runID)
+	if envID == "" || runID == "" {
+		return
+	}
+	m.envInitMu.Lock()
+	m.envInitializedRuns[envID] = envRunInitRecord{
+		runID:      runID,
+		bootSeq:    bootSeq,
+		cliAdapter: canonicalCLIAdapter(cliAdapter),
+	}
+	delete(m.envNeedsReinit, envID)
+	m.envInitMu.Unlock()
+}
+
+func (m *Module) observeEnvAdapterInitLog(envID, runID, gotAdapter string) {
+	envID = strings.TrimSpace(envID)
+	runID = strings.TrimSpace(runID)
+	got := strings.TrimSpace(gotAdapter)
+	if envID == "" || got == "" {
+		return
+	}
+	got = canonicalCLIAdapter(got)
+	m.envInitMu.Lock()
+	if rec, ok := m.envInitializedRuns[envID]; ok {
+		if (runID == "" || rec.runID == runID) && canonicalCLIAdapter(rec.cliAdapter) != got {
+			delete(m.envInitializedRuns, envID)
+			m.envNeedsReinit[envID] = true
+		}
+	}
+	m.envInitMu.Unlock()
+}
+
+func (m *Module) clearEnvRunInitialized(envID string) {
+	envID = strings.TrimSpace(envID)
+	if envID == "" {
+		return
+	}
+	m.envInitMu.Lock()
+	delete(m.envInitializedRuns, envID)
+	m.envNeedsReinit[envID] = true
+	m.envInitMu.Unlock()
+}
+
+func (m *Module) clearEnvRunInitializedBeforeSeq(envID string, curSeq int64) {
+	envID = strings.TrimSpace(envID)
+	if envID == "" {
+		return
+	}
+	m.envInitMu.Lock()
+	defer m.envInitMu.Unlock()
+	if rec, ok := m.envInitializedRuns[envID]; ok {
+		if curSeq > 0 && rec.bootSeq >= curSeq {
+			return
+		}
+		delete(m.envInitializedRuns, envID)
+	}
+	m.envNeedsReinit[envID] = true
+}
+
+func (m *Module) resetEnvRunInitialized(envID string) {
+	envID = strings.TrimSpace(envID)
+	if envID == "" {
+		return
+	}
+	m.envInitMu.Lock()
+	delete(m.envInitializedRuns, envID)
+	delete(m.envStartingRuns, envID)
+	delete(m.envNeedsReinit, envID)
+	m.envInitMu.Unlock()
+}
+
+func (m *Module) beginEnvRunStart(envID, runID string, bootSeq int64, cliAdapter string) {
+	envID = strings.TrimSpace(envID)
+	runID = strings.TrimSpace(runID)
+	if envID == "" || runID == "" {
+		return
+	}
+	m.envInitMu.Lock()
+	m.envStartingRuns[envID] = envRunInitRecord{
+		runID:      runID,
+		bootSeq:    bootSeq,
+		cliAdapter: canonicalCLIAdapter(cliAdapter),
+	}
+	m.envInitMu.Unlock()
+}
+
+func (m *Module) clearEnvRunStarting(envID, runID string) {
+	envID = strings.TrimSpace(envID)
+	runID = strings.TrimSpace(runID)
+	if envID == "" {
+		return
+	}
+	m.envInitMu.Lock()
+	if rec, ok := m.envStartingRuns[envID]; ok && (runID == "" || rec.runID == runID) {
+		delete(m.envStartingRuns, envID)
+	}
+	m.envInitMu.Unlock()
+}
+
+func (m *Module) startingRunInit(envID, runID string) (int64, string) {
+	envID = strings.TrimSpace(envID)
+	runID = strings.TrimSpace(runID)
+	if envID == "" || runID == "" {
+		return 0, ""
+	}
+	m.envInitMu.Lock()
+	rec, ok := m.envStartingRuns[envID]
+	m.envInitMu.Unlock()
+	if !ok || rec.runID != runID {
+		return 0, ""
+	}
+	return rec.bootSeq, rec.cliAdapter
+}
+
+func (m *Module) isEnvRunInitialized(envID, runID string, curBootSeq int64, wantAdapter string) bool {
+	envID = strings.TrimSpace(envID)
+	runID = strings.TrimSpace(runID)
+	if envID == "" || runID == "" {
+		return false
+	}
+	m.envInitMu.Lock()
+	rec, ok := m.envInitializedRuns[envID]
+	needsReinit := m.envNeedsReinit[envID]
+	m.envInitMu.Unlock()
+	if !ok || needsReinit || rec.runID != runID {
+		return false
+	}
+	if curBootSeq > 0 && rec.bootSeq != curBootSeq {
+		return false
+	}
+	return canonicalCLIAdapter(rec.cliAdapter) == canonicalCLIAdapter(wantAdapter)
+}
+
+func (m *Module) isEnvFlaggedForReinit(envID string) bool {
+	envID = strings.TrimSpace(envID)
+	if envID == "" {
+		return false
+	}
+	m.envInitMu.Lock()
+	flagged := m.envNeedsReinit[envID]
+	m.envInitMu.Unlock()
+	return flagged
 }
 
 func (m *Module) Store() *autostore.Store { return m.store }

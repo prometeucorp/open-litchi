@@ -60,7 +60,7 @@ import type {
   NodeTrace,
   QuestionSpec,
   SimulateTestInput,
-  SlackChannelKind,
+  ThreadChannelKind,
 } from '../types';
 import { parseFlowYamlPreview, serializeFlowToYaml } from '../yaml';
 import {
@@ -338,17 +338,96 @@ function readGateConditions(raw: unknown): GateCondition[] {
     }));
 }
 
-function summarizeNodeConfig(node: NodeSpec): string {
+const GITHUB_EVENT_SHORT_LABELS: Record<string, string> = {
+  ci_failure: 'CI falhou',
+  changes_requested: 'Changes req.',
+  review_comment: 'Review inline',
+  pr_comment: 'Comentário PR',
+  review_requested: 'Review pedido',
+  branch_push: 'Push branch',
+};
+
+export function summarizeNodeSubtitle(node: NodeSpec): string {
   const cfg = node.config || {};
   switch (node.type) {
     case 'trigger': {
+      const sources = Array.isArray(cfg.sources)
+        ? cfg.sources
+            .map((s) => String(s).trim().toLowerCase())
+            .filter((s) => Boolean(s) && s !== '*')
+        : typeof cfg.source === 'string' && cfg.source.trim() && cfg.source.trim() !== '*'
+          ? [cfg.source.trim().toLowerCase()]
+          : [];
+      const kinds = Array.isArray(cfg.channel_kinds)
+        ? cfg.channel_kinds.map(String)
+        : [];
+      const ghKinds = kinds.filter((k) => k.startsWith('github_'));
+      const slackKinds = kinds.filter((k) => !k.startsWith('github_'));
+      const ghEvents = Array.isArray(cfg.github_events)
+        ? cfg.github_events.map(String).filter(Boolean)
+        : [];
+      const repos = Array.isArray(cfg.repos)
+        ? cfg.repos.map(String).filter(Boolean)
+        : [];
+
+      const hasGhSource = sources.includes('github');
+      const hasSlackSource = sources.includes('slack');
+      const isGitHubOnly =
+        (hasGhSource && !hasSlackSource) ||
+        (sources.length === 0 &&
+          slackKinds.length === 0 &&
+          (ghKinds.length > 0 ||
+            ghEvents.length > 0 ||
+            repos.length > 0 ||
+            Boolean(cfg.only_authored_by_me)));
+      const isDualSource =
+        (hasGhSource && hasSlackSource) ||
+        (sources.length === 0 &&
+          slackKinds.length > 0 &&
+          (ghKinds.length > 0 || ghEvents.length > 0 || repos.length > 0));
+
+      if (isGitHubOnly) {
+        const kindLabels: string[] = [];
+        if (ghKinds.includes('github_pr')) kindLabels.push('PRs');
+        if (ghKinds.includes('github_issue')) kindLabels.push('Issues');
+        if (ghKinds.includes('github_branch')) kindLabels.push('Branches');
+
+        let detail = '';
+        if (kindLabels.length === 1) {
+          detail = kindLabels[0];
+        } else if (kindLabels.length === 2) {
+          detail = `${kindLabels[0]} & ${kindLabels[1]}`;
+        } else if (repos.length > 0) {
+          detail =
+            repos.slice(0, 2).join(', ') +
+            (repos.length > 2 ? ` +${repos.length - 2}` : '');
+        } else if (kindLabels.length === 3) {
+          detail = 'PRs, Issues & Branches';
+        } else if (ghEvents.length === 1) {
+          detail = GITHUB_EVENT_SHORT_LABELS[ghEvents[0]] || ghEvents[0];
+        } else if (ghEvents.length > 1) {
+          detail = `${ghEvents.length} eventos`;
+        } else if (cfg.only_authored_by_me) {
+          detail = 'Meus PRs & Branches';
+        } else {
+          detail = 'PRs & Branches';
+        }
+        return `GitHub · ${detail}`;
+      }
+
+      if (isDualSource) {
+        return 'Slack & GitHub';
+      }
+
       const channels = Array.isArray(cfg.channels)
         ? cfg.channels.map(String).filter(Boolean)
         : [];
       if (channels.length > 0) {
-        return channels.slice(0, 2).join(', ') + (channels.length > 2 ? ` +${channels.length - 2}` : '');
+        return (
+          channels.slice(0, 2).join(', ') +
+          (channels.length > 2 ? ` +${channels.length - 2}` : '')
+        );
       }
-      const kinds = Array.isArray(cfg.channel_kinds) ? cfg.channel_kinds : [];
       const mention = cfg.require_mention ? ' · @menção' : '';
       if (kinds.length === 1 && kinds[0] === 'dm') return `DMs${mention}`;
       return `Canais seguidos${mention}`;
@@ -519,12 +598,15 @@ function formatRunTimestamp(iso: string): string {
   return `${dd}/${mo} ${hh}:${mm}`;
 }
 
-function asSlackChannelKind(raw: unknown): SlackChannelKind {
+function asThreadChannelKind(raw: unknown): ThreadChannelKind {
   if (
     raw === 'public_channel' ||
     raw === 'private_channel' ||
     raw === 'dm' ||
-    raw === 'mpim'
+    raw === 'mpim' ||
+    raw === 'github_pr' ||
+    raw === 'github_issue' ||
+    raw === 'github_branch'
   ) {
     return raw;
   }
@@ -544,9 +626,11 @@ function summarizeRunLine(run: FlowRun): string {
     trig?.input?.channel_kind ?? trig?.output?.channel_kind ?? 'public_channel';
   let prefix = '';
   if (rawChan) {
-    prefix = formatChannelTitle(rawChan, asSlackChannelKind(rawKind));
+    prefix = formatChannelTitle(rawChan, asThreadChannelKind(rawKind));
   } else if (run.trigger_source === 'calibration_replay') {
     prefix = 'Calibração';
+  } else if (run.trigger_source === 'github' || run.trigger_source === 'github_poll') {
+    prefix = 'GitHub';
   } else if (run.trigger_source === 'ws') {
     prefix = 'Slack';
   } else if (run.trigger_source === 'manual') {
@@ -1998,8 +2082,12 @@ export function BrainCircuitsView({
         }
       } else {
         const cleanText = customMessageText.trim() || DEFAULT_SAMPLE_MESSAGE;
+        const isGhKind = customChannelKind.startsWith('github_');
         testInput = {
-          channel_name: customChannelName.trim() || '#incidents',
+          source: isGhKind ? 'github' : 'slack',
+          channel_name:
+            customChannelName.trim() ||
+            (isGhKind ? 'owner/repo#42' : '#incidents'),
           channel_kind: customChannelKind,
           text: cleanText,
           mentions_self: customMentionsSelf,
@@ -2201,6 +2289,9 @@ export function BrainCircuitsView({
       } else if (selectedSlackTarget.startsWith('case:')) {
         return 'Calibração';
       }
+    }
+    if (customChannelKind.startsWith('github_')) {
+      return customChannelName.trim() || 'owner/repo#42';
     }
     if (customChannelKind === 'dm') {
       return customChannelName.trim().replace(/^#/, '@') || 'DM';
@@ -2865,10 +2956,10 @@ export function BrainCircuitsView({
                   {/* Node Summary + Concise Replay Status */}
                   <div className="flex items-center justify-between gap-2 px-3 py-2">
                     <div
-                      title={summarizeNodeConfig(node)}
+                      title={summarizeNodeSubtitle(node)}
                       className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-ink-secondary"
                     >
-                      {summarizeNodeConfig(node)}
+                      {summarizeNodeSubtitle(node)}
                     </div>
 
                     {vis && (
@@ -3278,9 +3369,25 @@ export function BrainCircuitsView({
                         const kind = e.target
                           .value as NonNullable<SimulateTestInput['channel_kind']>;
                         setCustomChannelKind(kind);
-                        if (kind === 'dm' && customChannelName.startsWith('#')) {
-                          setCustomChannelName('@colega');
-                        } else if (kind !== 'dm' && customChannelName.startsWith('@')) {
+                        if (kind.startsWith('github_')) {
+                          if (
+                            customChannelName.startsWith('#') ||
+                            customChannelName.startsWith('@')
+                          ) {
+                            setCustomChannelName(
+                              kind === 'github_branch'
+                                ? 'owner/repo · feat/branch'
+                                : 'owner/repo#42',
+                            );
+                          }
+                        } else if (kind === 'dm') {
+                          if (!customChannelName.startsWith('@')) {
+                            setCustomChannelName('@colega');
+                          }
+                        } else if (
+                          customChannelName.startsWith('@') ||
+                          customChannelName.includes('/')
+                        ) {
                           setCustomChannelName('#incidents');
                         }
                       }}
@@ -3289,13 +3396,22 @@ export function BrainCircuitsView({
                       <option value="public_channel">Canal</option>
                       <option value="private_channel">Privado</option>
                       <option value="dm">DM</option>
+                      <option value="github_pr">GitHub PR</option>
+                      <option value="github_issue">GitHub Issue</option>
+                      <option value="github_branch">GitHub Branch</option>
                     </select>
 
                     <input
                       type="text"
                       value={customChannelName}
                       onChange={(e) => setCustomChannelName(e.target.value)}
-                      placeholder={customChannelKind === 'dm' ? '@colega' : '#incidents'}
+                      placeholder={
+                        customChannelKind.startsWith('github_')
+                          ? 'owner/repo#42'
+                          : customChannelKind === 'dm'
+                            ? '@colega'
+                            : '#incidents'
+                      }
                       className="h-7 min-w-0 flex-1 rounded-md border border-line bg-canvas px-2 font-mono text-[11.5px] text-ink outline-none focus:border-accent"
                     />
 
@@ -4077,6 +4193,13 @@ interface NodeModalFormProps {
   onPatchConfig: (patch: Record<string, unknown>) => void;
 }
 
+const SLACK_CHANNEL_KINDS = [
+  'dm',
+  'mpim',
+  'public_channel',
+  'private_channel',
+] as const;
+
 const CHANNEL_KIND_LABELS: Record<string, string> = {
   dm: 'DMs diretas',
   mpim: 'DMs em grupo',
@@ -4084,28 +4207,143 @@ const CHANNEL_KIND_LABELS: Record<string, string> = {
   private_channel: 'Canais privados',
 };
 
-function NodeModalForm({
-  node,
-  agents,
-  availableSignals,
-  availableDocFiles,
-  availableProjects,
-  lastTrace,
-  onPatchConfig,
-}: NodeModalFormProps) {
-  const cfg = node.config || {};
+const GITHUB_CHANNEL_KINDS = [
+  { id: 'github_pr', label: 'Pull Requests' },
+  { id: 'github_issue', label: 'Issues' },
+  { id: 'github_branch', label: 'Branches ativas' },
+] as const;
 
-  const toggleArrayValue = (key: string, val: string, currentList: string[]) => {
-    const next = currentList.includes(val)
-      ? currentList.filter((item) => item !== val)
-      : [...currentList, val];
-    onPatchConfig({ [key]: next });
+const GITHUB_TRIGGER_EVENTS = [
+  { id: 'ci_failure', label: 'CI falhou' },
+  { id: 'changes_requested', label: 'Changes requested' },
+  { id: 'review_comment', label: 'Comentário inline de código' },
+  { id: 'pr_comment', label: 'Comentário em PR/Issue' },
+  { id: 'review_requested', label: 'Review solicitado' },
+  { id: 'branch_push', label: 'Push em branch' },
+] as const;
+
+type TriggerSourceSegment = 'any' | 'slack' | 'github';
+
+function resolveTriggerSourceSegment(cfg: Record<string, unknown>): TriggerSourceSegment {
+  const rawSources = Array.isArray(cfg.sources)
+    ? cfg.sources
+        .map((s) => String(s).trim().toLowerCase())
+        .filter((s) => Boolean(s) && s !== '*')
+    : typeof cfg.source === 'string' && cfg.source.trim() && cfg.source.trim() !== '*'
+      ? [cfg.source.trim().toLowerCase()]
+      : [];
+  const hasSlack = rawSources.includes('slack');
+  const hasGitHub = rawSources.includes('github');
+  if (hasGitHub && !hasSlack) return 'github';
+  if (hasSlack && !hasGitHub) return 'slack';
+  return 'any';
+}
+
+function TriggerModalSection({
+  cfg,
+  onPatchConfig,
+  toggleArrayValue,
+}: {
+  cfg: Record<string, unknown>;
+  onPatchConfig: (patch: Record<string, unknown>) => void;
+  toggleArrayValue: (key: string, val: string, currentList: string[]) => void;
+}) {
+  const sourceSegment = resolveTriggerSourceSegment(cfg);
+  const showSlack = sourceSegment === 'any' || sourceSegment === 'slack';
+  const showGitHub = sourceSegment === 'any' || sourceSegment === 'github';
+
+  const currentKinds = Array.isArray(cfg.channel_kinds)
+    ? cfg.channel_kinds.map(String)
+    : [];
+  const currentGhEvents = Array.isArray(cfg.github_events)
+    ? cfg.github_events.map(String)
+    : [];
+
+  const externalReposJoined = Array.isArray(cfg.repos)
+    ? cfg.repos.map(String).join(', ')
+    : typeof cfg.repo === 'string'
+      ? cfg.repo
+      : '';
+  const [reposInput, setReposInput] = useState(externalReposJoined);
+
+  useEffect(() => {
+    const parsedLocal = reposInput
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .join(', ');
+    if (parsedLocal !== externalReposJoined) {
+      setReposInput(externalReposJoined);
+    }
+  }, [externalReposJoined]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const handleSelectSourceSegment = (next: TriggerSourceSegment) => {
+    if (next === sourceSegment) return;
+    if (next === 'any') {
+      onPatchConfig({ sources: [] });
+      return;
+    }
+    if (next === 'slack') {
+      const existingSlack = currentKinds.filter((k) => !k.startsWith('github_'));
+      onPatchConfig({
+        sources: ['slack'],
+        channel_kinds:
+          existingSlack.length > 0
+            ? existingSlack
+            : ['dm', 'public_channel', 'private_channel'],
+        repos: [],
+        github_events: [],
+        only_authored_by_me: false,
+      });
+      return;
+    }
+    const existingGh = currentKinds.filter((k) => k.startsWith('github_'));
+    onPatchConfig({
+      sources: ['github'],
+      channels: [],
+      channel_kinds:
+        existingGh.length > 0
+          ? existingGh
+          : ['github_pr', 'github_issue', 'github_branch'],
+    });
   };
 
   return (
-    <div className="flex flex-col gap-4">
-      {/* 1. TRIGGER */}
-      {node.type === 'trigger' && (
+    <>
+      {/* Segmented Source Selector */}
+      <div>
+        <label className="mb-1.5 block text-[11.5px] font-medium text-ink-secondary">
+          Fonte
+        </label>
+        <div className="grid grid-cols-3 gap-1 rounded-lg border border-line bg-canvas p-1">
+          {(
+            [
+              { id: 'any', label: 'Qualquer' },
+              { id: 'slack', label: 'Slack' },
+              { id: 'github', label: 'GitHub' },
+            ] as const
+          ).map((opt) => {
+            const active = sourceSegment === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => handleSelectSourceSegment(opt.id)}
+                className={`h-7 rounded-md text-[12px] font-medium transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-elevated font-semibold text-ink shadow-xs'
+                    : 'text-ink-secondary hover:text-ink'
+                }`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Slack Controls (when Slack or Qualquer is active) */}
+      {showSlack ? (
         <>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
@@ -4161,55 +4399,194 @@ function NodeModalForm({
 
           <div>
             <label className="mb-1.5 block text-[11.5px] font-medium text-ink-secondary">
-              Tipos de conversa
+              Tipos de conversa (Slack)
             </label>
             <div className="grid grid-cols-2 gap-2 rounded-lg border border-line-subtle bg-canvas p-2.5">
-              {(['dm', 'mpim', 'public_channel', 'private_channel'] as const).map((kind) => {
-                const current = Array.isArray(cfg.channel_kinds)
-                  ? cfg.channel_kinds.map(String)
-                  : [];
-                return (
-                  <label
-                    key={kind}
-                    className="inline-flex items-center gap-2 text-[12px] text-ink cursor-pointer select-none"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={current.includes(kind)}
-                      onChange={() => toggleArrayValue('channel_kinds', kind, current)}
-                      className="h-3.5 w-3.5 accent-accent cursor-pointer"
-                    />
-                    <span>{CHANNEL_KIND_LABELS[kind]}</span>
-                  </label>
-                );
-              })}
+              {SLACK_CHANNEL_KINDS.map((kind) => (
+                <label
+                  key={kind}
+                  className="inline-flex items-center gap-2 text-[12px] text-ink cursor-pointer select-none"
+                >
+                  <input
+                    type="checkbox"
+                    checked={currentKinds.includes(kind)}
+                    onChange={() => toggleArrayValue('channel_kinds', kind, currentKinds)}
+                    className="h-3.5 w-3.5 accent-accent cursor-pointer"
+                  />
+                  <span>{CHANNEL_KIND_LABELS[kind]}</span>
+                </label>
+              ))}
+            </div>
+          </div>
+        </>
+      ) : (
+        <div>
+          <label className="mb-1 block text-[11.5px] font-medium text-ink-secondary">
+            Perfis / Workspaces
+          </label>
+          <input
+            type="text"
+            value={
+              Array.isArray(cfg.workspaces)
+                ? cfg.workspaces.join(', ')
+                : typeof cfg.workspace === 'string'
+                  ? cfg.workspace
+                  : '*'
+            }
+            onChange={(e) => {
+              const list = e.target.value
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean);
+              onPatchConfig({ workspaces: list.length > 0 ? list : ['*'] });
+            }}
+            placeholder="*"
+            className="h-8 w-full rounded-md border border-line bg-canvas px-2.5 font-mono text-[12px] text-ink outline-none focus:border-accent"
+          />
+        </div>
+      )}
+
+      {/* GitHub Trigger Controls (when GitHub or Qualquer is active) */}
+      {showGitHub && (
+        <>
+          <div>
+            <label className="mb-1.5 block text-[11.5px] font-medium text-ink-secondary">
+              Tipos no GitHub
+            </label>
+            <div className="grid grid-cols-1 gap-2 rounded-lg border border-line-subtle bg-canvas p-2.5 sm:grid-cols-3">
+              {GITHUB_CHANNEL_KINDS.map((item) => (
+                <label
+                  key={item.id}
+                  className="inline-flex items-center gap-2 text-[12px] text-ink cursor-pointer select-none"
+                >
+                  <input
+                    type="checkbox"
+                    checked={currentKinds.includes(item.id)}
+                    onChange={() =>
+                      toggleArrayValue('channel_kinds', item.id, currentKinds)
+                    }
+                    className="h-3.5 w-3.5 accent-accent cursor-pointer"
+                  />
+                  <span>{item.label}</span>
+                </label>
+              ))}
             </div>
           </div>
 
-          <div className="flex flex-wrap gap-4">
-            <label className="inline-flex items-center gap-2 text-[12px] text-ink-secondary cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={Boolean(cfg.require_mention)}
-                onChange={(e) => onPatchConfig({ require_mention: e.target.checked })}
-                className="h-3.5 w-3.5 accent-accent cursor-pointer"
-              />
-              <span>Exigir @menção</span>
+          <div>
+            <label className="mb-1.5 block text-[11.5px] font-medium text-ink-secondary">
+              Eventos GitHub{' '}
+              <span className="font-normal text-ink-muted">(vazio = qualquer evento)</span>
             </label>
-
-            <label className="inline-flex items-center gap-2 text-[12px] text-ink-secondary cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={Boolean(cfg.ignore_self_last_message)}
-                onChange={(e) =>
-                  onPatchConfig({ ignore_self_last_message: e.target.checked })
-                }
-                className="h-3.5 w-3.5 accent-accent cursor-pointer"
-              />
-              <span>Ignorar própria mensagem</span>
-            </label>
+            <div className="grid grid-cols-1 gap-2 rounded-lg border border-line-subtle bg-canvas p-2.5 sm:grid-cols-2">
+              {GITHUB_TRIGGER_EVENTS.map((ev) => (
+                <label
+                  key={ev.id}
+                  className="inline-flex items-center gap-2 text-[12px] text-ink cursor-pointer select-none"
+                >
+                  <input
+                    type="checkbox"
+                    checked={currentGhEvents.includes(ev.id)}
+                    onChange={() =>
+                      toggleArrayValue('github_events', ev.id, currentGhEvents)
+                    }
+                    className="h-3.5 w-3.5 accent-accent cursor-pointer"
+                  />
+                  <span>{ev.label}</span>
+                </label>
+              ))}
+            </div>
           </div>
+
+          <div>
+            <label className="mb-1 block text-[11.5px] font-medium text-ink-secondary">
+              Repositórios (ex: owner/repo) — vazio = todos
+            </label>
+            <input
+              type="text"
+              value={reposInput}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setReposInput(raw);
+                const list = raw
+                  .split(',')
+                  .map((s) => s.trim())
+                  .filter(Boolean);
+                onPatchConfig({ repos: list });
+              }}
+              placeholder="owner/repo-a, owner/repo-b"
+              className="h-8 w-full rounded-md border border-line bg-canvas px-2.5 font-mono text-[12px] text-ink outline-none focus:border-accent"
+            />
+          </div>
+
+          <label className="inline-flex items-center gap-2 text-[12px] text-ink-secondary cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={Boolean(cfg.only_authored_by_me)}
+              onChange={(e) =>
+                onPatchConfig({ only_authored_by_me: e.target.checked })
+              }
+              className="h-3.5 w-3.5 accent-accent cursor-pointer"
+            />
+            <span>Apenas meus PRs e branches</span>
+          </label>
         </>
+      )}
+
+      <div className="flex flex-wrap gap-4">
+        <label className="inline-flex items-center gap-2 text-[12px] text-ink-secondary cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={Boolean(cfg.require_mention)}
+            onChange={(e) => onPatchConfig({ require_mention: e.target.checked })}
+            className="h-3.5 w-3.5 accent-accent cursor-pointer"
+          />
+          <span>Exigir @menção</span>
+        </label>
+
+        <label className="inline-flex items-center gap-2 text-[12px] text-ink-secondary cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={Boolean(cfg.ignore_self_last_message)}
+            onChange={(e) =>
+              onPatchConfig({ ignore_self_last_message: e.target.checked })
+            }
+            className="h-3.5 w-3.5 accent-accent cursor-pointer"
+          />
+          <span>Ignorar própria mensagem</span>
+        </label>
+      </div>
+    </>
+  );
+}
+
+function NodeModalForm({
+  node,
+  agents,
+  availableSignals,
+  availableDocFiles,
+  availableProjects,
+  lastTrace,
+  onPatchConfig,
+}: NodeModalFormProps) {
+  const cfg = node.config || {};
+
+  const toggleArrayValue = (key: string, val: string, currentList: string[]) => {
+    const next = currentList.includes(val)
+      ? currentList.filter((item) => item !== val)
+      : [...currentList, val];
+    onPatchConfig({ [key]: next });
+  };
+
+  return (
+    <div className="flex flex-col gap-4">
+      {/* 1. TRIGGER */}
+      {node.type === 'trigger' && (
+        <TriggerModalSection
+          cfg={cfg}
+          onPatchConfig={onPatchConfig}
+          toggleArrayValue={toggleArrayValue}
+        />
       )}
 
       {/* 2. CONTEXT */}
@@ -5112,6 +5489,8 @@ function ActionDraftDetailCard({
 
   const replyText =
     (typeof payload.text === 'string' && payload.text) ||
+    (typeof payload.body === 'string' && payload.body) ||
+    (typeof payload.comment === 'string' && payload.comment) ||
     (typeof payload.draft_text === 'string' && payload.draft_text) ||
     (typeof payload.message === 'string' && payload.message) ||
     '';
@@ -5197,7 +5576,9 @@ function ActionDraftDetailCard({
         </div>
       )}
 
-      {(kind === 'slack_reply' || kind === 'slack_outreach') && (
+      {(kind === 'slack_reply' ||
+        kind === 'slack_outreach' ||
+        kind === 'github_comment') && (
         <div className="flex flex-col gap-1.5 pt-0.5">
           <div className="flex flex-wrap items-center gap-1.5">
             {typeof payload.channel === 'string' && payload.channel && (
@@ -5205,7 +5586,13 @@ function ActionDraftDetailCard({
                 {payload.channel}
               </span>
             )}
-            {emoji && (
+            {typeof payload.repo === 'string' && payload.repo && (
+              <span className="rounded border border-line-subtle bg-canvas px-1.5 py-0.5 font-mono text-[10.5px] text-ink-secondary">
+                {payload.repo}
+                {typeof payload.number === 'number' ? `#${payload.number}` : ''}
+              </span>
+            )}
+            {kind !== 'github_comment' && emoji && (
               <span className="rounded border border-line-subtle bg-canvas px-1.5 py-0.5 font-mono text-[10.5px] text-ink">
                 :{emoji.replace(/^:|:$/g, '')}:
               </span>
@@ -5235,6 +5622,7 @@ function ActionDraftDetailCard({
       {kind !== 'litchi_workspace' &&
         kind !== 'slack_reply' &&
         kind !== 'slack_outreach' &&
+        kind !== 'github_comment' &&
         kind !== 'slack_reaction' &&
         kind !== 'memory_fact' &&
         (summaryText || replyText) && (
@@ -5414,7 +5802,7 @@ function NodeInputInspectorColumn({
           <div className="flex flex-wrap items-center gap-1.5">
             {typeof inp.channel === 'string' && inp.channel && (
               <span className="rounded bg-elevated px-1.5 py-0.5 font-mono text-[11px] font-semibold text-ink">
-                {formatChannelTitle(inp.channel, asSlackChannelKind(inp.channel_kind))}
+                {formatChannelTitle(inp.channel, asThreadChannelKind(inp.channel_kind))}
               </span>
             )}
             {typeof inp.workspace === 'string' && inp.workspace && (
@@ -5674,7 +6062,7 @@ function NodeOutputInspectorColumn({
         <div className="flex flex-wrap gap-1.5">
           {typeof out.channel === 'string' && out.channel && (
             <span className="rounded-md border border-line-subtle bg-surface px-2 py-0.5 font-mono text-[11px] text-ink">
-              {formatChannelTitle(out.channel, asSlackChannelKind(out.channel_kind))}
+              {formatChannelTitle(out.channel, asThreadChannelKind(out.channel_kind))}
             </span>
           )}
           {typeof out.workspace === 'string' && out.workspace && (

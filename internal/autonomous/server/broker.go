@@ -17,15 +17,61 @@ type RunStreamEnvelope struct {
 	Preview     *hub.PreviewResponse     `json:"preview,omitempty"`
 }
 
-// RunBroker provides in-memory pub/sub per runID for real-time WebSocket updates.
+// RunBroker provides in-memory pub/sub per runID for real-time WebSocket updates,
+// plus global cross-run observers for control-plane lifecycle bridges.
 type RunBroker struct {
-	mu   sync.RWMutex
-	subs map[string]map[chan RunStreamEnvelope]struct{}
+	mu        sync.RWMutex
+	subs      map[string]map[chan RunStreamEnvelope]struct{}
+	nextObsID uint64
+	observers map[uint64]func(RunStreamEnvelope)
 }
 
 func NewRunBroker() *RunBroker {
 	return &RunBroker{
-		subs: make(map[string]map[chan RunStreamEnvelope]struct{}),
+		subs:      make(map[string]map[chan RunStreamEnvelope]struct{}),
+		observers: make(map[uint64]func(RunStreamEnvelope)),
+	}
+}
+
+// RegisterObserver registers a callback invoked safely on every PublishRun and
+// PublishEvent call across all runs, returning an idempotent unregister function.
+func (b *RunBroker) RegisterObserver(fn func(RunStreamEnvelope)) func() {
+	if b == nil || fn == nil {
+		return func() {}
+	}
+	b.mu.Lock()
+	b.nextObsID++
+	id := b.nextObsID
+	b.observers[id] = fn
+	b.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			b.mu.Lock()
+			delete(b.observers, id)
+			b.mu.Unlock()
+		})
+	}
+}
+
+func (b *RunBroker) notifyObservers(env RunStreamEnvelope) {
+	b.mu.RLock()
+	if len(b.observers) == 0 {
+		b.mu.RUnlock()
+		return
+	}
+	fns := make([]func(RunStreamEnvelope), 0, len(b.observers))
+	for _, fn := range b.observers {
+		fns = append(fns, fn)
+	}
+	b.mu.RUnlock()
+
+	for _, fn := range fns {
+		func(cb func(RunStreamEnvelope)) {
+			defer func() { _ = recover() }()
+			cb(env)
+		}(fn)
 	}
 }
 
@@ -79,10 +125,12 @@ func (b *RunBroker) PublishRun(run *autostore.AgentRun) {
 		return
 	}
 	cp := *run
-	b.Publish(run.ID, RunStreamEnvelope{
+	env := RunStreamEnvelope{
 		Kind: "run",
 		Run:  &cp,
-	})
+	}
+	b.Publish(run.ID, env)
+	b.notifyObservers(env)
 }
 
 func (b *RunBroker) PublishEnvironment(runID string, env *hub.EnvironmentResponse) {
@@ -101,10 +149,19 @@ func (b *RunBroker) PublishEvent(runID string, ev *autostore.RunEvent) {
 		return
 	}
 	cp := *ev
-	b.Publish(runID, RunStreamEnvelope{
+	if cp.RunID == "" {
+		cp.RunID = runID
+	}
+	targetRunID := runID
+	if targetRunID == "" {
+		targetRunID = cp.RunID
+	}
+	env := RunStreamEnvelope{
 		Kind:  "event",
 		Event: &cp,
-	})
+	}
+	b.Publish(targetRunID, env)
+	b.notifyObservers(env)
 }
 
 func (b *RunBroker) PublishArtifact(runID string, art *autostore.Artifact) {

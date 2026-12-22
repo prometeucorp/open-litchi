@@ -307,13 +307,16 @@ done
 	for _, ev := range events {
 		switch ev.Type {
 		case aprotocol.EventLog:
-			if ev.Payload["subtype"] == "init" && ev.Payload["conversation_id"] == "conv-agy-1" && ev.Payload["model"] == "gemini-3.1-pro-preview" {
+			if ev.Payload["subtype"] == "init" && ev.Payload["cli_adapter"] == "antigravity" && ev.Payload["conversation_id"] == "conv-agy-1" && ev.Payload["model"] == "gemini-3.1-pro-preview" {
 				sawInit = true
 			}
-			if ev.Payload["subtype"] == "result" && ev.Payload["status"] == "SUCCESS" && ev.Payload["usage"] != nil {
+			if ev.Payload["subtype"] == "result" && ev.Payload["cli_adapter"] == "antigravity" && ev.Payload["status"] == "SUCCESS" && ev.Payload["usage"] != nil {
 				sawUsageLog = true
 			}
 		case aprotocol.EventAssistantMessage:
+			if ev.Payload["cli_adapter"] != "antigravity" || ev.Payload["model"] != "gemini-3.1-pro-preview" {
+				t.Errorf("expected cli_adapter=antigravity and model=gemini-3.1-pro-preview on assistant_message, got %+v", ev.Payload)
+			}
 			assistantMsgs = append(assistantMsgs, stringField(ev.Payload, "text"))
 		case aprotocol.EventToolCall:
 			toolCalls = append(toolCalls, ev.Payload)

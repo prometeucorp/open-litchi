@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/prometeucorp/open-litchi/internal/brain/agents"
 	"github.com/prometeucorp/open-litchi/internal/brain/chat"
 	"github.com/prometeucorp/open-litchi/internal/brain/circuit"
+	braingithub "github.com/prometeucorp/open-litchi/internal/brain/github"
 	"github.com/prometeucorp/open-litchi/internal/brain/jev"
 	brainslack "github.com/prometeucorp/open-litchi/internal/brain/slack"
 	brainstore "github.com/prometeucorp/open-litchi/internal/brain/store"
@@ -27,6 +29,7 @@ type Config struct {
 	BrainDir        string
 	WorkspaceBridge circuit.WorkspaceBridge
 	SlackClient     *brainslack.Client
+	GitHubClient    *braingithub.Client
 	JevClient       *jev.Client
 	AgentRunner     *agents.Runner
 	ChatProvider    chat.Provider
@@ -48,24 +51,33 @@ type liveThreadJob struct {
 	latestMsgs []brainstore.ThreadMessage
 }
 
-// Module implements Layer 3 Brain Core (multi-workspace Slack integration, disk-synced
+// Module implements Layer 3 Brain Core (multi-workspace Slack & GitHub integration, disk-synced
 // cognitive circuits, Jev/Agent triage, Oversee queue, and 1:1 workspace dispatch) on top of *hub.Hub.
 type Module struct {
-	hub         *hub.Hub
-	cfg         Config
-	brainDir    string
-	store       *brainstore.Store
-	workspace   *workspace.Manager
-	engine      *circuit.Engine
-	agentRunner *agents.Runner
-	chatMgr     *chat.Manager
-	broker      *BrainBroker
-	slackMgr    *brainslack.Manager
+	hub             *hub.Hub
+	cfg             Config
+	brainDir        string
+	store           *brainstore.Store
+	workspace       *workspace.Manager
+	workspaceBridge circuit.WorkspaceBridge
+	engine          *circuit.Engine
+	agentRunner     *agents.Runner
+	chatMgr         *chat.Manager
+	broker          *BrainBroker
+	slackMgr        *brainslack.Manager
+	githubMgr       *braingithub.Manager
 
 	statusSignalCh chan struct{}
 
 	loginMu  sync.Mutex
 	loginJob LoginJobStatus
+
+	ghDetectMu          sync.Mutex
+	ghDetectedUser      *braingithub.GitHubUser
+	ghDetectedAuth      string
+	ghDetectedAt        time.Time
+	ghDetectedVaultFlag bool
+	ghDetectedCLIFlag   bool
 
 	liveMu          sync.Mutex
 	liveThreads     map[string]*liveThreadJob
@@ -146,6 +158,13 @@ func Attach(h *hub.Hub, cfg Config) (*Module, error) {
 		return lookupSecretCtx(h.Context(), key)
 	}
 
+	ghCli := cfg.GitHubClient
+	if ghCli == nil {
+		ghCli = braingithub.NewClient(braingithub.ClientOptions{
+			LookupSecret: lookupSecretCtx,
+		})
+	}
+
 	runner := cfg.AgentRunner
 	if runner == nil {
 		runner = agents.NewRunner(lookupSecretSync)
@@ -157,6 +176,7 @@ func Attach(h *hub.Hub, cfg Config) (*Module, error) {
 		JevClient:       cfg.JevClient,
 		AgentRunner:     runner,
 		SlackClient:     cli,
+		GitHubClient:    ghCli,
 		WorkspaceBridge: cfg.WorkspaceBridge,
 		LookupSecret:    lookupSecretCtx,
 	})
@@ -167,6 +187,7 @@ func Attach(h *hub.Hub, cfg Config) (*Module, error) {
 		brainDir:        wsMgr.Dir(),
 		store:           bs,
 		workspace:       wsMgr,
+		workspaceBridge: cfg.WorkspaceBridge,
 		engine:          eng,
 		agentRunner:     runner,
 		broker:          NewBrainBroker(),
@@ -205,39 +226,60 @@ func Attach(h *hub.Hub, cfg Config) (*Module, error) {
 		OnStatusChange: func() {
 			m.requestStatusBroadcast()
 		},
-		OnThreadUpsert: func(thread *brainstore.IncomingThread, messages []brainstore.ThreadMessage, removedThreadIDs []string, stage string) {
-			if thread == nil {
-				return
-			}
-			if !strings.EqualFold(strings.TrimSpace(stage), "sync") && latestThreadMessageIsSelf(messages) {
-				m.supersedePendingRepliesOnSelfMessage(h.Context(), thread.ID)
-			}
-			tv := m.enrichSingleThread(h.Context(), *thread)
-			var removedCopy []string
-			if len(removedThreadIDs) > 0 {
-				removedCopy = append([]string(nil), removedThreadIDs...)
-			}
-			unread, _ := m.store.TotalUnreadCount(h.Context())
-			pending, _ := m.store.PendingOverseeCount(h.Context())
-			m.broker.Publish(BrainStreamEnvelope{
-				Kind:                "thread_upsert",
-				Thread:              &tv,
-				Messages:            messages,
-				RemovedThreadIDs:    removedCopy,
-				Stage:               stage,
-				UnreadTotal:         unread,
-				PendingOverseeTotal: &pending,
-			})
-
-			m.maybeTriggerLiveBrain(*thread, messages, stage)
-		},
+		OnThreadUpsert: m.onIncomingThreadUpsert,
 	})
 	if err != nil {
 		return nil, err
 	}
 	m.slackMgr = mgr
-
 	h.RegisterCloseHook(m.slackMgr.Close)
+
+	var listProjectRepos func(ctx context.Context) ([]string, error)
+	if cfg.WorkspaceBridge != nil {
+		listProjectRepos = func(ctx context.Context) ([]string, error) {
+			projects, pErr := cfg.WorkspaceBridge.ListProjects(ctx)
+			if pErr != nil {
+				return nil, pErr
+			}
+			seen := make(map[string]struct{})
+			repos := make([]string, 0, len(projects))
+			add := func(raw string) {
+				norm := normalizeProjectRepoRef(raw)
+				if norm == "" {
+					return
+				}
+				key := strings.ToLower(norm)
+				if _, dup := seen[key]; dup {
+					return
+				}
+				seen[key] = struct{}{}
+				repos = append(repos, norm)
+			}
+			for _, p := range projects {
+				add(p.RepoURL)
+				for _, u := range p.RepoURLs {
+					add(u)
+				}
+			}
+			return repos, nil
+		}
+	}
+
+	ghMgr, err := braingithub.NewManager(h.Context(), braingithub.ManagerOptions{
+		Store:            bs,
+		Client:           ghCli,
+		ListProjectRepos: listProjectRepos,
+		OnStatusChange: func() {
+			m.requestStatusBroadcast()
+		},
+		OnThreadUpsert: m.onIncomingThreadUpsert,
+	})
+	if err != nil {
+		return nil, err
+	}
+	m.githubMgr = ghMgr
+	h.RegisterCloseHook(m.githubMgr.Close)
+
 	m.registerRoutes()
 	h.SetBrainEnabled(true)
 
@@ -251,7 +293,80 @@ func Attach(h *hub.Hub, cfg Config) (*Module, error) {
 		}
 	})
 
+	h.SpawnBackground(func() {
+		rCtx, cancel := context.WithTimeout(h.Context(), 10*time.Second)
+		defer cancel()
+		if err := m.githubMgr.Reconcile(rCtx); err != nil && h.Context().Err() == nil {
+			log.Printf("[brain] initial github account reconcile failed: %v", err)
+		}
+	})
+
 	return m, nil
+}
+
+func (m *Module) onIncomingThreadUpsert(
+	thread *brainstore.IncomingThread,
+	messages []brainstore.ThreadMessage,
+	removedThreadIDs []string,
+	stage string,
+) {
+	if thread == nil {
+		return
+	}
+	if !strings.EqualFold(strings.TrimSpace(stage), "sync") && latestThreadMessageIsSelf(messages) {
+		m.supersedePendingRepliesOnSelfMessage(m.hub.Context(), thread.ID)
+	}
+	tv := m.enrichSingleThread(m.hub.Context(), *thread)
+	var removedCopy []string
+	if len(removedThreadIDs) > 0 {
+		removedCopy = append([]string(nil), removedThreadIDs...)
+	}
+	unread, _ := m.store.TotalUnreadCount(m.hub.Context())
+	pending, _ := m.store.PendingOverseeCount(m.hub.Context())
+	activeTotal := m.countActiveWorkspaces(m.hub.Context(), "", "")
+	m.broker.Publish(BrainStreamEnvelope{
+		Kind:                  "thread_upsert",
+		Thread:                &tv,
+		Messages:              messages,
+		RemovedThreadIDs:      removedCopy,
+		Stage:                 stage,
+		UnreadTotal:           unread,
+		PendingOverseeTotal:   &pending,
+		ActiveWorkspacesTotal: &activeTotal,
+	})
+
+	m.maybeTriggerLiveBrain(*thread, messages, stage)
+}
+
+func normalizeProjectRepoRef(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.TrimRight(s, "/")
+	s = strings.TrimSuffix(s, ".git")
+
+	if strings.HasPrefix(s, "git@") {
+		if idx := strings.Index(s, ":"); idx >= 0 {
+			pathPart := strings.Trim(s[idx+1:], "/")
+			parts := strings.Split(pathPart, "/")
+			if len(parts) >= 2 && parts[len(parts)-2] != "" && parts[len(parts)-1] != "" {
+				return parts[len(parts)-2] + "/" + parts[len(parts)-1]
+			}
+		}
+	}
+
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil && u.Path != "" {
+			pathPart := strings.Trim(strings.TrimSuffix(u.Path, ".git"), "/")
+			parts := strings.Split(pathPart, "/")
+			if len(parts) >= 2 && parts[len(parts)-2] != "" && parts[len(parts)-1] != "" {
+				return parts[len(parts)-2] + "/" + parts[len(parts)-1]
+			}
+		}
+	}
+
+	return strings.Trim(s, "/")
 }
 
 func (m *Module) registerRoutes() {
@@ -276,14 +391,26 @@ func (m *Module) registerRoutes() {
 	h.RegisterProtectedRoute("POST /api/v1/brain/slack/sync-recent", http.HandlerFunc(m.handleSyncRecent))
 	h.RegisterProtectedRoute("POST /api/v1/brain/slack/open", http.HandlerFunc(m.handleOpenInSlack))
 
+	// GitHub Setup, Account Polling & Recent Sync.
+	h.RegisterProtectedRoute("GET /api/v1/brain/github/status", http.HandlerFunc(m.handleGitHubStatus))
+	h.RegisterProtectedRoute("PATCH /api/v1/brain/github/accounts/{profile}", http.HandlerFunc(m.handleUpdateGitHubAccount))
+	h.RegisterProtectedRoute("POST /api/v1/brain/github/accounts/{profile}/verify", http.HandlerFunc(m.handleVerifyGitHubAccount))
+	h.RegisterProtectedRoute("POST /api/v1/brain/github/accounts/{profile}/sync", http.HandlerFunc(m.handleSyncGitHubAccount))
+	h.RegisterProtectedRoute("DELETE /api/v1/brain/github/accounts/{profile}", http.HandlerFunc(m.handleDeleteGitHubAccount))
+	h.RegisterProtectedRoute("POST /api/v1/brain/github/sync-recent", http.HandlerFunc(m.handleGitHubSyncRecent))
+
 	// Brain Incoming Threads Feed.
 	h.RegisterProtectedRoute("GET /api/v1/brain/threads", http.HandlerFunc(m.handleListThreads))
 	h.RegisterProtectedRoute("DELETE /api/v1/brain/threads", http.HandlerFunc(m.handleClearThreads))
 	h.RegisterProtectedRoute("POST /api/v1/brain/threads/read-all", http.HandlerFunc(m.handleMarkAllThreadsRead))
 	h.RegisterProtectedRoute("GET /api/v1/brain/threads/{id}", http.HandlerFunc(m.handleGetThread))
+	h.RegisterProtectedRoute("DELETE /api/v1/brain/threads/{id}", http.HandlerFunc(m.handleDeleteThread))
 	h.RegisterProtectedRoute("POST /api/v1/brain/threads/{id}/hydrate", http.HandlerFunc(m.handleHydrateThread))
 	h.RegisterProtectedRoute("POST /api/v1/brain/threads/{id}/read", http.HandlerFunc(m.handleMarkThreadRead))
 	h.RegisterProtectedRoute("POST /api/v1/brain/threads/{id}/process", http.HandlerFunc(m.handleProcessThread))
+	h.RegisterProtectedRoute("POST /api/v1/brain/threads/{id}/workspace/followup", http.HandlerFunc(m.handleWorkspaceFollowup))
+	h.RegisterProtectedRoute("DELETE /api/v1/brain/threads/{id}/workspace", http.HandlerFunc(m.handleDeleteThreadWorkspace))
+	h.RegisterProtectedRoute("POST /api/v1/brain/threads/{id}/github/comment", http.HandlerFunc(m.handlePostGitHubThreadComment))
 
 	// Brain Circuit Engine, Config, Context Docs, Agents, Oversee Actions & Calibration Cases.
 	h.RegisterProtectedRoute("GET /api/v1/brain/config", http.HandlerFunc(m.handleGetBrainConfig))
@@ -328,9 +455,10 @@ func (m *Module) registerRoutes() {
 	h.RegisterProtectedRoute("GET /ws/v1/brain/events", http.HandlerFunc(m.handleBrainEventsWS))
 }
 
-func (m *Module) Store() *brainstore.Store          { return m.store }
-func (m *Module) Workspace() *workspace.Manager     { return m.workspace }
-func (m *Module) Engine() *circuit.Engine           { return m.engine }
-func (m *Module) ChatManager() *chat.Manager        { return m.chatMgr }
-func (m *Module) Broker() *BrainBroker              { return m.broker }
-func (m *Module) SlackManager() *brainslack.Manager { return m.slackMgr }
+func (m *Module) Store() *brainstore.Store            { return m.store }
+func (m *Module) Workspace() *workspace.Manager       { return m.workspace }
+func (m *Module) Engine() *circuit.Engine             { return m.engine }
+func (m *Module) ChatManager() *chat.Manager          { return m.chatMgr }
+func (m *Module) Broker() *BrainBroker                { return m.broker }
+func (m *Module) SlackManager() *brainslack.Manager   { return m.slackMgr }
+func (m *Module) GitHubManager() *braingithub.Manager { return m.githubMgr }

@@ -70,9 +70,12 @@ export function LeaseBadge({ lease, compact = true, onClick }: LeaseBadgeProps) 
       return (
         <button
           type="button"
-          onClick={onClick}
+          onClick={(e) => {
+            e.stopPropagation();
+            onClick();
+          }}
           className="cursor-pointer transition-opacity hover:opacity-85"
-          title="Inspect active autonomous run"
+          title="Open autonomous run"
         >
           {content}
         </button>

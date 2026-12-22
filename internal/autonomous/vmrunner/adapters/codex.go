@@ -31,6 +31,7 @@ type CodexAdapter struct {
 	bin         string
 	started     bool
 	threadID    string
+	model       string
 	activeCmd   *exec.Cmd
 	turnCh      chan string
 	cancel      context.CancelFunc
@@ -340,14 +341,22 @@ func (a *CodexAdapter) handleStdoutLine(line string, sawTerminal *atomic.Bool) {
 	if tid := stringField(raw, "thread_id"); tid != "" {
 		a.setThreadID(tid)
 	}
+	if m := strings.TrimSpace(stringField(raw, "model")); m != "" {
+		a.setModel(m)
+	}
 
 	typ := stringField(raw, "type")
 	switch typ {
 	case "thread.started":
-		a.emitEvent(aprotocol.EventLog, map[string]any{
-			"subtype":   "thread.started",
-			"thread_id": stringField(raw, "thread_id"),
-		})
+		meta := map[string]any{
+			"subtype":     "thread.started",
+			"cli_adapter": "codex",
+			"thread_id":   stringField(raw, "thread_id"),
+		}
+		if model := a.getModel(); model != "" {
+			meta["model"] = SanitizeString(model)
+		}
+		a.emitEvent(aprotocol.EventLog, meta)
 
 	case "turn.started":
 		a.emitEvent(aprotocol.EventLog, map[string]any{"subtype": "turn.started"})
@@ -379,7 +388,7 @@ func (a *CodexAdapter) handleStdoutLine(line string, sawTerminal *atomic.Bool) {
 
 	case "assistant":
 		if text := stringField(raw, "text"); text != "" {
-			a.emitEvent(aprotocol.EventAssistantMessage, map[string]any{"text": SanitizeString(text)})
+			a.emitAssistantMessage(text)
 		}
 
 	case "tool_call", "tool_use":
@@ -426,9 +435,7 @@ func (a *CodexAdapter) handleCodexItem(eventType string, item map[string]any) {
 			text = stringField(item, "content")
 		}
 		if strings.TrimSpace(text) != "" {
-			a.emitEvent(aprotocol.EventAssistantMessage, map[string]any{
-				"text": SanitizeString(text),
-			})
+			a.emitAssistantMessage(text)
 		}
 
 	case "reasoning":
@@ -506,6 +513,29 @@ func (a *CodexAdapter) setThreadID(id string) {
 	a.mu.Lock()
 	a.threadID = id
 	a.mu.Unlock()
+}
+
+func (a *CodexAdapter) setModel(model string) {
+	a.mu.Lock()
+	a.model = model
+	a.mu.Unlock()
+}
+
+func (a *CodexAdapter) getModel() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.model
+}
+
+func (a *CodexAdapter) emitAssistantMessage(text string) {
+	payload := map[string]any{
+		"text":        SanitizeString(text),
+		"cli_adapter": "codex",
+	}
+	if model := a.getModel(); model != "" {
+		payload["model"] = SanitizeString(model)
+	}
+	a.emitEvent(aprotocol.EventAssistantMessage, payload)
 }
 
 func (a *CodexAdapter) configureCodexMCP(cfg StartConfig) error {

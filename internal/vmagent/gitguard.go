@@ -85,7 +85,62 @@ func InstallPrePushHook(repoDir string, protected []string) error {
 	script.WriteString("#!/bin/sh\n")
 	script.WriteString("# Managed by open-litchi git guardrails. Do not remove.\n")
 	script.WriteString("set -eu\n\n")
-	script.WriteString("ZERO_SHA=\"" + zeroGitSHA + "\"\n\n")
+	script.WriteString("ZERO_SHA=\"" + zeroGitSHA + "\"\n")
+	script.WriteString("remote_name=\"${1:-}\"\n")
+	script.WriteString("remote_url=\"${2:-}\"\n\n")
+	script.WriteString("norm_url() {\n")
+	script.WriteString("  u=\"$1\"\n")
+	script.WriteString("  case \"$u\" in\n")
+	script.WriteString("    http://*|https://*|ssh://*|git://*)\n")
+	script.WriteString("      scheme=\"${u%%://*}\"\n")
+	script.WriteString("      u=\"${u#*://}\"\n")
+	script.WriteString("      case \"$u\" in\n")
+	script.WriteString("        */*) hostpart=\"${u%%/*}\"; rest=\"${u#*/}\" ;;\n")
+	script.WriteString("        *) hostpart=\"$u\"; rest=\"\" ;;\n")
+	script.WriteString("      esac\n")
+	script.WriteString("      case \"$hostpart\" in\n")
+	script.WriteString("        *@*) hostpart=\"${hostpart#*@}\" ;;\n")
+	script.WriteString("      esac\n")
+	script.WriteString("      case \"$scheme:$hostpart\" in\n")
+	script.WriteString("        http:*:80|[Hh][Tt][Tt][Pp]:*:80) hostpart=\"${hostpart%:80}\" ;;\n")
+	script.WriteString("        https:*:443|[Hh][Tt][Tt][Pp][Ss]:*:443) hostpart=\"${hostpart%:443}\" ;;\n")
+	script.WriteString("        ssh:*:22|[Ss][Ss][Hh]:*:22) hostpart=\"${hostpart%:22}\" ;;\n")
+	script.WriteString("        git:*:9418|[Gg][Ii][Tt]:*:9418) hostpart=\"${hostpart%:9418}\" ;;\n")
+	script.WriteString("      esac\n")
+	script.WriteString("      if [ -n \"$rest\" ]; then u=\"$hostpart/$rest\"; else u=\"$hostpart\"; fi\n")
+	script.WriteString("      u=\"$(printf '%s' \"$u\" | tr '[:upper:]' '[:lower:]')\"\n")
+	script.WriteString("      ;;\n")
+	script.WriteString("    /*|./*|../*|file://*)\n")
+	script.WriteString("      u=\"${u#file://}\"\n")
+	script.WriteString("      ;;\n")
+	script.WriteString("    *:*)\n")
+	script.WriteString("      prefix=\"${u%%:*}\"\n")
+	script.WriteString("      rest=\"${u#*:}\"\n")
+	script.WriteString("      case \"$prefix\" in\n")
+	script.WriteString("        */*) ;;\n")
+	script.WriteString("        *)\n")
+	script.WriteString("          prefix=\"${prefix#*@}\"\n")
+	script.WriteString("          rest=\"${rest#/}\"\n")
+	script.WriteString("          if [ -n \"$rest\" ]; then u=\"$prefix/$rest\"; else u=\"$prefix\"; fi\n")
+	script.WriteString("          u=\"$(printf '%s' \"$u\" | tr '[:upper:]' '[:lower:]')\"\n")
+	script.WriteString("          ;;\n")
+	script.WriteString("      esac\n")
+	script.WriteString("      ;;\n")
+	script.WriteString("  esac\n")
+	script.WriteString("  while [ \"${u%/}\" != \"$u\" ]; do u=\"${u%/}\"; done\n")
+	script.WriteString("  case \"$u\" in\n")
+	script.WriteString("    *.[gG][iI][tT]) u=\"${u%.[gG][iI][tT]}\" ;;\n")
+	script.WriteString("  esac\n")
+	script.WriteString("  while [ \"${u%/}\" != \"$u\" ]; do u=\"${u%/}\"; done\n")
+	script.WriteString("  printf '%s' \"$u\"\n")
+	script.WriteString("}\n\n")
+	script.WriteString("origin_url=\"$(git config --get remote.origin.url 2>/dev/null || true)\"\n")
+	script.WriteString("is_distinct_fork=0\n")
+	script.WriteString("if [ \"$remote_name\" = \"fork\" ] && [ -n \"$remote_url\" ] && [ -n \"$origin_url\" ]; then\n")
+	script.WriteString("  if [ \"$(norm_url \"$remote_url\")\" != \"$(norm_url \"$origin_url\")\" ]; then\n")
+	script.WriteString("    is_distinct_fork=1\n")
+	script.WriteString("  fi\n")
+	script.WriteString("fi\n\n")
 	script.WriteString("is_protected() {\n")
 	script.WriteString("  case \"$1\" in\n")
 	for _, b := range patternParts {
@@ -100,12 +155,14 @@ func InstallPrePushHook(repoDir string, protected []string) error {
 	script.WriteString("  if is_protected \"$branch\"; then\n")
 	script.WriteString("    if [ \"$local_sha\" = \"$ZERO_SHA\" ]; then\n")
 	script.WriteString("      echo \"open-litchi git guardrail: deleting protected branch '$branch' is forbidden\" >&2\n")
+	script.WriteString("      exit 1\n")
 	script.WriteString("    elif [ \"$remote_sha\" != \"$ZERO_SHA\" ] && ! git merge-base --is-ancestor \"$remote_sha\" \"$local_sha\" 2>/dev/null; then\n")
 	script.WriteString("      echo \"open-litchi git guardrail: force-pushing to protected branch '$branch' is forbidden\" >&2\n")
-	script.WriteString("    else\n")
+	script.WriteString("      exit 1\n")
+	script.WriteString("    elif [ \"$is_distinct_fork\" -ne 1 ]; then\n")
 	script.WriteString("      echo \"open-litchi git guardrail: pushing directly to protected branch '$branch' is forbidden\" >&2\n")
+	script.WriteString("      exit 1\n")
 	script.WriteString("    fi\n")
-	script.WriteString("    exit 1\n")
 	script.WriteString("  fi\n")
 	script.WriteString("done\n")
 	script.WriteString("exit 0\n")
@@ -133,6 +190,7 @@ func isSafeBranchToken(b string) bool {
 
 // GitPushOptions configures a guarded git commit & push operation.
 type GitPushOptions struct {
+	Remote            string
 	RemoteBranch      string
 	CommitMessage     string
 	GitToken          string
@@ -147,8 +205,21 @@ type GitPushOutput struct {
 	Pushed    bool
 }
 
+func parseGitNetURL(raw string) (*url.URL, error) {
+	return url.Parse(raw)
+}
+
+func isDistinctForkRemote(ctx context.Context, repoDir string, env []string) bool {
+	originOut, originErr := runGitInDir(ctx, repoDir, env, "remote", "get-url", "origin")
+	forkOut, forkErr := runGitInDir(ctx, repoDir, env, "remote", "get-url", "fork")
+	if originErr != nil || forkErr != nil {
+		return false
+	}
+	return isDistinctForkRepoURL(strings.TrimSpace(originOut), strings.TrimSpace(forkOut))
+}
+
 // SafeGitPush stages/commits pending repository changes when CommitMessage is
-// non-empty, verifies the target branch is NOT protected, and pushes via
+// non-empty, verifies the target branch is NOT protected on origin, and pushes via
 // ephemeral GIT_ASKPASS without ever writing credentials to .git/config or disk.
 func SafeGitPush(ctx context.Context, repoDir string, opts GitPushOptions) (GitPushOutput, error) {
 	if _, err := os.Stat(filepath.Join(repoDir, ".git")); err != nil {
@@ -173,7 +244,27 @@ func SafeGitPush(ctx context.Context, repoDir string, opts GitPushOptions) (GitP
 	if branch == "" || branch == "HEAD" {
 		return GitPushOutput{}, errors.New("cannot push detached HEAD without remote_branch")
 	}
-	if IsProtectedBranch(branch, opts.ProtectedBranches) {
+	if err := validateGitCheckoutArg("branch", branch); err != nil {
+		return GitPushOutput{}, err
+	}
+
+	remote := strings.TrimSpace(opts.Remote)
+	if remote == "" {
+		if cfgOut, err := runGitInDir(ctx, repoDir, baseEnv, "config", "--get", "branch."+branch+".pushRemote"); err == nil {
+			if cand := strings.TrimSpace(cfgOut); cand == "fork" {
+				remote = "fork"
+			}
+		}
+	}
+	if remote == "" {
+		remote = "origin"
+	}
+	if err := validateGitCheckoutArg("remote", remote); err != nil {
+		return GitPushOutput{}, err
+	}
+
+	allowProtectedOnFork := remote == "fork" && isDistinctForkRemote(ctx, repoDir, baseEnv)
+	if !allowProtectedOnFork && IsProtectedBranch(branch, opts.ProtectedBranches) {
 		return GitPushOutput{}, fmt.Errorf("git guardrail: pushing to protected branch %q is forbidden", branch)
 	}
 
@@ -200,7 +291,7 @@ func SafeGitPush(ctx context.Context, repoDir string, opts GitPushOptions) (GitP
 	}
 	commitSHA := strings.TrimSpace(shaOut)
 
-	out, err := runGitWithAuth(ctx, repoDir, baseEnv, opts.GitToken, "push", "-u", "origin", "HEAD:refs/heads/"+branch)
+	out, err := runGitWithAuth(ctx, repoDir, baseEnv, opts.GitToken, "push", "-u", remote, "HEAD:refs/heads/"+branch)
 	if err != nil {
 		return GitPushOutput{
 			Branch:    branch,

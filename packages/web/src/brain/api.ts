@@ -12,26 +12,36 @@ import type {
   BrainConfig,
   BrainDraftDiff,
   BrainNodeType,
+  BrainWorkspaceLiveStatus,
   BrainWorkspaceMutation,
   CalibrationCase,
   ChannelsCatalogResponse,
   ContextDoc,
+  DeleteThreadResponse,
+  DeleteThreadWorkspaceResponse,
   FlowRun,
   FlowSpec,
   GetRunResponse,
+  GitHubStatusResponse,
+  GitHubUserInfo,
   IncomingThread,
   ListActionsResponse,
   NodeSpec,
+  PostGitHubCommentRequest,
   ProcessThreadResponse,
   RejectActionRequest,
   RejectActionResponse,
+  SendWorkspaceFollowupRequest,
+  SendWorkspaceFollowupResponse,
   SimulateFlowRequest,
   SimulateFlowResponse,
   SlackChannel,
   SlackStatusResponse,
   ThreadDetailResponse,
   ThreadListResponse,
+  ThreadWorkspace,
   UpdateBrainConfigPatch,
+  UpdateGitHubAccountPatch,
   UpdateWorkspacePatch,
   WhoAmIResult,
 } from './types';
@@ -379,6 +389,24 @@ function unwrapArray<T>(res: unknown, keys: string[]): T[] {
   return [];
 }
 
+function normalizeThreadDetailResponse(res: ThreadDetailResponse): ThreadDetailResponse {
+  const resolvedWsStatus =
+    res.workspace_status !== undefined
+      ? res.workspace_status
+      : res.thread?.workspace_status;
+  return {
+    ...res,
+    thread:
+      res.thread && resolvedWsStatus !== undefined && res.thread.workspace_status === undefined
+        ? { ...res.thread, workspace_status: resolvedWsStatus }
+        : res.thread,
+    latest_run: res.latest_run ? normalizeFlowRun(res.latest_run) : null,
+    actions: Array.isArray(res.actions) ? res.actions.map(normalizeActionItem) : undefined,
+    workspace: res.workspace ?? null,
+    workspace_status: resolvedWsStatus,
+  };
+}
+
 export const brainApi = {
   // Runtime Config & Harnesses
   getConfig: async (): Promise<BrainConfig> => {
@@ -573,11 +601,20 @@ export const brainApi = {
       workspace: isRecord(obj.workspace)
         ? (obj.workspace as unknown as ApproveActionResponse['workspace'])
         : null,
+      workspace_status: isRecord(obj.workspace_status)
+        ? (obj.workspace_status as unknown as BrainWorkspaceLiveStatus)
+        : obj.workspace_status === null
+          ? null
+          : undefined,
       calibration_case: isRecord(obj.calibration_case)
         ? (obj.calibration_case as unknown as CalibrationCase)
         : null,
       pending_oversee_total:
         typeof obj.pending_oversee_total === 'number' ? obj.pending_oversee_total : undefined,
+      active_workspaces_total:
+        typeof obj.active_workspaces_total === 'number'
+          ? obj.active_workspaces_total
+          : undefined,
     };
   },
 
@@ -738,18 +775,63 @@ export const brainApi = {
       },
     ),
 
+  // GitHub Integration
+  getGitHubStatus: (forceRefresh = false) =>
+    request<GitHubStatusResponse>(
+      forceRefresh ? '/api/v1/brain/github/status?refresh=1' : '/api/v1/brain/github/status',
+    ),
+
+  updateGitHubAccount: (profile: string, patch: UpdateGitHubAccountPatch) =>
+    request<GitHubStatusResponse>(
+      `/api/v1/brain/github/accounts/${encodeURIComponent(profile)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      },
+    ),
+
+  verifyGitHubAccount: (profile: string) =>
+    request<{ user: GitHubUserInfo; resolved_auth?: string }>(
+      `/api/v1/brain/github/accounts/${encodeURIComponent(profile)}/verify`,
+      { method: 'POST' },
+    ),
+
+  syncGitHubAccount: (profile: string) =>
+    request<{ ok: boolean; threads_synced: number }>(
+      `/api/v1/brain/github/accounts/${encodeURIComponent(profile)}/sync`,
+      { method: 'POST' },
+    ),
+
+  deleteGitHubAccount: (profile: string) =>
+    request<GitHubStatusResponse>(
+      `/api/v1/brain/github/accounts/${encodeURIComponent(profile)}`,
+      { method: 'DELETE' },
+    ),
+
+  syncGitHubRecent: (body?: { profile?: string; limit?: number }) =>
+    request<{ ok: boolean; threads_synced: number }>('/api/v1/brain/github/sync-recent', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
+
   listThreads: (params?: {
     profile?: string;
+    source?: string;
     kind?: string;
     unread_only?: boolean;
+    active_only?: boolean;
+    oversee_only?: boolean;
     q?: string;
     cursor?: string;
     limit?: number;
   }) => {
     const qs = new URLSearchParams();
     if (params?.profile && params.profile !== 'all') qs.set('profile', params.profile);
+    if (params?.source && params.source !== 'all') qs.set('source', params.source);
     if (params?.kind && params.kind !== 'all') qs.set('kind', params.kind);
     if (params?.unread_only) qs.set('unread_only', 'true');
+    if (params?.active_only) qs.set('active_only', 'true');
+    if (params?.oversee_only) qs.set('oversee_only', 'true');
     if (params?.q?.trim()) qs.set('q', params.q.trim());
     if (params?.cursor?.trim()) qs.set('cursor', params.cursor.trim());
     if (params?.limit) qs.set('limit', String(params.limit));
@@ -761,12 +843,7 @@ export const brainApi = {
     const res = await request<ThreadDetailResponse>(
       `/api/v1/brain/threads/${encodeURIComponent(id)}`,
     );
-    return {
-      ...res,
-      latest_run: res.latest_run ? normalizeFlowRun(res.latest_run) : null,
-      actions: Array.isArray(res.actions) ? res.actions.map(normalizeActionItem) : undefined,
-      workspace: res.workspace ?? null,
-    };
+    return normalizeThreadDetailResponse(res);
   },
 
   processThread: async (
@@ -787,13 +864,104 @@ export const brainApi = {
       workspace: isRecord(obj.workspace)
         ? (obj.workspace as unknown as ProcessThreadResponse['workspace'])
         : null,
+      workspace_status: isRecord(obj.workspace_status)
+        ? (obj.workspace_status as unknown as BrainWorkspaceLiveStatus)
+        : obj.workspace_status === null
+          ? null
+          : undefined,
+      active_workspaces_total:
+        typeof obj.active_workspaces_total === 'number'
+          ? obj.active_workspaces_total
+          : undefined,
     };
   },
 
-  hydrateThread: (id: string) =>
-    request<ThreadDetailResponse>(`/api/v1/brain/threads/${encodeURIComponent(id)}/hydrate`, {
-      method: 'POST',
-    }),
+  sendWorkspaceFollowup: async (
+    threadId: string,
+    payload: SendWorkspaceFollowupRequest,
+  ): Promise<SendWorkspaceFollowupResponse> => {
+    const cleanText = (payload.message ?? payload.prompt ?? '').trim();
+    const wireBody: Record<string, unknown> = {
+      message: cleanText,
+      prompt: cleanText,
+    };
+    if (payload.cli_adapter) wireBody.cli_adapter = payload.cli_adapter;
+    if (payload.project_id) wireBody.project_id = payload.project_id;
+
+    const res = await request<unknown>(
+      `/api/v1/brain/threads/${encodeURIComponent(threadId)}/workspace/followup`,
+      {
+        method: 'POST',
+        body: JSON.stringify(wireBody),
+      },
+    );
+    const obj = isRecord(res) ? res : {};
+    return {
+      ok: typeof obj.ok === 'boolean' ? obj.ok : true,
+      mode: typeof obj.mode === 'string' ? obj.mode : 'followup',
+      environment_id: typeof obj.environment_id === 'string' ? obj.environment_id : '',
+      run_id: typeof obj.run_id === 'string' && obj.run_id ? obj.run_id : undefined,
+      workspace: isRecord(obj.workspace)
+        ? (obj.workspace as unknown as ThreadWorkspace)
+        : obj.workspace === null
+          ? null
+          : undefined,
+      workspace_status: isRecord(obj.workspace_status)
+        ? (obj.workspace_status as unknown as BrainWorkspaceLiveStatus)
+        : undefined,
+      active_workspaces_total:
+        typeof obj.active_workspaces_total === 'number'
+          ? obj.active_workspaces_total
+          : undefined,
+    };
+  },
+
+  deleteThreadWorkspace: async (
+    threadId: string,
+  ): Promise<DeleteThreadWorkspaceResponse> => {
+    const res = await request<unknown>(
+      `/api/v1/brain/threads/${encodeURIComponent(threadId)}/workspace`,
+      {
+        method: 'DELETE',
+      },
+    );
+    const obj = isRecord(res) ? res : {};
+    return {
+      ok: typeof obj.ok === 'boolean' ? obj.ok : true,
+      deleted_environment_id:
+        typeof obj.deleted_environment_id === 'string' && obj.deleted_environment_id
+          ? obj.deleted_environment_id
+          : undefined,
+      active_workspaces_total:
+        typeof obj.active_workspaces_total === 'number'
+          ? obj.active_workspaces_total
+          : undefined,
+    };
+  },
+
+  postGitHubComment: async (
+    threadId: string,
+    body: PostGitHubCommentRequest,
+  ): Promise<ThreadDetailResponse> => {
+    const res = await request<ThreadDetailResponse>(
+      `/api/v1/brain/threads/${encodeURIComponent(threadId)}/github/comment`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    );
+    return normalizeThreadDetailResponse(res);
+  },
+
+  hydrateThread: async (id: string): Promise<ThreadDetailResponse> => {
+    const res = await request<ThreadDetailResponse>(
+      `/api/v1/brain/threads/${encodeURIComponent(id)}/hydrate`,
+      {
+        method: 'POST',
+      },
+    );
+    return normalizeThreadDetailResponse(res);
+  },
 
   markThreadRead: (id: string) =>
     request<{ thread: IncomingThread; unread_total: number }>(
@@ -801,18 +969,35 @@ export const brainApi = {
       { method: 'POST' },
     ),
 
-  markAllThreadsRead: (profile?: string) =>
-    request<{ ok: boolean; profile?: string; unread_total: number }>(
+  markAllThreadsRead: (profile?: string) => {
+    const isSource = Boolean(profile && profile.startsWith('source:'));
+    const body = isSource
+      ? { source: profile!.slice('source:'.length) }
+      : { profile: profile || '' };
+    return request<{ ok: boolean; profile?: string; unread_total: number }>(
       '/api/v1/brain/threads/read-all',
       {
         method: 'POST',
-        body: JSON.stringify({ profile: profile || '' }),
+        body: JSON.stringify(body),
+      },
+    );
+  },
+
+  deleteThread: (threadId: string) =>
+    request<DeleteThreadResponse>(
+      `/api/v1/brain/threads/${encodeURIComponent(threadId)}`,
+      {
+        method: 'DELETE',
       },
     ),
 
   clearThreads: (profile?: string) => {
-    const suffix =
-      profile && profile !== 'all' ? `?profile=${encodeURIComponent(profile)}` : '';
+    let suffix = '';
+    if (profile && profile !== 'all') {
+      suffix = profile.startsWith('source:')
+        ? `?source=${encodeURIComponent(profile.slice('source:'.length))}`
+        : `?profile=${encodeURIComponent(profile)}`;
+    }
     return request<{
       ok: boolean;
       profile?: string;

@@ -43,10 +43,14 @@ func newTestHub(t *testing.T, cfgMut func(*Config)) *testHubEnv {
 	}
 	h := New(cfg)
 	h.discovery = discoveryHooks{
-		detectTailscale: func(ctx context.Context) (string, string) { return "", "" },
-		detectLANIPs:    func(excludeIP string) []string { return nil },
-		lookPathSSH:     func() bool { return true },
-		sshDir:          func() string { return "" },
+		detectTailscale:       func(ctx context.Context) (string, string) { return "", "" },
+		detectLANIPs:          func(excludeIP string) []string { return nil },
+		lookPathSSH:           func() bool { return true },
+		sshDir:                func() string { return "" },
+		detectLocalGit:        func(ctx context.Context) (string, string) { return "", "" },
+		detectLocalGitSigning: func(ctx context.Context) localGitSigningConfig { return localGitSigningConfig{} },
+		detectGitHubCLI:       func(ctx context.Context) (ghUserPayload, error) { return ghUserPayload{}, io.EOF },
+		fetchGitHubUser:       func(ctx context.Context, token string) (ghUserPayload, error) { return ghUserPayload{}, io.EOF },
 	}
 	ts := httptest.NewServer(h.Handler())
 	t.Cleanup(func() {
