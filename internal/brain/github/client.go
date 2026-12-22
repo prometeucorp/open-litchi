@@ -171,17 +171,17 @@ type PullReview struct {
 
 // PullReviewComment represents GET /repos/{owner}/{repo}/pulls/{number}/comments.
 type PullReviewComment struct {
-	ID          int64      `json:"id"`
-	InReplyToID int64      `json:"in_reply_to_id,omitempty"`
-	Path        string     `json:"path"`
-	Line        int        `json:"line,omitempty"`
-	OriginalLine int       `json:"original_line,omitempty"`
-	DiffHunk    string     `json:"diff_hunk,omitempty"`
-	Body        string     `json:"body"`
-	HTMLURL     string     `json:"html_url"`
-	User        GitHubUser `json:"user"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
+	ID           int64      `json:"id"`
+	InReplyToID  int64      `json:"in_reply_to_id,omitempty"`
+	Path         string     `json:"path"`
+	Line         int        `json:"line,omitempty"`
+	OriginalLine int        `json:"original_line,omitempty"`
+	DiffHunk     string     `json:"diff_hunk,omitempty"`
+	Body         string     `json:"body"`
+	HTMLURL      string     `json:"html_url"`
+	User         GitHubUser `json:"user"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
 }
 
 // CheckFailureDetail summarizes a failed CI check run or commit status context.
@@ -524,9 +524,10 @@ func (c *Client) doJSONWithHeaders(
 }
 
 const (
-	defaultGitHubPageSize      = 100
-	defaultGitHubMaxPages      = 10
-	defaultCheckRunsMaxPages   = 5
+	defaultGitHubPageSize    = 100
+	defaultGitHubMaxPages    = 10
+	maxReviewPages           = 50
+	defaultCheckRunsMaxPages = 5
 )
 
 // parseGitHubLinkHeader parses RFC 5988 Link headers returned by GitHub's REST API,
@@ -687,11 +688,16 @@ func fetchPaginatedNewestWindow[T any](
 	} else {
 		curNext := nextRaw
 		pagesFetched := 1
+		seenPaths := map[string]struct{}{pageURL(1): {}}
 		for pagesFetched < maxPages && curNext != "" {
 			relNext, ok := c.safeSameOriginRelativePath(apiBase, curNext)
 			if !ok {
 				break
 			}
+			if _, dup := seenPaths[relNext]; dup {
+				break
+			}
+			seenPaths[relNext] = struct{}{}
 			var pageItems []T
 			_, _, nextHeaders, pErr := c.doJSONWithHeaders(ctx, apiBase, authSource, http.MethodGet, relNext, nil, &pageItems)
 			if pErr != nil {
@@ -708,6 +714,62 @@ func fetchPaginatedNewestWindow[T any](
 
 	if limit > 0 && len(all) > limit {
 		all = all[len(all)-limit:]
+	}
+	return all, nil
+}
+
+// fetchAllPaginatedPages walks page=1 and follows same-origin rel="next" links sequentially up to
+// maxPages without skipping middle pages or truncating older items. Used for PR review history so
+// older effective CHANGES_REQUESTED / APPROVED / DISMISSED reviews are never lost behind comment noise.
+func fetchAllPaginatedPages[T any](
+	ctx context.Context,
+	c *Client,
+	apiBase string,
+	authSource string,
+	basePath string,
+	maxPages int,
+) ([]T, error) {
+	if maxPages <= 0 {
+		maxPages = maxReviewPages
+	}
+	sep := "?"
+	if strings.Contains(basePath, "?") {
+		sep = "&"
+	}
+	firstURL := fmt.Sprintf("%s%sper_page=%d&page=1", basePath, sep, defaultGitHubPageSize)
+
+	var firstPage []T
+	_, _, headers, err := c.doJSONWithHeaders(ctx, apiBase, authSource, http.MethodGet, firstURL, nil, &firstPage)
+	if err != nil {
+		return nil, err
+	}
+
+	curNext, _, _ := parseGitHubLinkHeader(headers)
+	all := make([]T, 0, len(firstPage))
+	all = append(all, firstPage...)
+
+	pagesFetched := 1
+	seenPaths := map[string]struct{}{firstURL: {}}
+	for pagesFetched < maxPages && curNext != "" {
+		relNext, ok := c.safeSameOriginRelativePath(apiBase, curNext)
+		if !ok {
+			break
+		}
+		if _, dup := seenPaths[relNext]; dup {
+			break
+		}
+		seenPaths[relNext] = struct{}{}
+		var pageItems []T
+		_, _, nextHeaders, pErr := c.doJSONWithHeaders(ctx, apiBase, authSource, http.MethodGet, relNext, nil, &pageItems)
+		if pErr != nil {
+			return nil, pErr
+		}
+		pagesFetched++
+		all = append(all, pageItems...)
+		if len(pageItems) == 0 {
+			break
+		}
+		curNext, _, _ = parseGitHubLinkHeader(nextHeaders)
 	}
 	return all, nil
 }
@@ -783,10 +845,14 @@ func (c *Client) ListIssueComments(ctx context.Context, apiBase, authSource, own
 }
 
 // ListPullReviews fetches top-level PR reviews (`APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED`),
-// following pagination so the latest reviews are never truncated at page 1.
+// following sequential pagination so older effective reviews and the latest reviews are never truncated.
+// When limit <= 0, the complete chronological review history (up to maxReviewPages) is returned.
 func (c *Client) ListPullReviews(ctx context.Context, apiBase, authSource, owner, repo string, number, limit int) ([]PullReview, error) {
 	basePath := fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews", url.PathEscape(owner), url.PathEscape(repo), number)
-	return fetchPaginatedNewestWindow[PullReview](ctx, c, apiBase, authSource, basePath, limit, defaultGitHubMaxPages)
+	if limit <= 0 {
+		return fetchAllPaginatedPages[PullReview](ctx, c, apiBase, authSource, basePath, maxReviewPages)
+	}
+	return fetchPaginatedNewestWindow[PullReview](ctx, c, apiBase, authSource, basePath, limit, maxReviewPages)
 }
 
 // ListPullReviewComments fetches inline code diff comments on a PR, following pagination

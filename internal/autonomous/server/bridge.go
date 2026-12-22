@@ -139,6 +139,7 @@ func (m *Module) LaunchWorkspace(ctx context.Context, req WorkspaceLaunchRequest
 	repoURL := strings.TrimSpace(req.RepoURL)
 	branch := strings.TrimSpace(req.Branch)
 	prURL := strings.TrimSpace(req.PRURL)
+	targetRepoURL := firstNonEmpty(repoURL, extractGitHubRepoURLFromPRURL(prURL))
 	fetchRef := strings.TrimSpace(req.FetchRef)
 	headRepoURL := strings.TrimSpace(req.HeadRepoURL)
 	headSHA := strings.TrimSpace(req.HeadSHA)
@@ -187,7 +188,9 @@ func (m *Module) LaunchWorkspace(ctx context.Context, req WorkspaceLaunchRequest
 					if env.State == l1proto.EnvStateHibernated {
 						_, _ = m.hub.ResumeEnvironment(ctx, env.ID, hub.ResumeEnvironmentRequest{WaitReady: false})
 					} else if env.State == l1proto.EnvStateRunning && (fetchRef != "" || headRepoURL != "") {
-						m.ensurePRHeadCheckedOut(ctx, env, branch, fetchRef, headRepoURL, headSHA)
+						if err := m.ensurePRHeadCheckedOut(ctx, env, targetRepoURL, branch, fetchRef, headRepoURL, headSHA); err != nil {
+							return nil, err
+						}
 					}
 					m.hub.TouchEnvironmentActivity(env.ID)
 					return &WorkspaceLaunchOutcome{
@@ -210,19 +213,31 @@ func (m *Module) LaunchWorkspace(ctx context.Context, req WorkspaceLaunchRequest
 				}
 
 				if candidate != nil && !candidate.State.IsTerminal() {
-					if prURL != "" && strings.TrimSpace(candidate.PRURL) == "" {
-						_ = m.store.UpdateRunPRURL(ctx, candidate.ID, prURL)
+					candPRURL := strings.TrimSpace(candidate.PRURL)
+					if candPRURL == "" {
+						candPRURL = prURL
 					}
+					candTargetRepoURL := firstNonEmpty(targetRepoURL, extractGitHubRepoURLFromPRURL(candPRURL))
 					if fetchRef != "" || headRepoURL != "" {
+						storedSpec, _ := m.getRunPRHeadSpec(candidate.ID)
+						effectiveTargetRepo := firstNonEmpty(candTargetRepoURL, storedSpec.repoURL)
+						if env.State == l1proto.EnvStateRunning {
+							if err := m.ensurePRHeadCheckedOut(ctx, env, effectiveTargetRepo, branch, fetchRef, headRepoURL, headSHA); err != nil {
+								return nil, err
+							}
+						} else if _, _, rErr := resolveEnvTargetRepoDirAndBranch(env, effectiveTargetRepo, headRepoURL); rErr != nil {
+							return nil, fmt.Errorf("PR head sync failed: %w", rErr)
+						}
 						m.setRunPRHeadSpec(candidate.ID, prHeadCheckoutSpec{
+							repoURL:     effectiveTargetRepo,
 							branch:      branch,
 							fetchRef:    fetchRef,
 							headRepoURL: headRepoURL,
 							headSHA:     headSHA,
 						})
-						if env.State == l1proto.EnvStateRunning {
-							m.ensurePRHeadCheckedOut(ctx, env, branch, fetchRef, headRepoURL, headSHA)
-						}
+					}
+					if prURL != "" && strings.TrimSpace(candidate.PRURL) == "" {
+						_ = m.store.UpdateRunPRURL(ctx, candidate.ID, prURL)
 					}
 					if _, msgErr := m.SendRunMessage(ctx, candidate.ID, prompt, true); msgErr == nil {
 						return &WorkspaceLaunchOutcome{
@@ -238,9 +253,14 @@ func (m *Module) LaunchWorkspace(ctx context.Context, req WorkspaceLaunchRequest
 					}
 				}
 
+				attachTargetRepoURL := targetRepoURL
+				if attachTargetRepoURL == "" && prURL == "" && existingRun != nil && existingRun.EnvironmentID == env.ID {
+					attachTargetRepoURL = extractGitHubRepoURLFromPRURL(existingRun.PRURL)
+				}
 				attachedRun, err := m.LaunchRun(ctx, CreateRunRequest{
 					EnvironmentID:     env.ID,
 					ForceAcquireLease: true,
+					TargetRepoURL:     attachTargetRepoURL,
 					Branch:            branch,
 					FetchRef:          fetchRef,
 					HeadRepoURL:       headRepoURL,
@@ -257,6 +277,15 @@ func (m *Module) LaunchWorkspace(ctx context.Context, req WorkspaceLaunchRequest
 				if prURL != "" {
 					_ = m.store.UpdateRunPRURL(ctx, attachedRun.ID, prURL)
 				}
+				if fetchRef != "" || headRepoURL != "" {
+					m.setRunPRHeadSpec(attachedRun.ID, prHeadCheckoutSpec{
+						repoURL:     attachTargetRepoURL,
+						branch:      branch,
+						fetchRef:    fetchRef,
+						headRepoURL: headRepoURL,
+						headSHA:     headSHA,
+					})
+				}
 				return &WorkspaceLaunchOutcome{
 					ProjectID:     projID,
 					ProjectSlug:   projSlug,
@@ -269,7 +298,7 @@ func (m *Module) LaunchWorkspace(ctx context.Context, req WorkspaceLaunchRequest
 		}
 	}
 
-	proj, err := m.resolveBridgeProject(ctx, req.ProjectSlug, repoURL)
+	proj, err := m.resolveBridgeProject(ctx, req.ProjectSlug, targetRepoURL)
 	if err != nil {
 		return nil, err
 	}
@@ -282,17 +311,17 @@ func (m *Module) LaunchWorkspace(ctx context.Context, req WorkspaceLaunchRequest
 		}
 	}
 
-	branchOverrides := buildBridgeBranchOverrides(proj, repoURL, branch)
-	refOverrides := buildBridgeBranchOverrides(proj, repoURL, fetchRef)
-	headRepoOverrides := buildBridgeBranchOverrides(proj, repoURL, headRepoURL)
-	useAdHocRepo := (proj == nil || len(proj.EffectiveRepos()) == 0) && repoURL != ""
+	branchOverrides := buildBridgeBranchOverrides(proj, targetRepoURL, branch)
+	refOverrides := buildBridgeBranchOverrides(proj, targetRepoURL, fetchRef)
+	headRepoOverrides := buildBridgeBranchOverrides(proj, targetRepoURL, headRepoURL)
+	useAdHocRepo := (proj == nil || len(proj.EffectiveRepos()) == 0) && targetRepoURL != ""
 
 	if runMode == "environment_only" {
 		var envRepos []l1store.EnvironmentRepo
 		if useAdHocRepo {
 			envRepos = []l1store.EnvironmentRepo{{
 				Name:          "workspace",
-				URL:           repoURL,
+				URL:           targetRepoURL,
 				Branch:        firstNonEmpty(branch, "main"),
 				DefaultBranch: "main",
 				Ref:           fetchRef,
@@ -333,6 +362,7 @@ func (m *Module) LaunchWorkspace(ctx context.Context, req WorkspaceLaunchRequest
 		BranchOverrides:      branchOverrides,
 		RefOverrides:         refOverrides,
 		HeadRepoURLOverrides: headRepoOverrides,
+		TargetRepoURL:        targetRepoURL,
 		Branch:               branch,
 		FetchRef:             fetchRef,
 		HeadRepoURL:          headRepoURL,
@@ -345,7 +375,7 @@ func (m *Module) LaunchWorkspace(ctx context.Context, req WorkspaceLaunchRequest
 		TriggerRef:           threadRef,
 	}
 	if useAdHocRepo {
-		createReq.RepoURL = repoURL
+		createReq.RepoURL = targetRepoURL
 	}
 
 	newRun, err := m.LaunchRun(ctx, createReq)
@@ -407,24 +437,8 @@ func (m *Module) resolveBridgeProject(ctx context.Context, slugOrID, repoURL str
 	return nil, nil
 }
 
-func normalizeGitRepoURL(raw string) string {
-	return strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(raw), "/"), ".git")
-}
-
 func repoURLMatches(candURL, targetURL string) bool {
-	candURL = strings.TrimSpace(candURL)
-	targetURL = strings.TrimSpace(targetURL)
-	if candURL == "" || targetURL == "" {
-		return false
-	}
-	if tOw, tRp, tErr := parseGitHubRepo(targetURL); tErr == nil && tOw != "" && tRp != "" {
-		if cOw, cRp, cErr := parseGitHubRepo(candURL); cErr == nil && cOw != "" && cRp != "" {
-			return strings.EqualFold(cOw+"/"+cRp, tOw+"/"+tRp)
-		}
-	}
-	normCand := normalizeGitRepoURL(candURL)
-	normTarget := normalizeGitRepoURL(targetURL)
-	return normCand != "" && strings.EqualFold(normCand, normTarget)
+	return sameRepoIdentity(candURL, targetURL)
 }
 
 func projectContainsRepoURL(proj l1store.Project, repoURL string) bool {

@@ -625,3 +625,176 @@ func TestForkPRPushRemoteAndSameRepoGuardrails(t *testing.T) {
 		}
 	})
 }
+
+func TestSetupReposPreservesLocalCommitsFastForwardsAndRejectsDivergedOrDirty(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Create a pinned dependency repository (tagged v1.0.0, with main advancing past v1.0.0)
+	//    and a target PR repository with a fork PR ref (refs/pull/8/head).
+	depOrigin, depSeed, _ := initBareOriginWithMain(t)
+	runTestGit(t, depSeed, "tag", "v1.0.0")
+	depV1SHA := runTestGit(t, depSeed, "rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(depSeed, "README.md"), []byte("dep-v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, depSeed, "add", "README.md")
+	runTestGit(t, depSeed, "-c", "commit.gpgsign=false", "commit", "-m", "advance dep main past v1.0.0")
+	runTestGit(t, depSeed, "push", "origin", "main", "--tags")
+
+	appOrigin, _, _ := initBareOriginWithMain(t)
+	forkRoot := t.TempDir()
+	bareFork := filepath.Join(forkRoot, "fork.git")
+	runTestGit(t, "", "clone", "--bare", appOrigin, bareFork)
+
+	forkWork := filepath.Join(forkRoot, "fork-work")
+	runTestGit(t, "", "clone", bareFork, forkWork)
+	runTestGit(t, forkWork, "checkout", "-b", "feat/pr-8")
+	if err := os.WriteFile(filepath.Join(forkWork, "feature.txt"), []byte("pr-v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, forkWork, "add", "feature.txt")
+	runTestGit(t, forkWork, "-c", "commit.gpgsign=false", "commit", "-m", "feat: initial PR commit")
+	prCommit1 := runTestGit(t, forkWork, "rev-parse", "HEAD")
+	runTestGit(t, forkWork, "push", "-u", "origin", "feat/pr-8")
+	runTestGit(t, forkWork, "push", appOrigin, prCommit1+":refs/pull/8/head")
+
+	ws := filepath.Join(t.TempDir(), "workspace")
+	d := New(Config{
+		Workspace: ws,
+		RunDir:    t.TempDir(),
+		HomeDir:   t.TempDir(),
+	})
+
+	specs := []protocol.RepoSpec{
+		{
+			Name:          "sdk-dep",
+			URL:           depOrigin,
+			DefaultBranch: "main",
+			Ref:           "v1.0.0",
+			Path:          "/workspace/sdk-dep",
+			Primary:       false,
+		},
+		{
+			Name:          "payments-app",
+			URL:           appOrigin,
+			HeadRepoURL:   bareFork,
+			DefaultBranch: "main",
+			Branch:        "feat/pr-8",
+			Ref:           "refs/pull/8/head",
+			Path:          "/workspace/payments-app",
+			Primary:       true,
+		},
+	}
+	norm, err := normalizeRepoSpecs(ws, specs)
+	if err != nil {
+		t.Fatalf("normalizeRepoSpecs: %v", err)
+	}
+	if err := d.setupRepos(ctx, norm, "", "", false); err != nil {
+		t.Fatalf("initial setupRepos: %v", err)
+	}
+
+	depDir := filepath.Join(ws, "sdk-dep")
+	appDir := filepath.Join(ws, "payments-app")
+
+	if got := runTestGit(t, depDir, "rev-parse", "HEAD"); got != depV1SHA {
+		t.Fatalf("expected sdk-dep pinned at v1.0.0 (%s), got %s", depV1SHA, got)
+	}
+	if got := runTestGit(t, appDir, "rev-parse", "HEAD"); got != prCommit1 {
+		t.Fatalf("expected payments-app at prCommit1 (%s), got %s", prCommit1, got)
+	}
+
+	// 2. Agent commits locally on feat/pr-8 (unpushed commit ahead of FETCH_HEAD):
+	//    Re-running setupRepos (simulating VM resume / follow-up setup) MUST preserve the local commit!
+	if err := os.WriteFile(filepath.Join(appDir, "local_agent.txt"), []byte("unpushed-work\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, appDir, "add", "local_agent.txt")
+	runTestGit(t, appDir, "-c", "commit.gpgsign=false", "commit", "-m", "fix: unpushed agent commit")
+	agentLocal1 := runTestGit(t, appDir, "rev-parse", "HEAD")
+
+	if err := d.setupRepos(ctx, norm, "", "", false); err != nil {
+		t.Fatalf("resume setupRepos with unpushed local commit failed: %v", err)
+	}
+	if got := runTestGit(t, appDir, "rev-parse", "HEAD"); got != agentLocal1 {
+		t.Fatalf("setupRepos discarded local commit! HEAD=%s, want %s (prCommit1=%s)", got, agentLocal1, prCommit1)
+	}
+	if got := runTestGit(t, depDir, "rev-parse", "HEAD"); got != depV1SHA {
+		t.Fatalf("expected sdk-dep untouched at %s, got %s", depV1SHA, got)
+	}
+
+	// Even if HEAD was temporarily switched to main (clean working tree), setupRepos switches back
+	// to feat/pr-8 WITHOUT resetting agentLocal1 back to prCommit1!
+	runTestGit(t, appDir, "checkout", "main")
+	if err := d.setupRepos(ctx, norm, "", "", false); err != nil {
+		t.Fatalf("setupRepos switching back to ahead PR branch failed: %v", err)
+	}
+	if got := runTestGit(t, appDir, "rev-parse", "--abbrev-ref", "HEAD"); got != "feat/pr-8" {
+		t.Fatalf("expected switched back to feat/pr-8, got %q", got)
+	}
+	if got := runTestGit(t, appDir, "rev-parse", "HEAD"); got != agentLocal1 {
+		t.Fatalf("switching back discarded local commit! HEAD=%s, want %s", got, agentLocal1)
+	}
+
+	// 3. Push agentLocal1 and advance remote PR to remoteCommit2 (local branch is now behind remoteCommit2):
+	//    - Dirty working tree MUST error rather than clobbering uncommitted edits;
+	//    - Clean working tree MUST fast-forward cleanly to remoteCommit2!
+	runTestGit(t, appDir, "push", "fork", "feat/pr-8")
+	runTestGit(t, forkWork, "pull", "--ff-only", "origin", "feat/pr-8")
+	if err := os.WriteFile(filepath.Join(forkWork, "feature.txt"), []byte("pr-v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, forkWork, "add", "feature.txt")
+	runTestGit(t, forkWork, "-c", "commit.gpgsign=false", "commit", "-m", "feat: remote PR commit 2")
+	remoteCommit2 := runTestGit(t, forkWork, "rev-parse", "HEAD")
+	runTestGit(t, forkWork, "push", "origin", "feat/pr-8")
+	runTestGit(t, forkWork, "push", appOrigin, remoteCommit2+":refs/pull/8/head")
+
+	// Dirty tracked file blocks fast-forward with clear error and preserves dirty content.
+	if err := os.WriteFile(filepath.Join(appDir, "feature.txt"), []byte("dirty-local-edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.setupRepos(ctx, norm, "", "", false); err == nil || !strings.Contains(err.Error(), "uncommitted changes") {
+		t.Fatalf("expected uncommitted changes error when fast-forwarding dirty tree, got: %v", err)
+	}
+	if gotContent, rErr := os.ReadFile(filepath.Join(appDir, "feature.txt")); rErr != nil || string(gotContent) != "dirty-local-edit\n" {
+		t.Fatalf("expected dirty local edit preserved, got %q err=%v", string(gotContent), rErr)
+	}
+
+	// Restore clean file and verify fast-forward to remoteCommit2 succeeds.
+	runTestGit(t, appDir, "checkout", "--", "feature.txt")
+	if err := d.setupRepos(ctx, norm, "", "", false); err != nil {
+		t.Fatalf("clean fast-forward setupRepos failed: %v", err)
+	}
+	if got := runTestGit(t, appDir, "rev-parse", "HEAD"); got != remoteCommit2 {
+		t.Fatalf("expected fast-forward to %s, got %s", remoteCommit2, got)
+	}
+
+	// 4. Diverged local commit vs remote PR head:
+	//    setupRepos MUST refuse to overwrite local commits and return a clear error!
+	if err := os.WriteFile(filepath.Join(appDir, "precious_local.txt"), []byte("do-not-lose-me\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, appDir, "add", "precious_local.txt")
+	runTestGit(t, appDir, "-c", "commit.gpgsign=false", "commit", "-m", "feat: unpushed local commit 2")
+	preciousLocalSHA := runTestGit(t, appDir, "rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(forkWork, "remote_diverged.txt"), []byte("conflicting-remote\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, forkWork, "add", "remote_diverged.txt")
+	runTestGit(t, forkWork, "-c", "commit.gpgsign=false", "commit", "-m", "feat: diverged remote PR commit")
+	remoteDivergedSHA := runTestGit(t, forkWork, "rev-parse", "HEAD")
+	runTestGit(t, forkWork, "push", "origin", "feat/pr-8")
+	runTestGit(t, forkWork, "push", appOrigin, remoteDivergedSHA+":refs/pull/8/head")
+
+	divErr := d.setupRepos(ctx, norm, "", "", false)
+	if divErr == nil || !strings.Contains(divErr.Error(), "has commits missing from fetched PR head") {
+		t.Fatalf("expected explicit diverged commit error from setupRepos, got: %v", divErr)
+	}
+	if got := runTestGit(t, appDir, "rev-parse", "HEAD"); got != preciousLocalSHA {
+		t.Fatalf("diverged setupRepos lost local commit! HEAD=%s, want %s", got, preciousLocalSHA)
+	}
+	if gotContent, rErr := os.ReadFile(filepath.Join(appDir, "precious_local.txt")); rErr != nil || string(gotContent) != "do-not-lose-me\n" {
+		t.Fatalf("expected precious_local.txt preserved on disk, got %q err=%v", string(gotContent), rErr)
+	}
+}

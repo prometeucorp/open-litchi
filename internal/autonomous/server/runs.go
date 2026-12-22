@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -40,6 +41,7 @@ const (
 var errRunTerminal = errors.New("run is already in a terminal state")
 
 type prHeadCheckoutSpec struct {
+	repoURL     string
 	branch      string
 	fetchRef    string
 	headRepoURL string
@@ -53,10 +55,16 @@ func (m *Module) setRunPRHeadSpec(runID string, spec prHeadCheckoutSpec) {
 	if runID == "" {
 		return
 	}
+	spec.repoURL = strings.TrimSpace(spec.repoURL)
 	spec.branch = strings.TrimSpace(spec.branch)
 	spec.fetchRef = strings.TrimSpace(spec.fetchRef)
 	spec.headRepoURL = strings.TrimSpace(spec.headRepoURL)
 	spec.headSHA = strings.TrimSpace(spec.headSHA)
+	if spec.repoURL == "" {
+		if prev, ok := m.getRunPRHeadSpec(runID); ok && prev.repoURL != "" {
+			spec.repoURL = prev.repoURL
+		}
+	}
 	if spec.fetchRef == "" && spec.headRepoURL == "" {
 		return
 	}
@@ -70,6 +78,57 @@ func (m *Module) getRunPRHeadSpec(runID string) (prHeadCheckoutSpec, bool) {
 	}
 	spec, ok := v.(prHeadCheckoutSpec)
 	return spec, ok
+}
+
+func (m *Module) resolveRunPRHeadSpec(env *l1store.Environment, run *autostore.AgentRun) (prHeadCheckoutSpec, bool) {
+	var runID, prURL string
+	if run != nil {
+		runID = strings.TrimSpace(run.ID)
+		prURL = strings.TrimSpace(run.PRURL)
+	}
+	if spec, ok := m.getRunPRHeadSpec(runID); ok {
+		if spec.repoURL == "" && prURL != "" {
+			spec.repoURL = extractGitHubRepoURLFromPRURL(prURL)
+		}
+		return spec, true
+	}
+	if env == nil || len(env.Repos) == 0 {
+		return prHeadCheckoutSpec{}, false
+	}
+	prRepoURL := extractGitHubRepoURLFromPRURL(prURL)
+	if prRepoURL != "" {
+		for _, r := range env.Repos {
+			if sameRepoIdentity(r.URL, prRepoURL) {
+				ref := strings.TrimSpace(r.Ref)
+				headRepo := strings.TrimSpace(r.HeadRepoURL)
+				if strings.HasPrefix(ref, "refs/pull/") || headRepo != "" {
+					return prHeadCheckoutSpec{
+						repoURL:     prRepoURL,
+						branch:      strings.TrimSpace(r.Branch),
+						fetchRef:    ref,
+						headRepoURL: headRepo,
+					}, true
+				}
+			}
+		}
+		return prHeadCheckoutSpec{}, false
+	}
+	var candidates []l1store.EnvironmentRepo
+	for _, r := range env.Repos {
+		if strings.HasPrefix(strings.TrimSpace(r.Ref), "refs/pull/") || strings.TrimSpace(r.HeadRepoURL) != "" {
+			candidates = append(candidates, r)
+		}
+	}
+	if len(candidates) == 1 {
+		r := candidates[0]
+		return prHeadCheckoutSpec{
+			repoURL:     strings.TrimSpace(r.URL),
+			branch:      strings.TrimSpace(r.Branch),
+			fetchRef:    strings.TrimSpace(r.Ref),
+			headRepoURL: strings.TrimSpace(r.HeadRepoURL),
+		}, true
+	}
+	return prHeadCheckoutSpec{}, false
 }
 
 func clearRunPRHeadSpec(runID string) {
@@ -95,6 +154,7 @@ type CreateRunRequest struct {
 	BranchOverrides      map[string]string         `json:"branch_overrides"`
 	RefOverrides         map[string]string         `json:"ref_overrides,omitempty"`
 	HeadRepoURLOverrides map[string]string         `json:"head_repo_url_overrides,omitempty"`
+	TargetRepoURL        string                    `json:"target_repo_url,omitempty"`
 	Branch               string                    `json:"branch,omitempty"`
 	FetchRef             string                    `json:"fetch_ref,omitempty"`
 	HeadRepoURL          string                    `json:"head_repo_url,omitempty"`
@@ -725,6 +785,7 @@ func (m *Module) createAndStartRun(
 		forceLLMProxy: req.UseLLMProxy,
 	})
 	m.setRunPRHeadSpec(runID, prHeadCheckoutSpec{
+		repoURL:     firstNonEmpty(req.TargetRepoURL, req.RepoURL),
 		branch:      req.Branch,
 		fetchRef:    req.FetchRef,
 		headRepoURL: req.HeadRepoURL,
@@ -774,12 +835,16 @@ func (m *Module) startRunAsync(run autostore.AgentRun, timeoutSec int, extraEnv 
 		m.failRunStart(run.ID, run.EnvironmentID, "environment has no assigned node", nil)
 		return
 	}
-	if cur, gErr := m.store.GetRun(runExecCtx, run.ID); gErr != nil || cur == nil || cur.State.IsTerminal() {
+	curRun, gErr := m.store.GetRun(runExecCtx, run.ID)
+	if gErr != nil || curRun == nil || curRun.State.IsTerminal() {
 		return
 	}
 
-	if prSpec, ok := m.getRunPRHeadSpec(run.ID); ok {
-		m.ensurePRHeadCheckedOut(runExecCtx, env, prSpec.branch, prSpec.fetchRef, prSpec.headRepoURL, prSpec.headSHA)
+	if prSpec, ok := m.resolveRunPRHeadSpec(env, curRun); ok {
+		if err := m.ensurePRHeadCheckedOut(runExecCtx, env, prSpec.repoURL, prSpec.branch, prSpec.fetchRef, prSpec.headRepoURL, prSpec.headSHA); err != nil {
+			m.failRunStart(run.ID, run.EnvironmentID, err.Error(), nil)
+			return
+		}
 	}
 
 	// 2. Build runtime env and selective per-provider LLM proxy configuration.
@@ -1608,8 +1673,13 @@ func (m *Module) reinitAndStartRunWithPrompt(
 			runEnv[k] = v
 		}
 	}
-	if prSpec, ok := m.getRunPRHeadSpec(run.ID); ok {
-		m.ensurePRHeadCheckedOut(ctx, env, prSpec.branch, prSpec.fetchRef, prSpec.headRepoURL, prSpec.headSHA)
+	if prSpec, ok := m.resolveRunPRHeadSpec(env, run); ok {
+		if err := m.ensurePRHeadCheckedOut(ctx, env, prSpec.repoURL, prSpec.branch, prSpec.fetchRef, prSpec.headRepoURL, prSpec.headSHA); err != nil {
+			if releaseLeaseOnErr {
+				m.releaseRunLease(ctx, run.ID, env.ID, false)
+			}
+			return nil, err
+		}
 	}
 	m.injectRunGitIdentityEnv(ctx, firstNonEmpty(strings.TrimSpace(run.ProjectID), strings.TrimSpace(env.ProjectID)), run.OwnsEnvironment, runEnv)
 	llmCfg := m.buildLLMProxyConfig(ctx, run.ID, env.ID, env.ProjectID, canonicalAdapter, run.BudgetUSD, runEnv, opts.forceLLMProxy)
@@ -3168,27 +3238,31 @@ func (m *Module) injectRunGitIdentityEnv(ctx context.Context, projectID string, 
 }
 
 const prHeadSyncShellScript = `set -eu
-repo_dir="$1"
-branch="$2"
-fetch_ref="$3"
-head_repo="$4"
-head_sha="$5"
-[ -d "$repo_dir/.git" ] || exit 0
-cd "$repo_dir"
-if [ -n "$head_sha" ]; then
-  cur_sha="$(git rev-parse --verify --quiet HEAD 2>/dev/null || true)"
-  if [ "$cur_sha" = "$head_sha" ]; then
-    if [ -z "$branch" ] || [ "$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)" = "$branch" ]; then
-      exit 0
-    fi
+sync_done=0
+askpass=""
+cleanup() {
+  rc=$?
+  if [ -n "$askpass" ]; then rm -f "$askpass"; fi
+  if [ "$sync_done" -eq 0 ] && [ "$rc" -ne 0 ]; then
+    sync_done=1
+    printf '__LITCHI_PR_SYNC_ERR__:repository sync command exited with status %s\n' "$rc"
   fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+die() { sync_done=1; printf '__LITCHI_PR_SYNC_ERR__:%s\n' "$1"; exit 1; }
+ok() { sync_done=1; printf '__LITCHI_PR_SYNC_OK__\n'; exit 0; }
+qgit() { git "$@" >/dev/null 2>&1; }
+repo_dir="$1"; branch="$2"; fetch_ref="$3"; head_repo="$4"
+if [ ! -d "$repo_dir/.git" ] && [ ! -f "$repo_dir/.git" ]; then
+  ok
 fi
+cd "$repo_dir" || die "failed to enter repository directory $repo_dir"
 export GIT_TERMINAL_PROMPT=0
 tok="${GITHUB_TOKEN:-${GH_TOKEN:-${GIT_TOKEN:-}}}"
-askpass=""
 if [ -n "$tok" ] && [ -z "${GIT_ASKPASS:-}" ]; then
   askpass="$(mktemp /tmp/litchi-askpass.XXXXXX)"
-  trap 'rm -f "$askpass"' EXIT INT TERM
   chmod 700 "$askpass"
   cat >"$askpass" <<'EOF'
 #!/bin/sh
@@ -3200,43 +3274,100 @@ EOF
   export GIT_ASKPASS="$askpass"
 fi
 fetched=0
-if [ -n "$fetch_ref" ]; then
-  if git fetch --no-tags -- origin "$fetch_ref" >/dev/null 2>&1; then
-    fetched=1
-  fi
+if [ -n "$fetch_ref" ] && qgit fetch --no-tags -- origin "$fetch_ref"; then
+  fetched=1
 fi
 if [ "$fetched" -eq 0 ] && [ -n "$head_repo" ]; then
-  spec="$branch"
-  [ -n "$spec" ] || spec="$fetch_ref"
-  if [ -n "$spec" ] && git fetch --no-tags -- "$head_repo" "$spec" >/dev/null 2>&1; then
+  spec="${branch:-$fetch_ref}"
+  if [ -n "$spec" ] && qgit fetch --no-tags -- "$head_repo" "$spec"; then
     fetched=1
   fi
 fi
-[ "$fetched" -eq 1 ] || exit 0
-if [ -z "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
-  if [ -n "$branch" ]; then
-    git checkout -q -B "$branch" FETCH_HEAD >/dev/null 2>&1 || true
+[ "$fetched" -eq 1 ] || die "failed to fetch PR head"
+target_sha="$(git rev-parse --verify --quiet "FETCH_HEAD^{commit}" 2>/dev/null || true)"
+[ -n "$target_sha" ] || die "failed to resolve fetched PR head commit"
+dirty="$(git status --porcelain --untracked-files=no 2>/dev/null || true)"
+cur_branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+last_synced="$(git config --get litchi.lastSyncedPRHead 2>/dev/null || true)"
+if [ -n "$branch" ]; then
+  branch_sha="$(git rev-parse --verify --quiet "refs/heads/$branch^{commit}" 2>/dev/null || true)"
+  origin_sha="$(git rev-parse --verify --quiet "refs/remotes/origin/$branch^{commit}" 2>/dev/null || true)"
+  if [ -z "$branch_sha" ]; then
+    [ -z "$dirty" ] || die "working tree has uncommitted changes; refusing to overwrite while checking out $branch"
+    qgit checkout -q -b "$branch" "$target_sha" || die "failed to check out branch $branch at $target_sha"
+    qgit config litchi.lastSyncedPRHead "$target_sha" || true
+  elif [ "$branch_sha" = "$target_sha" ]; then
+    if [ "$cur_branch" != "$branch" ]; then
+      [ -z "$dirty" ] || die "working tree has uncommitted changes; refusing to switch to $branch"
+      qgit checkout -q "$branch" || die "failed to switch to branch $branch"
+    fi
+    qgit config litchi.lastSyncedPRHead "$target_sha" || true
+  elif qgit merge-base --is-ancestor "$target_sha" "$branch_sha"; then
+    if [ "$cur_branch" != "$branch" ]; then
+      [ -z "$dirty" ] || die "working tree has uncommitted changes; refusing to switch to $branch"
+      qgit checkout -q "$branch" || die "failed to switch to branch $branch"
+    fi
+    if [ -z "$last_synced" ]; then qgit config litchi.lastSyncedPRHead "$target_sha" || true; fi
+  elif qgit merge-base --is-ancestor "$branch_sha" "$target_sha"; then
+    [ -z "$dirty" ] || die "working tree has uncommitted changes; cannot fast-forward $branch to PR head"
+    if [ "$cur_branch" != "$branch" ]; then
+      qgit checkout -q "$branch" || die "failed to switch to branch $branch"
+    fi
+    qgit merge --ff-only -q "$target_sha" || die "failed to fast-forward $branch to $target_sha"
+    qgit config litchi.lastSyncedPRHead "$target_sha" || true
+  elif [ -z "$last_synced" ] && [ -n "$origin_sha" ] && [ "$branch_sha" = "$origin_sha" ]; then
+    [ -z "$dirty" ] || die "working tree has uncommitted changes; refusing to overwrite $branch"
+    qgit checkout -q -B "$branch" "$target_sha" || die "failed to check out branch $branch at $target_sha"
+    qgit config litchi.lastSyncedPRHead "$target_sha" || true
   else
-    git checkout -q --detach FETCH_HEAD >/dev/null 2>&1 || true
+    die "local branch '$branch' has commits missing from fetched PR head ($target_sha); refusing to discard local commits"
+  fi
+else
+  head_cur="$(git rev-parse --verify --quiet "HEAD^{commit}" 2>/dev/null || true)"
+  origin_cur=""
+  if [ -n "$cur_branch" ]; then
+    origin_cur="$(git rev-parse --verify --quiet "refs/remotes/origin/$cur_branch^{commit}" 2>/dev/null || true)"
+  fi
+  if [ "$head_cur" = "$target_sha" ]; then
+    if [ -n "$cur_branch" ]; then
+      [ -z "$dirty" ] || die "working tree has uncommitted changes; refusing to detach HEAD"
+      qgit checkout -q --detach "$target_sha" || die "failed to detach HEAD at $target_sha"
+    fi
+    qgit config litchi.lastSyncedPRHead "$target_sha" || true
+  elif [ -z "$last_synced" ] && [ -n "$cur_branch" ] && [ -n "$origin_cur" ] && [ "$head_cur" = "$origin_cur" ]; then
+    [ -z "$dirty" ] || die "working tree has uncommitted changes; refusing to detach HEAD"
+    qgit checkout -q --detach "$target_sha" || die "failed to detach HEAD at $target_sha"
+    qgit config litchi.lastSyncedPRHead "$target_sha" || true
+  elif [ -n "$head_cur" ] && qgit merge-base --is-ancestor "$target_sha" "$head_cur"; then
+    if [ -z "$last_synced" ]; then qgit config litchi.lastSyncedPRHead "$target_sha" || true; fi
+  elif [ -z "$head_cur" ] || qgit merge-base --is-ancestor "$head_cur" "$target_sha"; then
+    [ -z "$dirty" ] || die "working tree has uncommitted changes; cannot fast-forward HEAD to PR head"
+    qgit checkout -q --detach "$target_sha" || die "failed to detach HEAD at $target_sha"
+    qgit config litchi.lastSyncedPRHead "$target_sha" || true
+  else
+    die "local HEAD has commits missing from fetched PR head ($target_sha); refusing to discard local commits"
   fi
 fi
 if [ -n "$head_repo" ] && [ -n "$branch" ]; then
   orig_url="$(git remote get-url origin 2>/dev/null || true)"
-  norm_orig="${orig_url%/}"
-  norm_orig="${norm_orig%.git}"
-  norm_head="${head_repo%/}"
-  norm_head="${norm_head%.git}"
-  if [ "$norm_orig" != "$norm_head" ]; then
-    if git remote get-url fork >/dev/null 2>&1; then
-      git remote set-url fork "$head_repo" >/dev/null 2>&1 || true
+  n_orig="${orig_url%/}"; n_orig="${n_orig%.git}"
+  n_head="${head_repo%/}"; n_head="${n_head%.git}"
+  case "$n_orig" in ssh://git@*) n_orig="https://${n_orig#ssh://git@}" ;; git@*:*) _r="${n_orig#git@}"; n_orig="https://${_r%%:*}/${_r#*:}" ;; esac
+  case "$n_head" in ssh://git@*) n_head="https://${n_head#ssh://git@}" ;; git@*:*) _r="${n_head#git@}"; n_head="https://${_r%%:*}/${_r#*:}" ;; esac
+  n_orig="$(printf '%s\n' "$n_orig" | tr '[:upper:]' '[:lower:]')"
+  n_head="$(printf '%s\n' "$n_head" | tr '[:upper:]' '[:lower:]')"
+  if [ "$n_orig" != "$n_head" ]; then
+    if qgit remote get-url fork; then
+      qgit remote set-url fork "$head_repo" || true
     else
-      git remote add fork "$head_repo" >/dev/null 2>&1 || true
+      qgit remote add fork "$head_repo" || true
     fi
-    git config "branch.$branch.remote" fork >/dev/null 2>&1 || true
-    git config "branch.$branch.pushRemote" fork >/dev/null 2>&1 || true
-    git config "branch.$branch.merge" "refs/heads/$branch" >/dev/null 2>&1 || true
+    qgit config "branch.$branch.remote" fork || true
+    qgit config "branch.$branch.pushRemote" fork || true
+    qgit config "branch.$branch.merge" "refs/heads/$branch" || true
   fi
 fi
+ok
 `
 
 func isSafePRSyncArg(s string) bool {
@@ -3270,81 +3401,276 @@ func isHexCommitSHA(s string) bool {
 	return true
 }
 
-func resolveEnvPrimaryRepoDirAndBranch(env *l1store.Environment) (repoDir, repoBranch string) {
+func isGitHubRepoURL(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(strings.ToLower(s), "git@github.com:") {
+		return true
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil {
+			return strings.EqualFold(u.Hostname(), "github.com")
+		}
+	}
+	return false
+}
+
+func trimRepoGitSuffix(p string) string {
+	for strings.HasSuffix(p, "/") {
+		p = strings.TrimSuffix(p, "/")
+	}
+	if len(p) >= 4 && strings.EqualFold(p[len(p)-4:], ".git") {
+		p = p[:len(p)-4]
+	}
+	for strings.HasSuffix(p, "/") {
+		p = strings.TrimSuffix(p, "/")
+	}
+	return p
+}
+
+func normalizeRepoIdentityURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil {
+			scheme := strings.ToLower(u.Scheme)
+			if scheme == "file" {
+				return trimRepoGitSuffix(filepath.ToSlash(filepath.Clean(u.Path)))
+			}
+			host := strings.ToLower(u.Hostname())
+			port := u.Port()
+			isDefPort := (scheme == "http" && port == "80") ||
+				(scheme == "https" && port == "443") ||
+				(scheme == "ssh" && port == "22") ||
+				(scheme == "git" && port == "9418")
+			if port != "" && !isDefPort {
+				if strings.Contains(host, ":") {
+					host = "[" + host + "]:" + port
+				} else {
+					host = host + ":" + port
+				}
+			}
+			p := strings.ToLower(trimRepoGitSuffix(strings.TrimPrefix(u.Path, "/")))
+			if p == "" {
+				return host
+			}
+			return host + "/" + p
+		}
+	}
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") {
+		return trimRepoGitSuffix(filepath.ToSlash(filepath.Clean(s)))
+	}
+	afterAt := s
+	if atIdx := strings.IndexByte(s, '@'); atIdx >= 0 && !strings.ContainsAny(s[:atIdx], "/:\\") {
+		afterAt = s[atIdx+1:]
+	}
+	if cIdx := strings.IndexByte(afterAt, ':'); cIdx > 0 &&
+		!strings.ContainsAny(afterAt[:cIdx], "/\\") &&
+		!(cIdx == 1 && len(afterAt) > 2 && (afterAt[2] == '\\' || afterAt[2] == '/')) &&
+		!strings.HasPrefix(afterAt[cIdx+1:], ":") {
+		host := strings.ToLower(afterAt[:cIdx])
+		p := strings.ToLower(trimRepoGitSuffix(strings.TrimPrefix(afterAt[cIdx+1:], "/")))
+		if p == "" {
+			return host
+		}
+		return host + "/" + p
+	}
+	return strings.ToLower(trimRepoGitSuffix(s))
+}
+
+func sameRepoIdentity(urlA, urlB string) bool {
+	a := strings.TrimSpace(urlA)
+	b := strings.TrimSpace(urlB)
+	if a == "" || b == "" {
+		return false
+	}
+	if isGitHubRepoURL(a) && isGitHubRepoURL(b) {
+		if owA, rpA, errA := parseGitHubRepo(a); errA == nil && owA != "" && rpA != "" {
+			if owB, rpB, errB := parseGitHubRepo(b); errB == nil && owB != "" && rpB != "" {
+				return strings.EqualFold(owA+"/"+rpA, owB+"/"+rpB)
+			}
+		}
+	}
+	normA := normalizeRepoIdentityURL(a)
+	normB := normalizeRepoIdentityURL(b)
+	return normA != "" && strings.EqualFold(normA, normB)
+}
+
+func extractGitHubRepoURLFromPRURL(prURL string) string {
+	raw := strings.TrimSpace(prURL)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Hostname(), "github.com") {
+		return ""
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	if len(parts) >= 4 && parts[0] != "" && parts[1] != "" && strings.EqualFold(parts[2], "pull") {
+		return fmt.Sprintf("https://github.com/%s/%s.git", parts[0], parts[1])
+	}
+	return ""
+}
+
+func resolveEnvTargetRepoDirAndBranch(
+	env *l1store.Environment,
+	targetRepoURL, headRepoURL string,
+) (repoDir, repoBranch string, err error) {
 	workspaceRoot := "/workspace"
 	projectRoot := workspaceRoot
 	if env == nil {
-		return projectRoot, ""
+		return projectRoot, "", nil
 	}
-	if bp, err := corebp.Parse([]byte(env.BlueprintYAML)); err == nil {
+	if bp, parseErr := corebp.Parse([]byte(env.BlueprintYAML)); parseErr == nil {
 		if wsRoot := strings.TrimSpace(bp.Workspace.Root); wsRoot != "" {
 			workspaceRoot = wsRoot
 			projectRoot = workspaceRoot
 		}
 	}
-	if len(env.Repos) > 0 {
-		target := env.Repos[0]
-		found := false
+	if len(env.Repos) == 0 {
+		return projectRoot, "", nil
+	}
+
+	targetSelector := strings.TrimSpace(targetRepoURL)
+	headSelector := strings.TrimSpace(headRepoURL)
+
+	var target l1store.EnvironmentRepo
+	matched := false
+
+	switch {
+	case targetSelector != "":
 		for _, r := range env.Repos {
-			if strings.TrimSpace(r.HeadRepoURL) != "" || strings.TrimSpace(r.Ref) != "" {
+			if sameRepoIdentity(r.URL, targetSelector) {
 				target = r
-				found = true
+				matched = true
 				break
 			}
 		}
-		if !found {
+		if !matched {
 			for _, r := range env.Repos {
-				if r.Primary {
+				if strings.EqualFold(strings.TrimSpace(r.Name), targetSelector) {
 					target = r
+					matched = true
 					break
 				}
 			}
 		}
-		repoBranch = strings.TrimSpace(target.Branch)
-		if p := strings.TrimSpace(target.Path); p != "" && p != "." {
-			if strings.HasPrefix(p, "/") {
-				projectRoot = p
-			} else {
-				projectRoot = strings.TrimRight(workspaceRoot, "/") + "/" + strings.TrimPrefix(p, "/")
+		if !matched {
+			return "", "", fmt.Errorf("target repository %q is not present in environment %s", targetSelector, env.ID)
+		}
+
+	case headSelector != "":
+		var headMatches []l1store.EnvironmentRepo
+		for _, r := range env.Repos {
+			if sameRepoIdentity(r.HeadRepoURL, headSelector) {
+				headMatches = append(headMatches, r)
 			}
-		} else if len(env.Repos) > 1 && strings.TrimSpace(target.Name) != "" {
-			projectRoot = strings.TrimRight(workspaceRoot, "/") + "/" + strings.TrimSpace(target.Name)
+		}
+		if len(headMatches) == 0 {
+			for _, r := range env.Repos {
+				if sameRepoIdentity(r.URL, headSelector) {
+					headMatches = append(headMatches, r)
+				}
+			}
+		}
+		if len(headMatches) == 1 {
+			target = headMatches[0]
+			matched = true
+		} else if len(headMatches) > 1 {
+			return "", "", fmt.Errorf("head repository %q matches multiple repositories in environment %s", headSelector, env.ID)
+		} else if len(env.Repos) == 1 {
+			target = env.Repos[0]
+			matched = true
+		} else {
+			return "", "", fmt.Errorf("head repository %q does not match any repository in multi-repo environment %s", headSelector, env.ID)
+		}
+
+	default:
+		var prRefMatches []l1store.EnvironmentRepo
+		for _, r := range env.Repos {
+			if strings.HasPrefix(strings.TrimSpace(r.Ref), "refs/pull/") {
+				prRefMatches = append(prRefMatches, r)
+			}
+		}
+		if len(prRefMatches) == 1 {
+			target = prRefMatches[0]
+			matched = true
+		} else if len(prRefMatches) > 1 {
+			return "", "", fmt.Errorf("ambiguous target repository in environment %s: multiple repositories have pull request refs", env.ID)
+		} else if len(env.Repos) == 1 {
+			target = env.Repos[0]
+			matched = true
+		} else {
+			var primaryMatches []l1store.EnvironmentRepo
+			for _, r := range env.Repos {
+				if r.Primary {
+					primaryMatches = append(primaryMatches, r)
+				}
+			}
+			if len(primaryMatches) == 1 {
+				target = primaryMatches[0]
+				matched = true
+			} else {
+				return "", "", fmt.Errorf("ambiguous target repository in multi-repo environment %s; specify target_repo_url", env.ID)
+			}
 		}
 	}
-	return projectRoot, repoBranch
+
+	repoBranch = strings.TrimSpace(target.Branch)
+	p := strings.TrimSpace(target.Path)
+	if p != "" && p != "." {
+		if strings.HasPrefix(p, "/") {
+			projectRoot = p
+		} else {
+			projectRoot = strings.TrimRight(workspaceRoot, "/") + "/" + strings.TrimPrefix(p, "/")
+		}
+	} else if p == "" {
+		if name := strings.TrimSpace(target.Name); name != "" && !(len(env.Repos) == 1 && name == "workspace") {
+			projectRoot = strings.TrimRight(workspaceRoot, "/") + "/" + name
+		}
+	}
+	return projectRoot, repoBranch, nil
 }
 
 // ensurePRHeadCheckedOut ensures that a reused environment or older remote VM agent
 // has fetched and checked out the PR head (via origin refs/pull/<num>/head or fork
-// headRepoURL) when the working tree is clean.
+// headRepoURL) while preserving unpushed local commits and refusing destructive resets.
 func (m *Module) ensurePRHeadCheckedOut(
 	ctx context.Context,
 	env *l1store.Environment,
-	branch, fetchRef, headRepoURL, headSHA string,
-) {
-	if m == nil || m.hub == nil || env == nil || strings.TrimSpace(env.NodeID) == "" {
-		return
+	targetRepoURL, branch, fetchRef, headRepoURL, headSHA string,
+) error {
+	if m == nil || m.hub == nil || env == nil {
+		return nil
 	}
+	targetRepoURL = strings.TrimSpace(targetRepoURL)
 	fetchRef = strings.TrimSpace(fetchRef)
 	headRepoURL = strings.TrimSpace(headRepoURL)
 	branch = strings.TrimSpace(branch)
 	headSHA = strings.TrimSpace(headSHA)
 	if fetchRef == "" && headRepoURL == "" {
-		return
-	}
-	if !m.hub.NodeHub().IsNodeOnline(env.NodeID) {
-		return
+		return nil
 	}
 
-	repoDir, envBranch := resolveEnvPrimaryRepoDirAndBranch(env)
+	repoDir, envBranch, err := resolveEnvTargetRepoDirAndBranch(env, targetRepoURL, headRepoURL)
+	if err != nil {
+		return fmt.Errorf("PR head sync failed: %w", err)
+	}
 	if branch == "" {
 		branch = envBranch
 	}
 	if !isSafePRSyncArg(repoDir) || !isSafePRSyncNoSpace(branch) || !isSafePRSyncNoSpace(fetchRef) || !isSafePRSyncNoSpace(headRepoURL) {
-		return
+		return errors.New("PR head sync failed: invalid repository sync parameters")
 	}
 	if headSHA != "" && !isHexCommitSHA(headSHA) {
 		headSHA = ""
+	}
+	if strings.TrimSpace(env.NodeID) == "" || !m.hub.NodeHub().IsNodeOnline(env.NodeID) {
+		return nil
 	}
 
 	execCtx, cancel := context.WithTimeout(ctx, runNodeCallTimeout)
@@ -3366,7 +3692,10 @@ func (m *Module) ensurePRHeadCheckedOut(
 		},
 	})
 	if err != nil {
-		return
+		if errors.Is(err, hub.ErrNodeOffline) {
+			return nil
+		}
+		return fmt.Errorf("PR head sync failed: %w", err)
 	}
 	stopClose := context.AfterFunc(execCtx, func() {
 		_ = stream.Close()
@@ -3375,7 +3704,30 @@ func (m *Module) ensurePRHeadCheckedOut(
 		stopClose()
 		_ = stream.Close()
 	}()
-	_, _ = io.Copy(io.Discard, io.LimitReader(stream, 16*1024))
+
+	rawOut, _ := io.ReadAll(io.LimitReader(stream, 32*1024))
+	outStr := string(rawOut)
+	if idx := strings.Index(outStr, "__LITCHI_PR_SYNC_ERR__:"); idx >= 0 {
+		msg := outStr[idx+len("__LITCHI_PR_SYNC_ERR__:"):]
+		if nl := strings.IndexByte(msg, '\n'); nl >= 0 {
+			msg = msg[:nl]
+		}
+		msg = strings.TrimSpace(msg)
+		if msg == "" {
+			msg = "repository checkout sync error"
+		}
+		return fmt.Errorf("PR head sync failed: %s", msg)
+	}
+	if execCtx.Err() != nil {
+		return fmt.Errorf("PR head sync failed: %w", execCtx.Err())
+	}
+	if strings.TrimSpace(outStr) == "" {
+		return nil
+	}
+	if !strings.Contains(outStr, "__LITCHI_PR_SYNC_OK__") {
+		return fmt.Errorf("PR head sync failed: %s", strings.TrimSpace(outStr))
+	}
+	return nil
 }
 
 func spliceBidirectional(ctx context.Context, cancel context.CancelFunc, a, b io.ReadWriteCloser) {

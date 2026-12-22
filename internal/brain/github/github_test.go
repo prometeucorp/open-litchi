@@ -374,11 +374,11 @@ func TestManagerFullHydrationWatermarkCachingStageSemanticsAndBranchMerge(t *tes
 		// PR #202: Review-requested on gusdev, CI starts as "pending" on Poll 1, transitions to "failure" on Poll 2
 		// WITHOUT bumping pr202UpdatedAt -> tests pending-CI recheck & stage="hydrated"!
 		// Then on Poll 4, pr202UpdatedAt bumps with a new CHANGES_REQUESTED review + inline diff comment!
-		pr202UpdatedAt       = baseTime.Add(10 * time.Minute)
-		pr202CIState         = "pending"
-		pr202ExtraReview     = false
-		pr202CommentCalls    atomic.Int32
-		pr202CheckRunsCalls  atomic.Int32
+		pr202UpdatedAt      = baseTime.Add(10 * time.Minute)
+		pr202CIState        = "pending"
+		pr202ExtraReview    = false
+		pr202CommentCalls   atomic.Int32
+		pr202CheckRunsCalls atomic.Int32
 
 		// Active branch `feat/fast-index` in `acme/engine`: starts with no open PR on Poll 1,
 		// then on Poll 2 an open PR #303 exists for `feat/fast-index` -> merges branch:feat/fast-index into pr:303!
@@ -2400,15 +2400,15 @@ func TestManagerCIRerunPeriodicRecheckOnPRAndBranch(t *testing.T) {
 
 	baseT := time.Date(2026, 11, 5, 15, 0, 0, 0, time.UTC)
 	var (
-		mu             sync.Mutex
-		nowClock       = baseT
-		prConclusion   = "failure"
-		prCompletedAt  = baseT.Add(2 * time.Minute)
-		brConclusion   = "failure"
-		brCompletedAt  = baseT.Add(2 * time.Minute)
-		emitBranchEv   = true
-		prCheckCalls   atomic.Int32
-		brCheckCalls   atomic.Int32
+		mu            sync.Mutex
+		nowClock      = baseT
+		prConclusion  = "failure"
+		prCompletedAt = baseT.Add(2 * time.Minute)
+		brConclusion  = "failure"
+		brCompletedAt = baseT.Add(2 * time.Minute)
+		emitBranchEv  = true
+		prCheckCalls  atomic.Int32
+		brCheckCalls  atomic.Int32
 	)
 
 	var srvURL string
@@ -2890,5 +2890,449 @@ func TestManagerDismissedTombstoneWakeupsZeroLoopAndNotificationIDSurvival(t *te
 	threads, _ = bs.ListThreads(ctx, brainstore.ThreadFilter{Profile: "github:gusdev"})
 	if len(threads) != 1 || threads[0].GitHub.State != "open" || threads[0].UnreadCount != 1 {
 		t.Fatalf("unexpected woken PR after reopen: %+v (gh=%+v)", threads, threads[0].GitHub)
+	}
+}
+
+func TestMultiPageEffectiveReviewRetentionDismissalRenameAndTransientError(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+
+	// 1. Direct ComputeCombinedReviewDecision identity tests across GitHub login renames (User.ID):
+	//    - Reviewer ID=42 requests changes as "alice-old", then approves as "alice-new" -> APPROVED.
+	prRename := &braingithub.PullRequest{
+		Number: 900,
+		User:   braingithub.GitHubUser{ID: 99, Login: "author-current"},
+	}
+	got := braingithub.ComputeCombinedReviewDecision(prRename, []braingithub.PullReview{
+		{ID: 1, User: braingithub.GitHubUser{ID: 99, Login: "author-old"}, State: "COMMENTED", Body: "self note", SubmittedAt: t0},
+		{ID: 2, User: braingithub.GitHubUser{ID: 42, Login: "alice-old"}, State: "CHANGES_REQUESTED", SubmittedAt: t0.Add(time.Minute)},
+		{ID: 3, User: braingithub.GitHubUser{ID: 42, Login: "alice-new"}, State: "APPROVED", SubmittedAt: t0.Add(2 * time.Minute)},
+	})
+	if got != "APPROVED" {
+		t.Fatalf("expected renamed reviewer's newer APPROVED to clear older CHANGES_REQUESTED via User.ID, got %q", got)
+	}
+
+	//    - Re-requesting review from renamed approver (even when fixture only populates new login) invalidates stale APPROVED.
+	prRenameReReq := &braingithub.PullRequest{
+		Number:             900,
+		User:               braingithub.GitHubUser{ID: 99, Login: "author-current"},
+		RequestedReviewers: []braingithub.GitHubUser{{Login: "alice-new"}},
+	}
+	got = braingithub.ComputeCombinedReviewDecision(prRenameReReq, []braingithub.PullReview{
+		{ID: 1, User: braingithub.GitHubUser{ID: 42, Login: "alice-old"}, State: "APPROVED", SubmittedAt: t0},
+		{ID: 2, User: braingithub.GitHubUser{ID: 42, Login: "alice-new"}, State: "COMMENTED", Body: "nit", SubmittedAt: t0.Add(time.Minute)},
+	})
+	if got != "REVIEW_REQUIRED" {
+		t.Fatalf("expected re-request on renamed approver to invalidate stale APPROVED, got %q", got)
+	}
+
+	//    - Author who renamed mid-PR is still excluded as self-reviewer by User.ID.
+	got = braingithub.ComputeCombinedReviewDecision(prRename, []braingithub.PullReview{
+		{ID: 1, User: braingithub.GitHubUser{ID: 99, Login: "author-old"}, State: "COMMENTED", Body: "old handle self note", SubmittedAt: t0},
+	})
+	if got != "" {
+		t.Fatalf("expected renamed PR author self-comment to yield empty decision, got %q", got)
+	}
+
+	// 2. End-to-end 12-page / 1,150-review PRs (lastPage = 12 > defaultGitHubMaxPages=10):
+	//    - PR #901:
+	//      * Page 1 (#1): Reviewer A (ID=501, "alice") submits CHANGES_REQUESTED.
+	//      * Page 3 (#205, middle page!): Reviewer C (ID=503, "charlie") submits CHANGES_REQUESTED.
+	//      * Pages 1..12: 1,147 bot COMMENTED reviews.
+	//      * Page 12 (#1150): Reviewer B (ID=502, "bob") submits APPROVED.
+	//    - PR #902:
+	//      * Page 1 (#1): Reviewer A (ID=501, "alice") submits CHANGES_REQUESTED.
+	//      * Pages 2..11: 1,000+ bot COMMENTED reviews.
+	//      * Page 12 (#1149): Reviewer A's review is DISMISSED.
+	//      * Page 12 (#1150): Reviewer B (ID=502, "bob") submits APPROVED.
+	ctx := context.Background()
+	bs := openTestStore(t)
+
+	var (
+		mu                sync.Mutex
+		pr901UpdatedAt    = t0.Add(30 * time.Minute)
+		pr901FailReviews  = false
+		pr901Unblocked    = false
+		pr901PagesFetched []int
+	)
+
+	buildPR901Reviews := func(unblocked bool) []map[string]any {
+		total := 1150
+		if unblocked {
+			total = 1152
+		}
+		all := make([]map[string]any, 0, total)
+		for id := 1; id <= 1150; id++ {
+			ts := t0.Add(time.Duration(id) * time.Second).Format(time.RFC3339)
+			switch id {
+			case 1:
+				all = append(all, map[string]any{
+					"id":           id,
+					"state":        "CHANGES_REQUESTED",
+					"body":         "Page-1 blocking race condition in WAL flush",
+					"user":         map[string]any{"id": 501, "login": "alice", "name": "Alice"},
+					"submitted_at": ts,
+				})
+			case 205:
+				all = append(all, map[string]any{
+					"id":           id,
+					"state":        "CHANGES_REQUESTED",
+					"body":         "Page-3 middle-page auth check blocker",
+					"user":         map[string]any{"id": 503, "login": "charlie", "name": "Charlie"},
+					"submitted_at": ts,
+				})
+			case 1150:
+				all = append(all, map[string]any{
+					"id":           id,
+					"state":        "APPROVED",
+					"body":         "Page-12 LGTM from Bob",
+					"user":         map[string]any{"id": 502, "login": "bob", "name": "Bob"},
+					"submitted_at": ts,
+				})
+			default:
+				all = append(all, map[string]any{
+					"id":           id,
+					"state":        "COMMENTED",
+					"body":         "Bot lint comment #" + jsonNumberStr(id),
+					"user":         map[string]any{"id": 900, "login": "lint-bot[bot]", "type": "Bot"},
+					"submitted_at": ts,
+				})
+			}
+		}
+		if unblocked {
+			// Alice's page-1 CHANGES_REQUESTED is DISMISSED, and Charlie approves under a renamed login (same User.ID=503)!
+			all = append(all,
+				map[string]any{
+					"id":           1151,
+					"state":        "DISMISSED",
+					"body":         "Dismissed stale WAL review after refactor",
+					"user":         map[string]any{"id": 501, "login": "alice", "name": "Alice"},
+					"submitted_at": t0.Add(1151 * time.Second).Format(time.RFC3339),
+				},
+				map[string]any{
+					"id":           1152,
+					"state":        "APPROVED",
+					"body":         "Auth check fixed, approving!",
+					"user":         map[string]any{"id": 503, "login": "charlie-renamed", "name": "Charlie"},
+					"submitted_at": t0.Add(1152 * time.Second).Format(time.RFC3339),
+				},
+			)
+		}
+		return all
+	}
+
+	buildPR902Reviews := func() []map[string]any {
+		const total = 1150
+		all := make([]map[string]any, 0, total)
+		for id := 1; id <= total; id++ {
+			ts := t0.Add(time.Duration(id) * time.Second).Format(time.RFC3339)
+			switch id {
+			case 1:
+				all = append(all, map[string]any{
+					"id":           id,
+					"state":        "CHANGES_REQUESTED",
+					"body":         "Initial page-1 change request later dismissed",
+					"user":         map[string]any{"id": 501, "login": "alice", "name": "Alice"},
+					"submitted_at": ts,
+				})
+			case 1149:
+				all = append(all, map[string]any{
+					"id":           id,
+					"state":        "DISMISSED",
+					"body":         "Reviewer A change request dismissed on page 12",
+					"user":         map[string]any{"id": 501, "login": "alice", "name": "Alice"},
+					"submitted_at": ts,
+				})
+			case 1150:
+				all = append(all, map[string]any{
+					"id":           id,
+					"state":        "APPROVED",
+					"body":         "Approved on page 12 by Reviewer B",
+					"user":         map[string]any{"id": 502, "login": "bob", "name": "Bob"},
+					"submitted_at": ts,
+				})
+			default:
+				all = append(all, map[string]any{
+					"id":           id,
+					"state":        "COMMENTED",
+					"body":         "PR 902 bot comment #" + jsonNumberStr(id),
+					"user":         map[string]any{"id": 900, "login": "lint-bot[bot]", "type": "Bot"},
+					"submitted_at": ts,
+				})
+			}
+		}
+		return all
+	}
+
+	var srvURL string
+	servePaginatedReviews := func(w http.ResponseWriter, r *http.Request, path string, items []map[string]any, recordPages *[]int) {
+		page := 1
+		if p := strings.TrimSpace(r.URL.Query().Get("page")); p != "" {
+			_ = json.Unmarshal([]byte(p), &page)
+		}
+		if recordPages != nil {
+			mu.Lock()
+			*recordPages = append(*recordPages, page)
+			mu.Unlock()
+		}
+		const perPage = 100
+		lastPage := (len(items) + perPage - 1) / perPage
+		if lastPage < 1 {
+			lastPage = 1
+		}
+		start := (page - 1) * perPage
+		if start > len(items) {
+			start = len(items)
+		}
+		end := start + perPage
+		if end > len(items) {
+			end = len(items)
+		}
+		if page < lastPage {
+			w.Header().Set("Link",
+				`<`+srvURL+path+`?per_page=100&page=`+jsonNumberStr(page+1)+`>; rel="next", `+
+					`<`+srvURL+path+`?per_page=100&page=`+jsonNumberStr(lastPage)+`>; rel="last"`)
+		}
+		writeJSONResp(w, http.StatusOK, items[start:end])
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		p901Upd := pr901UpdatedAt
+		fail901Revs := pr901FailReviews
+		unblocked901 := pr901Unblocked
+		mu.Unlock()
+
+		switch r.URL.Path {
+		case "/user":
+			writeJSONResp(w, http.StatusOK, map[string]any{"id": 1, "login": "gusdev", "name": "Gustavo"})
+		case "/notifications":
+			writeJSONResp(w, http.StatusOK, []any{})
+		case "/users/gusdev/events":
+			writeJSONResp(w, http.StatusOK, []any{})
+		case "/search/issues":
+			if strings.Contains(r.URL.Query().Get("q"), "author:gusdev") {
+				writeJSONResp(w, http.StatusOK, map[string]any{
+					"items": []map[string]any{
+						{
+							"number":         901,
+							"title":          "High-volume blocked PR across 12 review pages",
+							"state":          "open",
+							"html_url":       "https://github.com/acme/core/pull/901",
+							"repository_url": srvURL + "/repos/acme/core",
+							"user":           map[string]any{"id": 1, "login": "gusdev"},
+							"created_at":     t0,
+							"updated_at":     p901Upd,
+							"pull_request":   map[string]any{"html_url": "https://github.com/acme/core/pull/901"},
+						},
+						{
+							"number":         902,
+							"title":          "High-volume dismissed-then-approved PR across 12 review pages",
+							"state":          "open",
+							"html_url":       "https://github.com/acme/core/pull/902",
+							"repository_url": srvURL + "/repos/acme/core",
+							"user":           map[string]any{"id": 1, "login": "gusdev"},
+							"created_at":     t0,
+							"updated_at":     t0.Add(30 * time.Minute),
+							"pull_request":   map[string]any{"html_url": "https://github.com/acme/core/pull/902"},
+						},
+					},
+				})
+				return
+			}
+			writeJSONResp(w, http.StatusOK, map[string]any{"items": []any{}})
+
+		case "/repos/acme/core/pulls/901":
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"number":     901,
+				"title":      "High-volume blocked PR across 12 review pages",
+				"state":      "open",
+				"html_url":   "https://github.com/acme/core/pull/901",
+				"user":       map[string]any{"id": 1, "login": "gusdev"},
+				"created_at": t0,
+				"updated_at": p901Upd,
+				"head":       map[string]any{"ref": "feat/wal-12p", "sha": "sha901", "repo": map[string]any{"full_name": "acme/core"}},
+				"base":       map[string]any{"ref": "main", "sha": "base0", "repo": map[string]any{"full_name": "acme/core"}},
+			})
+
+		case "/repos/acme/core/pulls/901/reviews":
+			if fail901Revs {
+				writeJSONResp(w, http.StatusBadGateway, map[string]any{"message": "upstream gateway error"})
+				return
+			}
+			servePaginatedReviews(w, r, "/repos/acme/core/pulls/901/reviews", buildPR901Reviews(unblocked901), &pr901PagesFetched)
+
+		case "/repos/acme/core/pulls/902":
+			writeJSONResp(w, http.StatusOK, map[string]any{
+				"number":     902,
+				"title":      "High-volume dismissed-then-approved PR across 12 review pages",
+				"state":      "open",
+				"html_url":   "https://github.com/acme/core/pull/902",
+				"user":       map[string]any{"id": 1, "login": "gusdev"},
+				"created_at": t0,
+				"updated_at": t0.Add(30 * time.Minute),
+				"head":       map[string]any{"ref": "feat/dismissed-12p", "sha": "sha902", "repo": map[string]any{"full_name": "acme/core"}},
+				"base":       map[string]any{"ref": "main", "sha": "base0", "repo": map[string]any{"full_name": "acme/core"}},
+			})
+
+		case "/repos/acme/core/pulls/902/reviews":
+			servePaginatedReviews(w, r, "/repos/acme/core/pulls/902/reviews", buildPR902Reviews(), nil)
+
+		default:
+			if strings.HasSuffix(r.URL.Path, "/comments") {
+				writeJSONResp(w, http.StatusOK, []any{})
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/check-runs") {
+				writeJSONResp(w, http.StatusOK, map[string]any{"total_count": 0, "check_runs": []any{}})
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/status") {
+				writeJSONResp(w, http.StatusOK, map[string]any{"state": "", "statuses": []any{}})
+				return
+			}
+			writeJSONResp(w, http.StatusNotFound, map[string]any{"message": "unhandled " + r.URL.Path})
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	cli := braingithub.NewClient(braingithub.ClientOptions{
+		HTTPClient:     srv.Client(),
+		DefaultAPIBase: srv.URL,
+		LookupSecret: func(_ context.Context, key string) (string, bool) {
+			return "ghp_tok1234567890", key == "GITHUB_TOKEN"
+		},
+	})
+
+	// Verify ListPullReviews(..., 0) walks all 12 pages sequentially (1..12) without skipping middle pages or truncating at 250.
+	allRevs, err := cli.ListPullReviews(ctx, srv.URL, "vault", "acme", "core", 901, 0)
+	if err != nil || len(allRevs) != 1150 {
+		t.Fatalf("expected ListPullReviews(..., 0) to return all 1150 reviews across 12 pages, got len=%d err=%v", len(allRevs), err)
+	}
+	if allRevs[0].ID != 1 || allRevs[0].State != "CHANGES_REQUESTED" || allRevs[204].ID != 205 || allRevs[1149].ID != 1150 {
+		t.Fatalf("unexpected review positions in full 12-page fetch: first=%+v mid=%+v last=%+v", allRevs[0], allRevs[204], allRevs[1149])
+	}
+	mu.Lock()
+	gotPages := append([]int(nil), pr901PagesFetched...)
+	pr901PagesFetched = nil
+	mu.Unlock()
+	if len(gotPages) != 12 {
+		t.Fatalf("expected sequential fetch of all 12 pages, got %v", gotPages)
+	}
+	for i := 0; i < 12; i++ {
+		if gotPages[i] != i+1 {
+			t.Fatalf("expected sequential page %d at index %d, got %v", i+1, i, gotPages)
+		}
+	}
+
+	mgr, err := braingithub.NewManager(ctx, braingithub.ManagerOptions{Store: bs, Client: cli})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Close()
+
+	cfg := brainstore.DefaultGitHubAccountConfig("github:gusdev", "gusdev", "Gustavo")
+	cfg.APIBase = srv.URL
+	cfg.Enabled = true
+	_, _ = bs.UpsertGitHubAccountConfig(ctx, cfg)
+
+	// Poll 1: Hydrate PR #901 (blocked on page 1 + page 3 despite page 12 approval) and PR #902 (page 1 dismissed on page 12 + approved).
+	if synced, err := mgr.ForceSync(ctx, "github:gusdev"); err != nil || synced != 2 {
+		t.Fatalf("Poll 1 expected 2 PRs synced, got %d err=%v", synced, err)
+	}
+
+	findThreads := func() map[string]brainstore.IncomingThread {
+		list, lErr := bs.ListThreads(ctx, brainstore.ThreadFilter{Profile: "github:gusdev"})
+		if lErr != nil {
+			t.Fatalf("ListThreads: %v", lErr)
+		}
+		m := make(map[string]brainstore.IncomingThread, len(list))
+		for _, th := range list {
+			m[th.ThreadTS] = th
+		}
+		return m
+	}
+
+	byTS := findThreads()
+	th901 := byTS["pr:901"]
+	if th901.GitHub == nil || th901.GitHub.ReviewDecision != "CHANGES_REQUESTED" {
+		t.Fatalf("PR #901 MUST report ReviewDecision=CHANGES_REQUESTED (not APPROVED!), got %+v", th901.GitHub)
+	}
+	_, msgs901, err := bs.GetThreadDetail(ctx, th901.ID)
+	if err != nil {
+		t.Fatalf("GetThreadDetail(pr:901): %v", err)
+	}
+	// Expected messages: 1 root PR message + 2 older active blocking reviews (#1 on page 1, #205 on page 3) + 250 newest reviews (#901..#1150) = 253!
+	if len(msgs901) != 253 {
+		t.Fatalf("expected bounded 253 messages on PR #901 (1 root + 2 older blocking reviews + 250 newest), got %d", len(msgs901))
+	}
+	var sawPage1Block, sawPage3Block, sawPage12Approve bool
+	for _, m := range msgs901 {
+		if strings.Contains(m.RenderedText, "Page-1 blocking race condition in WAL flush") {
+			sawPage1Block = true
+		}
+		if strings.Contains(m.RenderedText, "Page-3 middle-page auth check blocker") {
+			sawPage3Block = true
+		}
+		if strings.Contains(m.RenderedText, "Page-12 LGTM from Bob") {
+			sawPage12Approve = true
+		}
+	}
+	if !sawPage1Block || !sawPage3Block || !sawPage12Approve {
+		t.Fatalf("expected page-1 blocker (%v), page-3 blocker (%v), and page-12 approval (%v) in thread messages",
+			sawPage1Block, sawPage3Block, sawPage12Approve)
+	}
+
+	th902 := byTS["pr:902"]
+	if th902.GitHub == nil || th902.GitHub.ReviewDecision != "APPROVED" {
+		t.Fatalf("PR #902 (page-1 CHANGES_REQUESTED + page-12 DISMISSED + Reviewer B APPROVED) expected APPROVED, got %+v", th902.GitHub)
+	}
+	_, msgs902, err := bs.GetThreadDetail(ctx, th902.ID)
+	if err != nil {
+		t.Fatalf("GetThreadDetail(pr:902): %v", err)
+	}
+	// On PR #902, Reviewer A's page-1 CHANGES_REQUESTED was DISMISSED on page 12, so 0 older active reviews + 250 newest + 1 root = 251!
+	if len(msgs902) != 251 {
+		t.Fatalf("expected bounded 251 messages on PR #902 (1 root + 250 newest), got %d", len(msgs902))
+	}
+	var sawDismissed902 bool
+	for _, m := range msgs902 {
+		if m.Source == "gh_review_dismissed" && strings.Contains(m.RenderedText, "💬 Review dismissed") {
+			sawDismissed902 = true
+		}
+	}
+	if !sawDismissed902 {
+		t.Fatalf("expected page-12 DISMISSED review rendered in PR #902 thread messages")
+	}
+
+	// Poll 2: Simulate transient HTTP 502 on /pulls/901/reviews after clearing watermarks and advancing pr.UpdatedAt.
+	// Stored ReviewDecision="CHANGES_REQUESTED" MUST survive in SQLite instead of being wiped to ""!
+	mgr.ClearProfileWatermarks("github:gusdev")
+	mu.Lock()
+	pr901UpdatedAt = t0.Add(35 * time.Minute)
+	pr901FailReviews = true
+	pr901Unblocked = true
+	mu.Unlock()
+
+	if _, err := mgr.ForceSync(ctx, "github:gusdev"); err != nil {
+		t.Fatalf("Poll 2 ForceSync during transient reviews failure: %v", err)
+	}
+	th901AfterTransient := findThreads()["pr:901"]
+	if th901AfterTransient.GitHub == nil || th901AfterTransient.GitHub.ReviewDecision != "CHANGES_REQUESTED" {
+		t.Fatalf("expected stored ReviewDecision=CHANGES_REQUESTED preserved across transient ListPullReviews error, got %+v", th901AfterTransient.GitHub)
+	}
+
+	// Poll 3: /pulls/901/reviews recovers WITHOUT another pr.UpdatedAt bump -> watermark retry fetches all 12 pages
+	// (including page-12 DISMISSED for Alice and APPROVED for renamed Charlie) and updates ReviewDecision to APPROVED!
+	mu.Lock()
+	pr901FailReviews = false
+	mu.Unlock()
+
+	if _, err := mgr.ForceSync(ctx, "github:gusdev"); err != nil {
+		t.Fatalf("Poll 3 ForceSync after reviews recovery: %v", err)
+	}
+	th901Unblocked := findThreads()["pr:901"]
+	if th901Unblocked.GitHub == nil || th901Unblocked.GitHub.ReviewDecision != "APPROVED" {
+		t.Fatalf("expected PR #901 to transition to ReviewDecision=APPROVED after recovery, got %+v", th901Unblocked.GitHub)
 	}
 }

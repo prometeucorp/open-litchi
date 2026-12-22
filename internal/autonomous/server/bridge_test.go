@@ -2037,3 +2037,445 @@ func TestLaunchWorkspaceUnregisteredRepoForkPRAndGitIdentityPreservation(t *test
 		t.Fatalf("expected attached run (!OwnsEnvironment) not to overwrite VM git identity with Hub Default Bot, got %+v", attachedGitStart.Env)
 	}
 }
+
+func TestPRHeadSyncPreservesLocalCommitsRejectsDivergedAndTargetsExactMultiRepo(t *testing.T) {
+	gitBin, gErr := exec.LookPath("git")
+	if gErr != nil || gitBin == "" {
+		t.Skip("git binary not available")
+	}
+
+	s := newBridgePipeStack(t)
+	fn := s.connectNode("node-pr-sync-safety")
+	fn.rpc.Handle(l1proto.RPCNodeEnvHibernate, func(ctx context.Context, params json.RawMessage) (any, error) {
+		return map[string]any{"ok": true}, nil
+	})
+	fn.rpc.Handle(l1proto.RPCNodeEnvResume, func(ctx context.Context, params json.RawMessage) (any, error) {
+		var p l1proto.EnvResumeParams
+		_ = json.Unmarshal(params, &p)
+		return l1proto.EnvResumeResult{
+			OK:               true,
+			InstanceName:     "litchi-" + p.EnvID,
+			SSHHostPublicKey: "ssh-ed25519 AAAAC3FakeResumed",
+		}, nil
+	})
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command(gitBin, args...)
+		if dir != "" {
+			cmd.Dir = dir
+		}
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=tester@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=tester@example.com",
+			"GIT_CONFIG_NOSYSTEM=1",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	// 1. Setup multi-repo workspace on disk:
+	//    - Repo 0 ("sdk-dep"): dependency pinned with Ref="v1.0.0" at /workspace/sdk-dep
+	//    - Repo 1 ("payments-app"): target PR repository at /workspace/payments-app
+	depOrigin := filepath.Join(tmp, "sdk-dep-origin.git")
+	depSeed := filepath.Join(tmp, "sdk-dep-seed")
+	runGit("", "init", "--bare", "-b", "main", depOrigin)
+	runGit("", "clone", depOrigin, depSeed)
+	if err := os.WriteFile(filepath.Join(depSeed, "sdk.go"), []byte("package sdk // v1.0.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(depSeed, "add", "sdk.go")
+	runGit(depSeed, "-c", "commit.gpgsign=false", "commit", "-m", "release v1.0.0")
+	runGit(depSeed, "tag", "v1.0.0")
+	depV1SHA := runGit(depSeed, "rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(depSeed, "sdk.go"), []byte("package sdk // v2-unreleased\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(depSeed, "add", "sdk.go")
+	runGit(depSeed, "-c", "commit.gpgsign=false", "commit", "-m", "main v2")
+	runGit(depSeed, "push", "origin", "main", "--tags")
+
+	appOrigin := filepath.Join(tmp, "payments-app-origin.git")
+	appSeed := filepath.Join(tmp, "payments-app-seed")
+	appFork := filepath.Join(tmp, "payments-app-fork.git")
+	appForkWork := filepath.Join(tmp, "payments-app-fork-work")
+	runGit("", "init", "--bare", "-b", "main", appOrigin)
+	runGit("", "clone", appOrigin, appSeed)
+	if err := os.WriteFile(filepath.Join(appSeed, "app.go"), []byte("package app // base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(appSeed, "add", "app.go")
+	runGit(appSeed, "-c", "commit.gpgsign=false", "commit", "-m", "initial app main")
+	runGit(appSeed, "push", "origin", "main")
+
+	// Create fork PR commit #1 on feat/pr-8 and publish to both fork and appOrigin refs/pull/8/head.
+	runGit("", "clone", "--bare", appOrigin, appFork)
+	runGit("", "clone", appFork, appForkWork)
+	runGit(appForkWork, "checkout", "-b", "feat/pr-8")
+	if err := os.WriteFile(filepath.Join(appForkWork, "pr.go"), []byte("package app // pr commit 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(appForkWork, "add", "pr.go")
+	runGit(appForkWork, "-c", "commit.gpgsign=false", "commit", "-m", "feat: pr commit 1")
+	prCommit1 := runGit(appForkWork, "rev-parse", "HEAD")
+	runGit(appForkWork, "push", "-u", "origin", "feat/pr-8")
+	runGit(appForkWork, "push", appOrigin, prCommit1+":refs/pull/8/head")
+
+	// Prepare simulated VM filesystem under vmWorkspaceRoot with sdk-dep pinned detached at v1.0.0
+	// and payments-app initially cloned on main.
+	vmWorkspaceRoot := filepath.Join(tmp, "vm-workspace")
+	vmDepDir := filepath.Join(vmWorkspaceRoot, "sdk-dep")
+	vmAppDir := filepath.Join(vmWorkspaceRoot, "payments-app")
+	if err := os.MkdirAll(vmWorkspaceRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit("", "clone", depOrigin, vmDepDir)
+	runGit(vmDepDir, "checkout", "--detach", "v1.0.0")
+	runGit("", "clone", appOrigin, vmAppDir)
+
+	setBridgeNodePTYHandler(fn, func(hdr l1proto.StreamHeader, conn net.Conn) {
+		defer conn.Close()
+		if len(hdr.Command) >= 5 {
+			args := append([]string(nil), hdr.Command[1:]...)
+			for i := range args {
+				if args[i] == "/workspace" {
+					args[i] = vmWorkspaceRoot
+				} else if strings.HasPrefix(args[i], "/workspace/") {
+					rel := strings.TrimPrefix(args[i], "/workspace/")
+					args[i] = filepath.Join(vmWorkspaceRoot, filepath.FromSlash(rel))
+				}
+			}
+			c := exec.Command(hdr.Command[0], args...)
+			out, _ := c.CombinedOutput()
+			_, _ = conn.Write(out)
+		}
+	})
+	defer setBridgeNodePTYHandler(fn, nil)
+
+	// Register multi-repo project where Repos[0] is pinned by Ref="v1.0.0" and Repos[1] is target PR repo!
+	var proj struct {
+		ID   string `json:"id"`
+		Slug string `json:"slug"`
+	}
+	s.doJSON(http.MethodPost, "/api/v1/projects", map[string]any{
+		"name": "Multi-Repo Payments",
+		"slug": "multi-payments",
+		"repos": []map[string]any{
+			{
+				"name":           "sdk-dep",
+				"url":            depOrigin,
+				"default_branch": "main",
+				"ref":            "v1.0.0",
+				"path":           "/workspace/sdk-dep",
+				"primary":        false,
+			},
+			{
+				"name":           "payments-app",
+				"url":            appOrigin,
+				"default_branch": "main",
+				"path":           "/workspace/payments-app",
+				"primary":        true,
+			},
+		},
+		"blueprint_yaml": "version: 2\nagent:\n  default_cli: claude-code\n",
+	}, &proj, http.StatusCreated)
+
+	waitForRunState := func(runID string, want autoproto.RunState) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if r, rErr := s.mod.GetRun(ctx, runID); rErr == nil && r != nil && r.State == want {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		cur, _ := s.mod.GetRun(ctx, runID)
+		t.Fatalf("timed out waiting for run %s to reach %s (current=%+v)", runID, want, cur)
+	}
+
+	// Launch run targeting Repos[1] (appOrigin): ensurePRHeadCheckedOut MUST sync ONLY payments-app
+	// and leave sdk-dep (Repos[0] pinned with Ref="v1.0.0") 100% untouched!
+	first, err := s.mod.LaunchWorkspace(ctx, WorkspaceLaunchRequest{
+		ThreadID:       "th_multi_pr_8",
+		ProjectSlug:    "multi-payments",
+		Title:          "Review PR #8 on payments-app",
+		Prompt:         "Implement review fix on payments-app",
+		CLIAdapter:     "claude-code",
+		RunMode:        "agent_run",
+		RepoURL:        appOrigin,
+		Branch:         "feat/pr-8",
+		FetchRef:       "refs/pull/8/head",
+		HeadRepoURL:    appFork,
+		HeadSHA:        prCommit1,
+		ReuseWorkspace: true,
+	})
+	if err != nil {
+		t.Fatalf("initial multi-repo LaunchWorkspace: %v", err)
+	}
+	waitForRunState(first.RunID, autoproto.RunStateRunning)
+
+	// Verify Repos[1] (payments-app) checked out feat/pr-8 at prCommit1 with pushRemote=fork.
+	if got := runGit(vmAppDir, "rev-parse", "HEAD"); got != prCommit1 {
+		t.Fatalf("expected payments-app HEAD=%s, got %s", prCommit1, got)
+	}
+	if got := runGit(vmAppDir, "symbolic-ref", "--short", "HEAD"); got != "feat/pr-8" {
+		t.Fatalf("expected payments-app branch=feat/pr-8, got %s", got)
+	}
+	if got := runGit(vmAppDir, "config", "--get", "branch.feat/pr-8.pushRemote"); got != "fork" {
+		t.Fatalf("expected payments-app pushRemote=fork, got %q", got)
+	}
+
+	// Verify Repos[0] (sdk-dep) was NOT touched: still detached at depV1SHA, no fork remote, no feat/pr-8 branch!
+	if got := runGit(vmDepDir, "rev-parse", "HEAD"); got != depV1SHA {
+		t.Fatalf("expected sdk-dep HEAD untouched at v1.0.0 (%s), got %s", depV1SHA, got)
+	}
+	if out, cErr := exec.Command(gitBin, "-C", vmDepDir, "remote", "get-url", "fork").CombinedOutput(); cErr == nil {
+		t.Fatalf("expected NO fork remote on dependency repo sdk-dep, found: %s", string(out))
+	}
+	if out, cErr := exec.Command(gitBin, "-C", vmDepDir, "show-ref", "--verify", "refs/heads/feat/pr-8").CombinedOutput(); cErr == nil {
+		t.Fatalf("expected NO feat/pr-8 branch on dependency repo sdk-dep, found: %s", string(out))
+	}
+
+	// Verify mismatched target RepoURL on follow-up fails explicitly instead of falling back to Repos[0]!
+	if _, badRepoErr := s.mod.LaunchWorkspace(ctx, WorkspaceLaunchRequest{
+		ThreadID:              "th_multi_pr_8",
+		ProjectSlug:           "multi-payments",
+		Prompt:                "Should fail for unknown repo",
+		RunMode:               "agent_run",
+		RepoURL:               "https://github.com/unrelated/nonexistent-repo.git",
+		Branch:                "feat/pr-8",
+		FetchRef:              "refs/pull/8/head",
+		ExistingEnvironmentID: first.EnvironmentID,
+		ExistingRunID:         first.RunID,
+		ReuseWorkspace:        true,
+	}); badRepoErr == nil || !strings.Contains(badRepoErr.Error(), "is not present in environment") {
+		t.Fatalf("expected explicit error for non-member target RepoURL, got: %v", badRepoErr)
+	}
+
+	// 2. Agent commits locally on PR branch (unpushed commit ahead of FETCH_HEAD, git status clean):
+	//    Both LaunchWorkspace follow-up AND hibernate/resume MUST preserve the local commit!
+	if err := os.WriteFile(filepath.Join(vmAppDir, "agent_fix.go"), []byte("package app // local agent commit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(vmAppDir, "add", "agent_fix.go")
+	runGit(vmAppDir, "-c", "commit.gpgsign=false", "commit", "-m", "fix: unpushed agent commit")
+	agentLocalCommit1 := runGit(vmAppDir, "rev-parse", "HEAD")
+	if agentLocalCommit1 == prCommit1 {
+		t.Fatalf("expected distinct local commit SHA")
+	}
+
+	// (2a) Follow-up via LaunchWorkspace while environment is running (even omitting RepoURL so stored spec repoURL is used!).
+	followup1, err := s.mod.LaunchWorkspace(ctx, WorkspaceLaunchRequest{
+		ThreadID:              "th_multi_pr_8",
+		ProjectSlug:           "multi-payments",
+		Prompt:                "Now add tests on top of your local commit",
+		RunMode:               "agent_run",
+		Branch:                "feat/pr-8",
+		FetchRef:              "refs/pull/8/head",
+		HeadRepoURL:           appFork,
+		HeadSHA:               prCommit1,
+		ExistingEnvironmentID: first.EnvironmentID,
+		ExistingRunID:         first.RunID,
+		ReuseWorkspace:        true,
+	})
+	if err != nil {
+		t.Fatalf("follow-up with local unpushed commit failed: %v", err)
+	}
+	if followup1.Mode != "followup_message" {
+		t.Fatalf("expected followup_message, got %+v", followup1)
+	}
+	if got := runGit(vmAppDir, "rev-parse", "HEAD"); got != agentLocalCommit1 {
+		t.Fatalf("follow-up discarded local commit! HEAD=%s, want %s (prCommit1=%s)", got, agentLocalCommit1, prCommit1)
+	}
+	if got := runGit(vmDepDir, "rev-parse", "HEAD"); got != depV1SHA {
+		t.Fatalf("expected sdk-dep still untouched at %s, got %s", depV1SHA, got)
+	}
+
+	// (2b) Hibernate environment, clear in-memory runPRHeadSpecs to also test reconstruction,
+	//      then resume via SendRunMessage -> local commit MUST still be 100% preserved!
+	if err := fn.rpc.Call(ctx, autoproto.RPCServerRunState, autoproto.RunStateNotification{
+		RunID: first.RunID,
+		EnvID: first.EnvironmentID,
+		State: autoproto.RunStateReadyForReview,
+	}, nil); err != nil {
+		t.Fatalf("set ready_for_review: %v", err)
+	}
+	if _, err := s.hub.HibernateEnvironment(ctx, first.EnvironmentID, "idle_test", false); err != nil {
+		t.Fatalf("HibernateEnvironment: %v", err)
+	}
+	clearRunPRHeadSpec(first.RunID)
+
+	if _, err := s.mod.SendRunMessage(ctx, first.RunID, "Continue after hibernation", true); err != nil {
+		t.Fatalf("SendRunMessage resume with local unpushed commit failed: %v", err)
+	}
+	if got := runGit(vmAppDir, "rev-parse", "HEAD"); got != agentLocalCommit1 {
+		t.Fatalf("resume discarded local commit! HEAD=%s, want %s", got, agentLocalCommit1)
+	}
+	if got := runGit(vmDepDir, "rev-parse", "HEAD"); got != depV1SHA {
+		t.Fatalf("expected sdk-dep still untouched after resume at %s, got %s", depV1SHA, got)
+	}
+
+	// 3. Fast-forward when behind & clean: push agentLocalCommit1 + a new remote commit remoteCommit2
+	//    to fork & origin refs/pull/8/head -> follow-up fast-forwards cleanly to remoteCommit2!
+	runGit(vmAppDir, "push", "fork", "feat/pr-8")
+	runGit(appForkWork, "pull", "--ff-only", "origin", "feat/pr-8")
+	if err := os.WriteFile(filepath.Join(appForkWork, "reviewer_followup.go"), []byte("package app // remote commit 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(appForkWork, "add", "reviewer_followup.go")
+	runGit(appForkWork, "-c", "commit.gpgsign=false", "commit", "-m", "chore: remote commit 2")
+	remoteCommit2 := runGit(appForkWork, "rev-parse", "HEAD")
+	runGit(appForkWork, "push", "origin", "feat/pr-8")
+	runGit(appForkWork, "push", appOrigin, remoteCommit2+":refs/pull/8/head")
+
+	if _, err := s.mod.LaunchWorkspace(ctx, WorkspaceLaunchRequest{
+		ThreadID:              "th_multi_pr_8",
+		ProjectSlug:           "multi-payments",
+		Prompt:                "Sync clean behind branch to remoteCommit2",
+		RunMode:               "agent_run",
+		RepoURL:               appOrigin,
+		Branch:                "feat/pr-8",
+		FetchRef:              "refs/pull/8/head",
+		HeadRepoURL:           appFork,
+		HeadSHA:               remoteCommit2,
+		ExistingEnvironmentID: first.EnvironmentID,
+		ExistingRunID:         first.RunID,
+		ReuseWorkspace:        true,
+	}); err != nil {
+		t.Fatalf("fast-forward follow-up failed: %v", err)
+	}
+	if got := runGit(vmAppDir, "rev-parse", "HEAD"); got != remoteCommit2 {
+		t.Fatalf("expected clean behind branch to fast-forward to %s, got %s", remoteCommit2, got)
+	}
+
+	// 4. Diverged commit on remote PR while local branch has unpushed commits:
+	//    Sync MUST refuse to overwrite local commits and return a clear error across:
+	//    (a) LaunchWorkspace follow-up, (b) environment_only reuse, (c) hibernated resume, and (d) attached new run!
+	if err := os.WriteFile(filepath.Join(vmAppDir, "local_work_2.go"), []byte("package app // precious unpushed local work\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(vmAppDir, "add", "local_work_2.go")
+	runGit(vmAppDir, "-c", "commit.gpgsign=false", "commit", "-m", "feat: precious unpushed local work")
+	preciousLocalSHA := runGit(vmAppDir, "rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(appForkWork, "remote_diverged.go"), []byte("package app // conflicting remote commit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(appForkWork, "add", "remote_diverged.go")
+	runGit(appForkWork, "-c", "commit.gpgsign=false", "commit", "-m", "feat: diverged remote PR commit")
+	remoteDivergedSHA := runGit(appForkWork, "rev-parse", "HEAD")
+	runGit(appForkWork, "push", "origin", "feat/pr-8")
+	runGit(appForkWork, "push", appOrigin, remoteDivergedSHA+":refs/pull/8/head")
+
+	fn.mu.Lock()
+	msgsBeforeDiverged := len(fn.runMsgs)
+	fn.mu.Unlock()
+
+	// (4a) Follow-up via LaunchWorkspace must error and NEVER send follow-up prompt or discard preciousLocalSHA!
+	_, divErr := s.mod.LaunchWorkspace(ctx, WorkspaceLaunchRequest{
+		ThreadID:              "th_multi_pr_8",
+		ProjectSlug:           "multi-payments",
+		Prompt:                "This follow-up must stop before losing local commits",
+		RunMode:               "agent_run",
+		RepoURL:               appOrigin,
+		Branch:                "feat/pr-8",
+		FetchRef:              "refs/pull/8/head",
+		HeadRepoURL:           appFork,
+		HeadSHA:               remoteDivergedSHA,
+		ExistingEnvironmentID: first.EnvironmentID,
+		ExistingRunID:         first.RunID,
+		ReuseWorkspace:        true,
+	})
+	if divErr == nil || !strings.Contains(divErr.Error(), "has commits missing from fetched PR head") {
+		t.Fatalf("expected diverged PR sync error on follow-up, got: %v", divErr)
+	}
+	if got := runGit(vmAppDir, "rev-parse", "HEAD"); got != preciousLocalSHA {
+		t.Fatalf("diverged follow-up lost local commit! HEAD=%s, want %s", got, preciousLocalSHA)
+	}
+	fn.mu.Lock()
+	msgsAfterDiverged := len(fn.runMsgs)
+	fn.mu.Unlock()
+	if msgsAfterDiverged != msgsBeforeDiverged {
+		t.Fatalf("expected 0 RPCNodeRunSendMessage calls when PR sync fails (%d -> %d)", msgsBeforeDiverged, msgsAfterDiverged)
+	}
+
+	// (4b) environment_only reuse must also return the clear error and preserve preciousLocalSHA!
+	_, envOnlyErr := s.mod.LaunchWorkspace(ctx, WorkspaceLaunchRequest{
+		ThreadID:              "th_multi_pr_8",
+		ProjectSlug:           "multi-payments",
+		RunMode:               "environment_only",
+		RepoURL:               appOrigin,
+		Branch:                "feat/pr-8",
+		FetchRef:              "refs/pull/8/head",
+		HeadRepoURL:           appFork,
+		HeadSHA:               remoteDivergedSHA,
+		ExistingEnvironmentID: first.EnvironmentID,
+		ReuseWorkspace:        true,
+	})
+	if envOnlyErr == nil || !strings.Contains(envOnlyErr.Error(), "has commits missing from fetched PR head") {
+		t.Fatalf("expected diverged PR sync error on environment_only reuse, got: %v", envOnlyErr)
+	}
+	if got := runGit(vmAppDir, "rev-parse", "HEAD"); got != preciousLocalSHA {
+		t.Fatalf("environment_only reuse lost local commit! HEAD=%s, want %s", got, preciousLocalSHA)
+	}
+
+	// (4c) Hibernated resume via SendRunMessage must fail cleanly, release lease, and preserve preciousLocalSHA!
+	if err := fn.rpc.Call(ctx, autoproto.RPCServerRunState, autoproto.RunStateNotification{
+		RunID: first.RunID,
+		EnvID: first.EnvironmentID,
+		State: autoproto.RunStateReadyForReview,
+	}, nil); err != nil {
+		t.Fatalf("set ready_for_review before diverged hibernate: %v", err)
+	}
+	if _, err := s.hub.HibernateEnvironment(ctx, first.EnvironmentID, "idle_test", false); err != nil {
+		t.Fatalf("HibernateEnvironment before diverged resume: %v", err)
+	}
+	if _, resumeErr := s.mod.SendRunMessage(ctx, first.RunID, "Resume on diverged branch", true); resumeErr == nil ||
+		!strings.Contains(resumeErr.Error(), "has commits missing from fetched PR head") {
+		t.Fatalf("expected diverged PR sync error on resume SendRunMessage, got: %v", resumeErr)
+	}
+	if got := runGit(vmAppDir, "rev-parse", "HEAD"); got != preciousLocalSHA {
+		t.Fatalf("resume lost local commit! HEAD=%s, want %s", got, preciousLocalSHA)
+	}
+
+	// (4d) Complete first run and attach a new run onto the diverged environment:
+	//      startRunAsync MUST failRunStart with the clear sync error while preserving preciousLocalSHA!
+	if err := s.mod.Store().UpdateRunState(ctx, first.RunID, autoproto.RunStateCompleted, ""); err != nil {
+		t.Fatalf("complete first run: %v", err)
+	}
+	s.mod.releaseRunLease(ctx, first.RunID, first.EnvironmentID, true)
+
+	attachedDiv, err := s.mod.LaunchWorkspace(ctx, WorkspaceLaunchRequest{
+		ThreadID:              "th_multi_pr_8",
+		ProjectSlug:           "multi-payments",
+		Title:                 "Attached run on diverged branch",
+		Prompt:                "Attempt attached run",
+		RunMode:               "agent_run",
+		RepoURL:               appOrigin,
+		Branch:                "feat/pr-8",
+		FetchRef:              "refs/pull/8/head",
+		HeadRepoURL:           appFork,
+		HeadSHA:               remoteDivergedSHA,
+		ExistingEnvironmentID: first.EnvironmentID,
+		ExistingRunID:         first.RunID,
+		ReuseWorkspace:        true,
+	})
+	if err != nil {
+		t.Fatalf("attach run launch: %v", err)
+	}
+	waitForRunState(attachedDiv.RunID, autoproto.RunStateFailed)
+	if got := runGit(vmAppDir, "rev-parse", "HEAD"); got != preciousLocalSHA {
+		t.Fatalf("attached run start lost local commit! HEAD=%s, want %s", got, preciousLocalSHA)
+	}
+	if _, statErr := os.Stat(filepath.Join(vmAppDir, "local_work_2.go")); statErr != nil {
+		t.Fatalf("expected local_work_2.go preserved on disk: %v", statErr)
+	}
+}

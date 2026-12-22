@@ -1552,7 +1552,7 @@ func (m *Manager) hydratePullRequestWithLoadedPR(
 	threadTS := fmt.Sprintf("pr:%d", pr.Number)
 
 	comments, _ := m.client.ListIssueComments(ctx, cfg.APIBase, cfg.AuthSource, owner, repo, pr.Number, hydrationActivityLimit)
-	reviews, _ := m.client.ListPullReviews(ctx, cfg.APIBase, cfg.AuthSource, owner, repo, pr.Number, hydrationActivityLimit)
+	allReviews, reviewsErr := m.client.ListPullReviews(ctx, cfg.APIBase, cfg.AuthSource, owner, repo, pr.Number, 0)
 	reviewComments, _ := m.client.ListPullReviewComments(ctx, cfg.APIBase, cfg.AuthSource, owner, repo, pr.Number, hydrationActivityLimit)
 
 	var ciRes *CombinedCIResult
@@ -1625,16 +1625,26 @@ func (m *Manager) hydratePullRequestWithLoadedPR(
 		})
 	}
 
-	// 3. Top-level PR Reviews (combine each reviewer's latest effective review for ReviewDecision)
-	sortedReviews := append([]PullReview(nil), reviews...)
-	sort.SliceStable(sortedReviews, func(i, j int) bool {
-		if !sortedReviews[i].SubmittedAt.Equal(sortedReviews[j].SubmittedAt) {
-			return sortedReviews[i].SubmittedAt.Before(sortedReviews[j].SubmittedAt)
+	// 3. Top-level PR Reviews (combine each reviewer's latest effective review across complete history)
+	sortedReviews := sortPullReviewsChronologically(allReviews)
+	reviewDecision, activeEffectiveIdx := evaluatePullReviews(pr, sortedReviews)
+	if reviewsErr != nil {
+		if prevDecision := m.lookupStoredReviewDecision(ctx, cfg.Profile, full, threadTS); prevDecision != "" {
+			reviewDecision = prevDecision
 		}
-		return sortedReviews[i].ID < sortedReviews[j].ID
-	})
-	reviewDecision := ComputeCombinedReviewDecision(pr, sortedReviews)
+	}
 	for _, r := range sortedReviews {
+		stateUpper := strings.ToUpper(strings.TrimSpace(r.State))
+		if stateUpper == "" || stateUpper == "PENDING" {
+			continue
+		}
+		isSelf := selfLogin != "" && strings.EqualFold(r.User.Login, selfLogin)
+		if !isSelf && mentionsGitHubLogin(r.Body, selfLogin) {
+			mentionsSelf = true
+		}
+	}
+	reviewsForMessages := selectReviewsForMessages(sortedReviews, activeEffectiveIdx, hydrationActivityLimit)
+	for _, r := range reviewsForMessages {
 		stateUpper := strings.ToUpper(strings.TrimSpace(r.State))
 		if stateUpper == "" || stateUpper == "PENDING" {
 			continue
@@ -1844,9 +1854,17 @@ func (m *Manager) hydratePullRequestWithLoadedPR(
 		meta.NotificationID = uRes.Thread.GitHub.NotificationID
 	}
 
+	wmDiscTime := discTime
+	wmItemUpdated := pr.UpdatedAt.UTC()
+	if reviewsErr != nil {
+		// Leave update watermarks unset so the next poll retries fetching reviews
+		// while preserving the stored ReviewDecision in SQLite and in wm.meta.
+		wmDiscTime = time.Time{}
+		wmItemUpdated = time.Time{}
+	}
 	wm := itemWatermark{
-		discoveryUpdatedAt: discTime,
-		itemUpdatedAt:      pr.UpdatedAt.UTC(),
+		discoveryUpdatedAt: wmDiscTime,
+		itemUpdatedAt:      wmItemUpdated,
 		latestMsgTime:      latestMsgTime,
 		headSHA:            strings.TrimSpace(pr.Head.SHA),
 		ciState:            ciState,
@@ -2196,6 +2214,8 @@ func (m *Manager) hydrateBranchFull(
 
 // ComputeCombinedReviewDecision aggregates each reviewer's latest effective review state
 // across chronological reviews on pr:
+//   - Reviewers are keyed by immutable GitHub User.ID when positive (bridging loginToKey so
+//     GitHub username renames and ID-less test fixtures both resolve to the same reviewer).
 //   - A reviewer's latest APPROVED or CHANGES_REQUESTED overrides their prior decision.
 //   - A DISMISSED review clears that reviewer's prior APPROVED or CHANGES_REQUESTED decision.
 //   - A COMMENTED review never overwrites an active APPROVED or CHANGES_REQUESTED by that reviewer.
@@ -2205,33 +2225,109 @@ func (m *Manager) hydrateBranchFull(
 //     "APPROVED"; otherwise pending requested reviewers/teams yield "REVIEW_REQUIRED"; otherwise any
 //     non-author comment review yields "COMMENTED"; otherwise "".
 func ComputeCombinedReviewDecision(pr *PullRequest, reviews []PullReview) string {
-	authorLogin := ""
-	if pr != nil {
-		authorLogin = strings.ToLower(strings.TrimSpace(pr.User.Login))
-	}
+	sorted := sortPullReviewsChronologically(reviews)
+	decision, _ := evaluatePullReviews(pr, sorted)
+	return decision
+}
 
+func sortPullReviewsChronologically(reviews []PullReview) []PullReview {
 	sorted := append([]PullReview(nil), reviews...)
 	sort.SliceStable(sorted, func(i, j int) bool {
-		if !sorted[i].SubmittedAt.Equal(sorted[j].SubmittedAt) {
-			return sorted[i].SubmittedAt.Before(sorted[j].SubmittedAt)
+		ti, tj := sorted[i].SubmittedAt, sorted[j].SubmittedAt
+		if !ti.IsZero() && !tj.IsZero() && !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		if sorted[i].ID != sorted[j].ID && sorted[i].ID > 0 && sorted[j].ID > 0 {
+			return sorted[i].ID < sorted[j].ID
+		}
+		if !ti.Equal(tj) {
+			return ti.Before(tj)
 		}
 		return sorted[i].ID < sorted[j].ID
 	})
+	return sorted
+}
+
+func evaluatePullReviews(pr *PullRequest, sorted []PullReview) (string, map[int]bool) {
+	var authorID int64
+	var authorLogin string
+	if pr != nil {
+		authorID = pr.User.ID
+		authorLogin = strings.ToLower(strings.TrimSpace(pr.User.Login))
+	}
+	authorLogins := make(map[string]struct{})
+	if authorLogin != "" {
+		authorLogins[authorLogin] = struct{}{}
+	}
+	isAuthor := func(u GitHubUser) bool {
+		l := strings.ToLower(strings.TrimSpace(u.Login))
+		if authorID > 0 && u.ID > 0 && u.ID == authorID {
+			if l != "" {
+				authorLogins[l] = struct{}{}
+			}
+			return true
+		}
+		if l != "" {
+			if _, ok := authorLogins[l]; ok {
+				return true
+			}
+		}
+		return false
+	}
 
 	effectiveByUser := make(map[string]string)
+	activeIdxByUser := make(map[string]int)
+	loginToKey := make(map[string]string)
+
+	resolveReviewerKey := func(u GitHubUser) string {
+		login := strings.ToLower(strings.TrimSpace(u.Login))
+		if u.ID > 0 {
+			key := "id:" + strconv.FormatInt(u.ID, 10)
+			if login != "" {
+				if prevKey, ok := loginToKey[login]; ok && prevKey != key && strings.HasPrefix(prevKey, "login:") {
+					if st, hasSt := effectiveByUser[prevKey]; hasSt {
+						if _, already := effectiveByUser[key]; !already {
+							effectiveByUser[key] = st
+							activeIdxByUser[key] = activeIdxByUser[prevKey]
+						}
+						delete(effectiveByUser, prevKey)
+						delete(activeIdxByUser, prevKey)
+					}
+				}
+				loginToKey[login] = key
+			}
+			return key
+		}
+		if login == "" {
+			return ""
+		}
+		if mapped, ok := loginToKey[login]; ok {
+			return mapped
+		}
+		key := "login:" + login
+		loginToKey[login] = key
+		return key
+	}
+
 	sawComment := false
-	for _, rev := range sorted {
-		u := strings.ToLower(strings.TrimSpace(rev.User.Login))
-		if u == "" || (authorLogin != "" && u == authorLogin) {
+	for idx, rev := range sorted {
+		if isAuthor(rev.User) {
+			continue
+		}
+		uKey := resolveReviewerKey(rev.User)
+		if uKey == "" {
 			continue
 		}
 		switch strings.ToUpper(strings.TrimSpace(rev.State)) {
 		case "APPROVED":
-			effectiveByUser[u] = "APPROVED"
+			effectiveByUser[uKey] = "APPROVED"
+			activeIdxByUser[uKey] = idx
 		case "CHANGES_REQUESTED":
-			effectiveByUser[u] = "CHANGES_REQUESTED"
+			effectiveByUser[uKey] = "CHANGES_REQUESTED"
+			activeIdxByUser[uKey] = idx
 		case "DISMISSED":
-			delete(effectiveByUser, u)
+			delete(effectiveByUser, uKey)
+			delete(activeIdxByUser, uKey)
 		case "COMMENTED":
 			sawComment = true
 		}
@@ -2239,40 +2335,126 @@ func ComputeCombinedReviewDecision(pr *PullRequest, reviews []PullReview) string
 
 	if pr != nil {
 		for _, reqUser := range pr.RequestedReviewers {
-			u := strings.ToLower(strings.TrimSpace(reqUser.Login))
-			if u == "" {
-				continue
+			var candidateKeys []string
+			if reqUser.ID > 0 {
+				candidateKeys = append(candidateKeys, "id:"+strconv.FormatInt(reqUser.ID, 10))
 			}
-			if effectiveByUser[u] == "APPROVED" {
-				delete(effectiveByUser, u)
+			if reqLogin := strings.ToLower(strings.TrimSpace(reqUser.Login)); reqLogin != "" {
+				if mapped, ok := loginToKey[reqLogin]; ok {
+					candidateKeys = append(candidateKeys, mapped)
+				}
+				candidateKeys = append(candidateKeys, "login:"+reqLogin)
+			}
+			for _, k := range candidateKeys {
+				if effectiveByUser[k] == "APPROVED" {
+					delete(effectiveByUser, k)
+					delete(activeIdxByUser, k)
+				}
 			}
 		}
 	}
 
 	changesRequested := 0
 	approved := 0
-	for _, st := range effectiveByUser {
+	activeEffectiveIdx := make(map[int]bool, len(activeIdxByUser))
+	for uKey, st := range effectiveByUser {
 		switch st {
 		case "CHANGES_REQUESTED":
 			changesRequested++
+			if idx, ok := activeIdxByUser[uKey]; ok {
+				activeEffectiveIdx[idx] = true
+			}
 		case "APPROVED":
 			approved++
+			if idx, ok := activeIdxByUser[uKey]; ok {
+				activeEffectiveIdx[idx] = true
+			}
 		}
 	}
 
 	if changesRequested > 0 {
-		return "CHANGES_REQUESTED"
+		return "CHANGES_REQUESTED", activeEffectiveIdx
 	}
 	if approved > 0 {
-		return "APPROVED"
+		return "APPROVED", activeEffectiveIdx
 	}
 	if pr != nil && (len(pr.RequestedReviewers) > 0 || len(pr.RequestedTeams) > 0) {
-		return "REVIEW_REQUIRED"
+		return "REVIEW_REQUIRED", activeEffectiveIdx
 	}
 	if sawComment {
-		return "COMMENTED"
+		return "COMMENTED", activeEffectiveIdx
 	}
-	return ""
+	return "", activeEffectiveIdx
+}
+
+func isRenderablePullReview(r PullReview) bool {
+	stateUpper := strings.ToUpper(strings.TrimSpace(r.State))
+	if stateUpper == "" || stateUpper == "PENDING" {
+		return false
+	}
+	if stateUpper == "COMMENTED" && strings.TrimSpace(r.Body) == "" {
+		return false
+	}
+	return true
+}
+
+func selectReviewsForMessages(sorted []PullReview, activeEffectiveIdx map[int]bool, limit int) []PullReview {
+	type indexedReview struct {
+		idx int
+		rev PullReview
+	}
+	renderable := make([]indexedReview, 0, len(sorted))
+	for i, r := range sorted {
+		if isRenderablePullReview(r) {
+			renderable = append(renderable, indexedReview{idx: i, rev: r})
+		}
+	}
+	if limit <= 0 || len(renderable) <= limit {
+		out := make([]PullReview, len(renderable))
+		for i, ir := range renderable {
+			out[i] = ir.rev
+		}
+		return out
+	}
+
+	cutoff := len(renderable) - limit
+	out := make([]PullReview, 0, limit+len(activeEffectiveIdx))
+	for i, ir := range renderable {
+		if i >= cutoff || activeEffectiveIdx[ir.idx] {
+			out = append(out, ir.rev)
+		}
+	}
+	return out
+}
+
+func (m *Manager) lookupStoredReviewDecision(ctx context.Context, profile, channelID, threadTS string) string {
+	if wm, ok := m.getWatermark(profile, channelID, threadTS); ok {
+		if dec := strings.TrimSpace(wm.meta.ReviewDecision); dec != "" {
+			return dec
+		}
+	}
+	if m.store == nil || m.store.Base() == nil || m.store.Base().DB() == nil {
+		return ""
+	}
+	var rawMeta string
+	err := m.store.Base().DB().QueryRowContext(ctx, `
+		SELECT github_meta_json
+		FROM brain_slack_threads
+		WHERE profile = ? AND LOWER(channel_id) = LOWER(?) AND thread_ts = ?
+		LIMIT 1
+	`, strings.TrimSpace(profile), strings.TrimSpace(channelID), strings.TrimSpace(threadTS)).Scan(&rawMeta)
+	if err != nil {
+		return ""
+	}
+	rawMeta = strings.TrimSpace(rawMeta)
+	if rawMeta == "" || rawMeta == "{}" || rawMeta == "null" {
+		return ""
+	}
+	var prevMeta brainstore.GitHubThreadMeta
+	if json.Unmarshal([]byte(rawMeta), &prevMeta) != nil {
+		return ""
+	}
+	return strings.TrimSpace(prevMeta.ReviewDecision)
 }
 
 func applyCIResultToMeta(meta *brainstore.GitHubThreadMeta, ci *CombinedCIResult) {

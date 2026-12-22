@@ -392,6 +392,14 @@ func configureForkPushRemote(ctx context.Context, repoDir string, baseEnv []stri
 	return nil
 }
 
+func isGitAncestor(ctx context.Context, repoDir string, baseEnv []string, ancestorSHA, descendantSHA string) bool {
+	if ancestorSHA == "" || descendantSHA == "" {
+		return false
+	}
+	_, err := runGitInDir(ctx, repoDir, baseEnv, "merge-base", "--is-ancestor", ancestorSHA, descendantSHA)
+	return err == nil
+}
+
 func checkoutGitRef(ctx context.Context, repoDir string, baseEnv []string, gitToken, ref, branch, headRepoURL string) error {
 	ref = strings.TrimSpace(ref)
 	branch = strings.TrimSpace(branch)
@@ -410,8 +418,14 @@ func checkoutGitRef(ctx context.Context, repoDir string, baseEnv []string, gitTo
 	commitTarget := ""
 
 	if ref != "" {
-		if shaOut, err := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
-			commitTarget = strings.TrimSpace(shaOut)
+		var localSHA string
+		if !strings.HasPrefix(ref, "refs/pull/") {
+			if shaOut, err := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
+				localSHA = strings.TrimSpace(shaOut)
+			}
+		}
+		if localSHA != "" {
+			commitTarget = localSHA
 		} else {
 			originOut, originErr := runGitWithAuth(ctx, repoDir, baseEnv, gitToken, "fetch", "--no-tags", "origin", ref)
 			if originErr == nil {
@@ -472,17 +486,150 @@ func checkoutGitRef(ctx context.Context, repoDir string, baseEnv []string, gitTo
 		return errors.New("checkoutGitRef requires a non-empty ref or headRepoURL with branch")
 	}
 
+	targetSHAOut, err := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", commitTarget+"^{commit}")
+	if err != nil || strings.TrimSpace(targetSHAOut) == "" {
+		return fmt.Errorf("resolve git target commit %q failed: %w (%s)", commitTarget, err, strings.TrimSpace(targetSHAOut))
+	}
+	targetSHA := strings.TrimSpace(targetSHAOut)
+
+	dirtyOut, _ := runGitInDir(ctx, repoDir, baseEnv, "status", "--porcelain", "--untracked-files=no")
+	isDirty := strings.TrimSpace(dirtyOut) != ""
+
+	curBranch := ""
+	if cbOut, cbErr := runGitInDir(ctx, repoDir, baseEnv, "symbolic-ref", "--quiet", "--short", "HEAD"); cbErr == nil {
+		curBranch = strings.TrimSpace(cbOut)
+	}
+	lastSynced := ""
+	if lsOut, lsErr := runGitInDir(ctx, repoDir, baseEnv, "config", "--get", "litchi.lastSyncedPRHead"); lsErr == nil {
+		lastSynced = strings.TrimSpace(lsOut)
+	}
+
 	if branch != "" {
-		if out, err := runGitInDir(ctx, repoDir, baseEnv, "checkout", "-B", branch, commitTarget); err != nil {
-			return fmt.Errorf("git checkout -B %q %q failed: %w (%s)", branch, commitTarget, err, strings.TrimSpace(out))
+		branchSHA := ""
+		if bOut, bErr := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch+"^{commit}"); bErr == nil {
+			branchSHA = strings.TrimSpace(bOut)
 		}
+		originBranchSHA := ""
+		if obOut, obErr := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+branch+"^{commit}"); obErr == nil {
+			originBranchSHA = strings.TrimSpace(obOut)
+		}
+
+		switch {
+		case branchSHA == "":
+			if isDirty {
+				return fmt.Errorf("working tree has uncommitted changes; refusing to overwrite while checking out %q", branch)
+			}
+			if out, err := runGitInDir(ctx, repoDir, baseEnv, "checkout", "-b", branch, targetSHA); err != nil {
+				return fmt.Errorf("git checkout -b %q %q failed: %w (%s)", branch, targetSHA, err, strings.TrimSpace(out))
+			}
+			_, _ = runGitInDir(ctx, repoDir, baseEnv, "config", "litchi.lastSyncedPRHead", targetSHA)
+
+		case branchSHA == targetSHA:
+			if curBranch != branch {
+				if isDirty {
+					return fmt.Errorf("working tree has uncommitted changes; refusing to switch to %q", branch)
+				}
+				if out, err := runGitInDir(ctx, repoDir, baseEnv, "checkout", branch); err != nil {
+					return fmt.Errorf("git checkout %q failed: %w (%s)", branch, err, strings.TrimSpace(out))
+				}
+			}
+			_, _ = runGitInDir(ctx, repoDir, baseEnv, "config", "litchi.lastSyncedPRHead", targetSHA)
+
+		case isGitAncestor(ctx, repoDir, baseEnv, targetSHA, branchSHA):
+			// Local branch has unpushed commits on top of the fetched PR head: preserve local commits!
+			if curBranch != branch {
+				if isDirty {
+					return fmt.Errorf("working tree has uncommitted changes; refusing to switch to %q", branch)
+				}
+				if out, err := runGitInDir(ctx, repoDir, baseEnv, "checkout", branch); err != nil {
+					return fmt.Errorf("git checkout %q failed: %w (%s)", branch, err, strings.TrimSpace(out))
+				}
+			}
+			if lastSynced == "" {
+				_, _ = runGitInDir(ctx, repoDir, baseEnv, "config", "litchi.lastSyncedPRHead", targetSHA)
+			}
+
+		case isGitAncestor(ctx, repoDir, baseEnv, branchSHA, targetSHA):
+			if isDirty {
+				return fmt.Errorf("working tree has uncommitted changes; cannot fast-forward %q to PR head", branch)
+			}
+			if curBranch != branch {
+				if out, err := runGitInDir(ctx, repoDir, baseEnv, "checkout", branch); err != nil {
+					return fmt.Errorf("git checkout %q failed: %w (%s)", branch, err, strings.TrimSpace(out))
+				}
+			}
+			if out, err := runGitInDir(ctx, repoDir, baseEnv, "merge", "--ff-only", targetSHA); err != nil {
+				return fmt.Errorf("git merge --ff-only %q into %q failed: %w (%s)", targetSHA, branch, err, strings.TrimSpace(out))
+			}
+			_, _ = runGitInDir(ctx, repoDir, baseEnv, "config", "litchi.lastSyncedPRHead", targetSHA)
+
+		case lastSynced == "" && originBranchSHA != "" && branchSHA == originBranchSHA:
+			if isDirty {
+				return fmt.Errorf("working tree has uncommitted changes; refusing to overwrite %q", branch)
+			}
+			if out, err := runGitInDir(ctx, repoDir, baseEnv, "checkout", "-B", branch, targetSHA); err != nil {
+				return fmt.Errorf("git checkout -B %q %q failed: %w (%s)", branch, targetSHA, err, strings.TrimSpace(out))
+			}
+			_, _ = runGitInDir(ctx, repoDir, baseEnv, "config", "litchi.lastSyncedPRHead", targetSHA)
+
+		default:
+			return fmt.Errorf("local branch %q has commits missing from fetched PR head (%s); refusing to discard local commits", branch, targetSHA)
+		}
+
 		if err := configureForkPushRemote(ctx, repoDir, baseEnv, "", headRepoURL, branch); err != nil {
 			return err
 		}
 		return nil
 	}
-	if out, err := runGitInDir(ctx, repoDir, baseEnv, "checkout", "--detach", commitTarget); err != nil {
-		return fmt.Errorf("git checkout --detach %q failed: %w (%s)", commitTarget, err, strings.TrimSpace(out))
+
+	curHeadSHA := ""
+	if hOut, hErr := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", "HEAD^{commit}"); hErr == nil {
+		curHeadSHA = strings.TrimSpace(hOut)
+	}
+	originCurSHA := ""
+	if curBranch != "" {
+		if ocOut, ocErr := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+curBranch+"^{commit}"); ocErr == nil {
+			originCurSHA = strings.TrimSpace(ocOut)
+		}
+	}
+
+	switch {
+	case curHeadSHA == targetSHA:
+		if curBranch != "" {
+			if isDirty {
+				return errors.New("working tree has uncommitted changes; refusing to detach HEAD")
+			}
+			if out, err := runGitInDir(ctx, repoDir, baseEnv, "checkout", "--detach", targetSHA); err != nil {
+				return fmt.Errorf("git checkout --detach %q failed: %w (%s)", targetSHA, err, strings.TrimSpace(out))
+			}
+		}
+		_, _ = runGitInDir(ctx, repoDir, baseEnv, "config", "litchi.lastSyncedPRHead", targetSHA)
+
+	case lastSynced == "" && curBranch != "" && originCurSHA != "" && curHeadSHA == originCurSHA:
+		if isDirty {
+			return errors.New("working tree has uncommitted changes; refusing to detach HEAD")
+		}
+		if out, err := runGitInDir(ctx, repoDir, baseEnv, "checkout", "--detach", targetSHA); err != nil {
+			return fmt.Errorf("git checkout --detach %q failed: %w (%s)", targetSHA, err, strings.TrimSpace(out))
+		}
+		_, _ = runGitInDir(ctx, repoDir, baseEnv, "config", "litchi.lastSyncedPRHead", targetSHA)
+
+	case curHeadSHA != "" && isGitAncestor(ctx, repoDir, baseEnv, targetSHA, curHeadSHA):
+		if lastSynced == "" {
+			_, _ = runGitInDir(ctx, repoDir, baseEnv, "config", "litchi.lastSyncedPRHead", targetSHA)
+		}
+
+	case curHeadSHA == "" || isGitAncestor(ctx, repoDir, baseEnv, curHeadSHA, targetSHA):
+		if isDirty {
+			return errors.New("working tree has uncommitted changes; cannot fast-forward detached HEAD")
+		}
+		if out, err := runGitInDir(ctx, repoDir, baseEnv, "checkout", "--detach", targetSHA); err != nil {
+			return fmt.Errorf("git checkout --detach %q failed: %w (%s)", targetSHA, err, strings.TrimSpace(out))
+		}
+		_, _ = runGitInDir(ctx, repoDir, baseEnv, "config", "litchi.lastSyncedPRHead", targetSHA)
+
+	default:
+		return fmt.Errorf("local HEAD (%s) has commits missing from fetched target (%s); refusing to discard local commits", curHeadSHA, targetSHA)
 	}
 	return nil
 }
