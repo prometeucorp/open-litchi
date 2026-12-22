@@ -234,19 +234,23 @@ func (d *Daemon) setupRepoAtDir(ctx context.Context, repo trackedRepo, fallbackB
 		}
 	}
 
+	targetBranch := strings.TrimSpace(repo.Branch)
+	if targetBranch == "" {
+		targetBranch = strings.TrimSpace(fallbackBranch)
+	}
+	targetRef := strings.TrimSpace(repo.Ref)
+	headRepoURL := strings.TrimSpace(repo.HeadRepoURL)
+
 	if hasValidRepo {
 		if repo.URL != "" {
-			if out, err := runGitWithAuth(ctx, repo.AbsDir, baseEnv, gitToken, "fetch", "--all", "--tags"); err != nil {
-				// Fall back to `fetch --all` if `--tags` fails due to a conflicting local tag.
-				if out2, err2 := runGitWithAuth(ctx, repo.AbsDir, baseEnv, gitToken, "fetch", "--all"); err2 != nil {
-					msg1 := strings.TrimSpace(out)
-					msg2 := strings.TrimSpace(out2)
-					if msg1 == "" || msg1 == msg2 {
-						return fmt.Errorf("git fetch failed: %w (%s)", err2, msg2)
-					}
-					return fmt.Errorf("git fetch failed: %w (%s / %s)", err2, msg1, msg2)
-				}
+			if out, err := runGitWithAuth(ctx, repo.AbsDir, baseEnv, gitToken, "fetch", "--all", "--no-tags"); err != nil {
+				return fmt.Errorf("git fetch failed: %w (%s)", err, strings.TrimSpace(out))
 			}
+			if err := syncOriginRemoteTags(ctx, repo.AbsDir, baseEnv, gitToken); err != nil {
+				return err
+			}
+		} else if targetRef != "" {
+			_ = syncOriginRemoteTags(ctx, repo.AbsDir, baseEnv, gitToken)
 		}
 	} else if repo.URL != "" {
 		if allowClean {
@@ -285,19 +289,15 @@ func (d *Daemon) setupRepoAtDir(ctx context.Context, repo trackedRepo, fallbackB
 			}
 		}
 		freshlyCloned = true
+		if err := syncOriginRemoteTags(ctx, repo.AbsDir, baseEnv, gitToken); err != nil {
+			return err
+		}
 	}
 
 	// Checkout requested ref or working branch if a git repo exists in repo.AbsDir.
 	if _, err := os.Stat(filepath.Join(repo.AbsDir, ".git")); err != nil {
 		return nil
 	}
-
-	targetBranch := strings.TrimSpace(repo.Branch)
-	if targetBranch == "" {
-		targetBranch = strings.TrimSpace(fallbackBranch)
-	}
-	targetRef := strings.TrimSpace(repo.Ref)
-	headRepoURL := strings.TrimSpace(repo.HeadRepoURL)
 
 	isPRHeadSync := strings.HasPrefix(targetRef, "refs/pull/") || headRepoURL != ""
 	if isPRHeadSync {
@@ -416,11 +416,53 @@ func isGitAncestor(ctx context.Context, repoDir string, baseEnv []string, ancest
 	return err == nil
 }
 
-// resolveImmutableLocalCommitOrTag resolves a local tag or commit SHA without
-// matching mutable local or remote-tracking branch names.
+func hasOriginRemote(ctx context.Context, repoDir string, baseEnv []string) bool {
+	out, err := runGitInDir(ctx, repoDir, baseEnv, "remote", "get-url", "origin")
+	return err == nil && strings.TrimSpace(out) != ""
+}
+
+// syncOriginRemoteTags mirrors remote-confirmed tags from origin into the
+// dedicated remote-tracking namespace refs/remotes/origin-tags/* without
+// modifying local refs/tags/*, so unpushed local tags cannot masquerade as
+// upstream commits.
+func syncOriginRemoteTags(ctx context.Context, repoDir string, baseEnv []string, gitToken string) error {
+	if !hasOriginRemote(ctx, repoDir, baseEnv) {
+		return nil
+	}
+	if out, err := runGitWithAuth(ctx, repoDir, baseEnv, gitToken, "fetch", "--prune", "--no-tags", "origin", "+refs/tags/*:refs/remotes/origin-tags/*"); err != nil {
+		return fmt.Errorf("git fetch origin remote tags failed: %w (%s)", err, strings.TrimSpace(out))
+	}
+	return nil
+}
+
+func isHexCommitRef(s string) bool {
+	if len(s) < 4 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// resolveImmutableLocalCommitOrTag resolves a remote-confirmed origin tag (or
+// local tag when no origin remote exists) or hex commit SHA without matching
+// mutable local/remote-tracking branch names or unpushed local tags.
 func resolveImmutableLocalCommitOrTag(ctx context.Context, repoDir string, baseEnv []string, ref string) string {
+	hasOrigin := hasOriginRemote(ctx, repoDir, baseEnv)
 	if strings.HasPrefix(ref, "refs/tags/") {
-		if shaOut, err := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
+		tagName := strings.TrimPrefix(ref, "refs/tags/")
+		if tagName == "" {
+			return ""
+		}
+		candidate := "refs/tags/" + tagName + "^{commit}"
+		if hasOrigin {
+			candidate = "refs/remotes/origin-tags/" + tagName + "^{commit}"
+		}
+		if shaOut, err := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", candidate); err == nil {
 			return strings.TrimSpace(shaOut)
 		}
 		return ""
@@ -428,11 +470,23 @@ func resolveImmutableLocalCommitOrTag(ctx context.Context, repoDir string, baseE
 	if strings.HasPrefix(ref, "refs/") {
 		return ""
 	}
-	if shaOut, err := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", "refs/tags/"+ref+"^{commit}"); err == nil && strings.TrimSpace(shaOut) != "" {
+	tagCandidate := "refs/tags/" + ref + "^{commit}"
+	if hasOrigin {
+		tagCandidate = "refs/remotes/origin-tags/" + ref + "^{commit}"
+	}
+	if shaOut, err := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", tagCandidate); err == nil && strings.TrimSpace(shaOut) != "" {
 		return strings.TrimSpace(shaOut)
 	}
-	for _, branchRef := range []string{"refs/heads/" + ref, "refs/remotes/origin/" + ref, "refs/remotes/fork/" + ref} {
-		if _, err := runGitInDir(ctx, repoDir, baseEnv, "show-ref", "--verify", "--quiet", branchRef); err == nil {
+	if !isHexCommitRef(ref) {
+		return ""
+	}
+	for _, shadowedRef := range []string{
+		"refs/heads/" + ref,
+		"refs/tags/" + ref,
+		"refs/remotes/origin/" + ref,
+		"refs/remotes/fork/" + ref,
+	} {
+		if _, err := runGitInDir(ctx, repoDir, baseEnv, "show-ref", "--verify", "--quiet", shadowedRef); err == nil {
 			return ""
 		}
 	}
@@ -442,35 +496,71 @@ func resolveImmutableLocalCommitOrTag(ctx context.Context, repoDir string, baseE
 	return ""
 }
 
-// resolveLocalExactRefSHA resolves an immutable tag, remote-tracking ref, or commit SHA
-// locally without mistakenly resolving an unadorned branch name to a mutable local
-// refs/heads/<ref> working branch.
+// resolveLocalExactRefSHA resolves a remote-confirmed tag, remote-tracking ref,
+// or commit SHA locally without mistakenly resolving an unadorned branch name
+// to a mutable local refs/heads/<ref> working branch or an unpushed local tag.
 func resolveLocalExactRefSHA(ctx context.Context, repoDir string, baseEnv []string, ref string) string {
+	hasOrigin := hasOriginRemote(ctx, repoDir, baseEnv)
 	switch {
 	case strings.HasPrefix(ref, "refs/heads/"):
 		short := strings.TrimPrefix(ref, "refs/heads/")
+		if short == "" {
+			return ""
+		}
 		if shaOut, err := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+short+"^{commit}"); err == nil {
 			return strings.TrimSpace(shaOut)
 		}
 		return ""
-	case strings.HasPrefix(ref, "refs/"):
+	case strings.HasPrefix(ref, "refs/tags/"):
+		tagName := strings.TrimPrefix(ref, "refs/tags/")
+		if tagName == "" {
+			return ""
+		}
+		candidate := "refs/tags/" + tagName + "^{commit}"
+		if hasOrigin {
+			candidate = "refs/remotes/origin-tags/" + tagName + "^{commit}"
+		}
+		if shaOut, err := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", candidate); err == nil {
+			return strings.TrimSpace(shaOut)
+		}
+		return ""
+	case strings.HasPrefix(ref, "refs/remotes/"):
 		if shaOut, err := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
 			return strings.TrimSpace(shaOut)
 		}
 		return ""
+	case strings.HasPrefix(ref, "refs/"):
+		if !hasOrigin {
+			if shaOut, err := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
+				return strings.TrimSpace(shaOut)
+			}
+		}
+		return ""
 	default:
-		for _, candidate := range []string{
-			"refs/tags/" + ref + "^{commit}",
-			"refs/remotes/origin/" + ref + "^{commit}",
-		} {
+		var candidates []string
+		if hasOrigin {
+			candidates = []string{
+				"refs/remotes/origin-tags/" + ref + "^{commit}",
+				"refs/remotes/origin/" + ref + "^{commit}",
+			}
+		} else {
+			candidates = []string{
+				"refs/tags/" + ref + "^{commit}",
+			}
+		}
+		for _, candidate := range candidates {
 			if shaOut, err := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", candidate); err == nil && strings.TrimSpace(shaOut) != "" {
 				return strings.TrimSpace(shaOut)
 			}
 		}
-		// Only resolve raw ref^{commit} (e.g. commit SHA) if no local refs/heads/<ref> exists.
-		if _, localBranchErr := runGitInDir(ctx, repoDir, baseEnv, "show-ref", "--verify", "--quiet", "refs/heads/"+ref); localBranchErr != nil {
-			if shaOut, err := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
-				return strings.TrimSpace(shaOut)
+		// Only resolve raw hex commit OIDs if no local branch or local tag shadows the ref.
+		if isHexCommitRef(ref) {
+			if _, localBranchErr := runGitInDir(ctx, repoDir, baseEnv, "show-ref", "--verify", "--quiet", "refs/heads/"+ref); localBranchErr != nil {
+				if _, localTagErr := runGitInDir(ctx, repoDir, baseEnv, "show-ref", "--verify", "--quiet", "refs/tags/"+ref); localTagErr != nil {
+					if shaOut, err := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
+						return strings.TrimSpace(shaOut)
+					}
+				}
 			}
 		}
 		return ""
@@ -488,8 +578,8 @@ func firstNonEmpty(vals ...string) string {
 
 // isUntouchedUpstreamOrRecordedSHA reports whether sha is empty, matches a
 // previously recorded pin/sync SHA, or contains zero commits outside origin's
-// remote-tracking refs and fetched tags (i.e. an untouched snapshot checkout
-// with no unpushed local commits).
+// remote-tracking branches and remote-confirmed origin tags (i.e. an untouched
+// snapshot checkout with no unpushed local commits, ignoring unpushed local tags).
 func isUntouchedUpstreamOrRecordedSHA(ctx context.Context, repoDir string, baseEnv []string, sha, recordedPinSHA string) bool {
 	sha = strings.TrimSpace(sha)
 	if sha == "" {
@@ -498,7 +588,7 @@ func isUntouchedUpstreamOrRecordedSHA(ctx context.Context, repoDir string, baseE
 	if recordedPinSHA != "" && strings.EqualFold(sha, strings.TrimSpace(recordedPinSHA)) {
 		return true
 	}
-	out, err := runGitInDir(ctx, repoDir, baseEnv, "rev-list", "-n", "1", sha, "--not", "--remotes=origin", "--tags")
+	out, err := runGitInDir(ctx, repoDir, baseEnv, "rev-list", "-n", "1", sha, "--not", "--remotes=origin", "--glob=refs/remotes/origin-tags/*")
 	return err == nil && strings.TrimSpace(out) == ""
 }
 
@@ -684,9 +774,7 @@ func checkoutPRHeadRef(ctx context.Context, repoDir string, baseEnv []string, gi
 					if headErr == nil {
 						fetchedHead = true
 						if !strings.HasPrefix(ref, "refs/pull/") {
-							if shaOut, vErr := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); vErr == nil {
-								commitTarget = strings.TrimSpace(shaOut)
-							}
+							commitTarget = resolveImmutableLocalCommitOrTag(ctx, repoDir, baseEnv, ref)
 						} else {
 							commitTarget = "FETCH_HEAD"
 						}
@@ -701,8 +789,8 @@ func checkoutPRHeadRef(ctx context.Context, repoDir string, baseEnv []string, gi
 					}
 				}
 				if commitTarget == "" && fetchedHead {
-					if shaOut, vErr := runGitInDir(ctx, repoDir, baseEnv, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); vErr == nil {
-						commitTarget = strings.TrimSpace(shaOut)
+					if resolved := resolveImmutableLocalCommitOrTag(ctx, repoDir, baseEnv, ref); resolved != "" {
+						commitTarget = resolved
 					} else {
 						return fmt.Errorf(
 							"git ref %q is unreachable after fetching origin (%v: %s) and head repo %q branch %q",

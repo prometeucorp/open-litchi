@@ -1185,4 +1185,147 @@ func TestSetupReposPinnedRefChecksOutExactTagAndSHAWhenMainIsAhead(t *testing.T)
 			t.Fatalf("expected unpushed local commit %s preserved, got %s", localSHA, got)
 		}
 	})
+
+	t.Run("locally tagged unpushed commit (lightweight, annotated, and overwritten tag) refuses pin change and stays on branch", func(t *testing.T) {
+		ws := filepath.Join(t.TempDir(), "workspace")
+		d := New(Config{
+			Workspace: ws,
+			RunDir:    t.TempDir(),
+			HomeDir:   t.TempDir(),
+		})
+
+		normV1, err := normalizeRepoSpecs(ws, []protocol.RepoSpec{{
+			Name:          "workspace",
+			URL:           bareOrigin,
+			Branch:        "main",
+			DefaultBranch: "main",
+			Ref:           "v1.0.0",
+			Path:          "/workspace",
+			Primary:       true,
+		}})
+		if err != nil {
+			t.Fatalf("normalizeRepoSpecs v1: %v", err)
+		}
+		if err := d.setupRepos(ctx, normV1, "", "", false); err != nil {
+			t.Fatalf("initial setupRepos v1.0.0: %v", err)
+		}
+
+		// User makes an unpushed local commit L on main modifying README.md + adding tagged_work.txt,
+		// and tags L locally with BOTH lightweight and annotated tags (plus overwrites local v1.0.0 and v2.0.0!).
+		if err := os.WriteFile(filepath.Join(ws, "README.md"), []byte("local-tagged-readme\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "tagged_work.txt"), []byte("precious-tagged-local-work\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runTestGit(t, ws, "add", "README.md", "tagged_work.txt")
+		runTestGit(t, ws, "-c", "commit.gpgsign=false", "commit", "-m", "feat: locally tagged unpushed commit")
+		localSHA := runTestGit(t, ws, "rev-parse", "HEAD")
+
+		runTestGit(t, ws, "tag", "local-wip")
+		runTestGit(t, ws, "-c", "tag.gpgsign=false", "tag", "-a", "-m", "local annotated wip", "local-annotated")
+		runTestGit(t, ws, "tag", "-f", "v1.0.0")
+		runTestGit(t, ws, "tag", "-f", "v2.0.0")
+
+		for _, targetRef := range []string{"v2.0.0", "refs/tags/v2.0.0"} {
+			normV2, err := normalizeRepoSpecs(ws, []protocol.RepoSpec{{
+				Name:          "workspace",
+				URL:           bareOrigin,
+				Branch:        "main",
+				DefaultBranch: "main",
+				Ref:           targetRef,
+				Path:          "/workspace",
+				Primary:       true,
+			}})
+			if err != nil {
+				t.Fatalf("normalizeRepoSpecs(%s): %v", targetRef, err)
+			}
+			if err := d.setupRepos(ctx, normV2, "", "", false); err == nil {
+				t.Fatalf("expected setupRepos(%s) to refuse overwriting locally tagged unpushed commit %s", targetRef, localSHA)
+			}
+			if gotBranch := runTestGit(t, ws, "rev-parse", "--abbrev-ref", "HEAD"); gotBranch != "main" {
+				t.Fatalf("expected HEAD to remain on main after refused pin change (%s), got %q", targetRef, gotBranch)
+			}
+			if gotSHA := runTestGit(t, ws, "rev-parse", "HEAD"); gotSHA != localSHA {
+				t.Fatalf("expected HEAD to remain at locally tagged commit %s (%s), got %s", localSHA, targetRef, gotSHA)
+			}
+			if gotBranchSHA := runTestGit(t, ws, "rev-parse", "refs/heads/main"); gotBranchSHA != localSHA {
+				t.Fatalf("expected refs/heads/main to remain at %s (%s), got %s", localSHA, targetRef, gotBranchSHA)
+			}
+			content, rErr := os.ReadFile(filepath.Join(ws, "tagged_work.txt"))
+			if rErr != nil || string(content) != "precious-tagged-local-work\n" {
+				t.Fatalf("expected tagged_work.txt intact in working tree (%s), got %q err=%v", targetRef, string(content), rErr)
+			}
+		}
+
+		// Also verify an older unmarked workspace (no litchi.* config keys at all) with a locally tagged unpushed commit refuses pin change!
+		runTestGit(t, ws, "config", "--unset-all", "litchi.lastPinnedSHA")
+		normV2, err := normalizeRepoSpecs(ws, []protocol.RepoSpec{{
+			Name:          "workspace",
+			URL:           bareOrigin,
+			Branch:        "main",
+			DefaultBranch: "main",
+			Ref:           "v2.0.0",
+			Path:          "/workspace",
+			Primary:       true,
+		}})
+		if err != nil {
+			t.Fatalf("normalizeRepoSpecs unmarked v2: %v", err)
+		}
+		if err := d.setupRepos(ctx, normV2, "", "", false); err == nil {
+			t.Fatalf("expected unmarked workspace with locally tagged unpushed commit to refuse pin change to v2.0.0")
+		}
+		if gotSHA := runTestGit(t, ws, "rev-parse", "HEAD"); gotSHA != localSHA {
+			t.Fatalf("expected HEAD to remain at %s in unmarked workspace, got %s", localSHA, gotSHA)
+		}
+	})
+
+	t.Run("remote-confirmed annotated tag on non-branch commit in unmarked Golden Snapshot updates cleanly to changed pin", func(t *testing.T) {
+		// Create an annotated tag v1.0.0-annotated on origin pointing to a commit NOT reachable from origin/main.
+		runTestGit(t, seedDir, "checkout", "--detach", c1SHA)
+		if err := os.WriteFile(filepath.Join(seedDir, "annotated_release.txt"), []byte("v1-annotated-only\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runTestGit(t, seedDir, "add", "annotated_release.txt")
+		runTestGit(t, seedDir, "-c", "commit.gpgsign=false", "commit", "-m", "release v1.0.0-annotated off-branch")
+		annCommitSHA := runTestGit(t, seedDir, "rev-parse", "HEAD")
+		runTestGit(t, seedDir, "-c", "tag.gpgsign=false", "tag", "-a", "-m", "official v1.0.0-annotated release", "v1.0.0-annotated")
+		runTestGit(t, seedDir, "push", "origin", "refs/tags/v1.0.0-annotated")
+		runTestGit(t, seedDir, "checkout", "main")
+
+		// Simulate an older Golden Snapshot detached at v1.0.0-annotated with zero litchi.* config keys.
+		ws := filepath.Join(t.TempDir(), "workspace")
+		runTestGit(t, "", "clone", bareOrigin, ws)
+		runTestGit(t, ws, "checkout", "--detach", "v1.0.0-annotated")
+		if got := runTestGit(t, ws, "rev-parse", "HEAD"); got != annCommitSHA {
+			t.Fatalf("expected snapshot detached at %s, got %s", annCommitSHA, got)
+		}
+
+		d := New(Config{
+			Workspace: ws,
+			RunDir:    t.TempDir(),
+			HomeDir:   t.TempDir(),
+		})
+		normV2, err := normalizeRepoSpecs(ws, []protocol.RepoSpec{{
+			Name:          "workspace",
+			URL:           bareOrigin,
+			Branch:        "main",
+			DefaultBranch: "main",
+			Ref:           "v2.0.0",
+			Path:          "/workspace",
+			Primary:       true,
+		}})
+		if err != nil {
+			t.Fatalf("normalizeRepoSpecs: %v", err)
+		}
+		if err := d.setupRepos(ctx, normV2, "", "", false); err != nil {
+			t.Fatalf("setupRepos on Golden Snapshot detached at remote-confirmed annotated tag failed: %v", err)
+		}
+		if got := runTestGit(t, ws, "rev-parse", "HEAD"); got != c3SHA {
+			t.Fatalf("expected updated pin v2.0.0 (%s), got %s", c3SHA, got)
+		}
+		if gotBranch := runTestGit(t, ws, "rev-parse", "--abbrev-ref", "HEAD"); gotBranch != "main" {
+			t.Fatalf("expected branch main, got %q", gotBranch)
+		}
+	})
 }
