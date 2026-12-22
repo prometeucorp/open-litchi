@@ -421,16 +421,83 @@ func hasOriginRemote(ctx context.Context, repoDir string, baseEnv []string) bool
 	return err == nil && strings.TrimSpace(out) != ""
 }
 
+func recordLocalTagAndPrefixes(tags, prefixes map[string]struct{}, tagName string) {
+	tags[tagName] = struct{}{}
+	for i := 0; i < len(tagName); i++ {
+		if tagName[i] == '/' && i > 0 {
+			prefixes[tagName[:i]] = struct{}{}
+		}
+	}
+}
+
+func hasConflictingLocalTag(tags, prefixes map[string]struct{}, tagName string) bool {
+	if _, exists := tags[tagName]; exists {
+		return true
+	}
+	if _, isPrefixOfExisting := prefixes[tagName]; isPrefixOfExisting {
+		return true
+	}
+	for i := 0; i < len(tagName); i++ {
+		if tagName[i] == '/' && i > 0 {
+			if _, prefixIsExistingTag := tags[tagName[:i]]; prefixIsExistingTag {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // syncOriginRemoteTags mirrors remote-confirmed tags from origin into the
-// dedicated remote-tracking namespace refs/remotes/origin-tags/* without
-// modifying local refs/tags/*, so unpushed local tags cannot masquerade as
-// upstream commits.
+// dedicated remote-tracking namespace refs/remotes/origin-tags/* and populates
+// any missing local refs/tags/* entries without overwriting existing local tags.
+// Safety checks continue reading only refs/remotes/origin-tags/* so unpushed or
+// modified local tags cannot masquerade as upstream commits, while tools such
+// as `git describe --tags` see newly fetched upstream releases on existing
+// snapshot checkouts.
 func syncOriginRemoteTags(ctx context.Context, repoDir string, baseEnv []string, gitToken string) error {
 	if !hasOriginRemote(ctx, repoDir, baseEnv) {
 		return nil
 	}
 	if out, err := runGitWithAuth(ctx, repoDir, baseEnv, gitToken, "fetch", "--prune", "--no-tags", "origin", "+refs/tags/*:refs/remotes/origin-tags/*"); err != nil {
 		return fmt.Errorf("git fetch origin remote tags failed: %w (%s)", err, strings.TrimSpace(out))
+	}
+
+	forEachOut, err := runGitInDir(ctx, repoDir, baseEnv, "for-each-ref", "--format=%(refname:strip=3)\t%(objectname)", "refs/remotes/origin-tags")
+	if err != nil {
+		return fmt.Errorf("git for-each-ref origin remote tags failed: %w (%s)", err, strings.TrimSpace(forEachOut))
+	}
+	if strings.TrimSpace(forEachOut) == "" {
+		return nil
+	}
+
+	existingOut, err := runGitInDir(ctx, repoDir, baseEnv, "for-each-ref", "--format=%(refname:strip=2)", "refs/tags")
+	if err != nil {
+		return fmt.Errorf("git for-each-ref local tags failed: %w (%s)", err, strings.TrimSpace(existingOut))
+	}
+	existingLocalTags := make(map[string]struct{})
+	existingLocalTagPrefixes := make(map[string]struct{})
+	for _, line := range strings.Split(existingOut, "\n") {
+		if localTag := strings.TrimSpace(line); localTag != "" {
+			recordLocalTagAndPrefixes(existingLocalTags, existingLocalTagPrefixes, localTag)
+		}
+	}
+
+	for _, line := range strings.Split(forEachOut, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		tagName, objSHA, ok := strings.Cut(line, "\t")
+		if !ok || tagName == "" || objSHA == "" {
+			continue
+		}
+		if hasConflictingLocalTag(existingLocalTags, existingLocalTagPrefixes, tagName) {
+			continue
+		}
+		if out, err := runGitInDir(ctx, repoDir, baseEnv, "update-ref", "--no-deref", "refs/tags/"+tagName, objSHA, ""); err != nil {
+			return fmt.Errorf("git update-ref local tag %q failed: %w (%s)", tagName, err, strings.TrimSpace(out))
+		}
+		recordLocalTagAndPrefixes(existingLocalTags, existingLocalTagPrefixes, tagName)
 	}
 	return nil
 }

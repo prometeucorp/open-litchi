@@ -1328,4 +1328,105 @@ func TestSetupReposPinnedRefChecksOutExactTagAndSHAWhenMainIsAhead(t *testing.T)
 			t.Fatalf("expected branch main, got %q", gotBranch)
 		}
 	})
+
+	t.Run("existing snapshot populates new upstream tags for git describe without overwriting local user tags", func(t *testing.T) {
+		snapOrigin, snapSeed, snapV1SHA := initBareOriginWithMain(t)
+		runTestGit(t, snapSeed, "-c", "tag.gpgsign=false", "tag", "-a", "-m", "release v1.0.0", "v1.0.0")
+		runTestGit(t, snapSeed, "push", "origin", "refs/tags/v1.0.0")
+
+		// Initialize snapshot workspace at v1.0.0 before v2.0.0 exists on origin.
+		ws := filepath.Join(t.TempDir(), "workspace")
+		d := New(Config{
+			Workspace: ws,
+			RunDir:    t.TempDir(),
+			HomeDir:   t.TempDir(),
+		})
+		normV1, err := normalizeRepoSpecs(ws, []protocol.RepoSpec{{
+			Name:          "workspace",
+			URL:           snapOrigin,
+			Branch:        "main",
+			DefaultBranch: "main",
+			Ref:           "v1.0.0",
+			Path:          "/workspace",
+			Primary:       true,
+		}})
+		if err != nil {
+			t.Fatalf("normalizeRepoSpecs v1: %v", err)
+		}
+		if err := d.setupRepos(ctx, normV1, "", "", false); err != nil {
+			t.Fatalf("initial snapshot setupRepos v1.0.0: %v", err)
+		}
+		if got := runTestGit(t, ws, "describe", "--tags", "--exact-match", "HEAD"); got != "v1.0.0" {
+			t.Fatalf("expected initial describe v1.0.0, got %q", got)
+		}
+
+		// Create a pre-existing local user tag (`user-custom-tag`), a locally moved `v1.0.0`
+		// pointing to a separate unreferenced local tag target commit (without moving HEAD/main),
+		// and a hierarchical local user tag `rel` that D/F-conflicts with an upstream `rel/v2.0.0`.
+		customTagCommit := runTestGit(t, ws, "commit-tree", "HEAD^{tree}", "-m", "local custom tag target")
+		runTestGit(t, ws, "tag", "user-custom-tag", customTagCommit)
+		runTestGit(t, ws, "tag", "-f", "v1.0.0", customTagCommit)
+		runTestGit(t, ws, "tag", "rel", snapV1SHA)
+
+		// Upstream origin publishes a new release commit with annotated tag v2.0.0 (plus rel/v2.0.0).
+		if err := os.WriteFile(filepath.Join(snapSeed, "README.md"), []byte("release-v2.0.0\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runTestGit(t, snapSeed, "add", "README.md")
+		runTestGit(t, snapSeed, "-c", "commit.gpgsign=false", "commit", "-m", "release v2.0.0")
+		snapV2SHA := runTestGit(t, snapSeed, "rev-parse", "HEAD")
+		runTestGit(t, snapSeed, "-c", "tag.gpgsign=false", "tag", "-a", "-m", "official release v2.0.0", "v2.0.0")
+		snapV2TagObjSHA := runTestGit(t, snapSeed, "rev-parse", "refs/tags/v2.0.0")
+		runTestGit(t, snapSeed, "tag", "rel/v2.0.0")
+		runTestGit(t, snapSeed, "push", "origin", "main", "refs/tags/v2.0.0", "refs/tags/rel/v2.0.0")
+
+		// Restore snapshot and check out v2.0.0.
+		normV2, err := normalizeRepoSpecs(ws, []protocol.RepoSpec{{
+			Name:          "workspace",
+			URL:           snapOrigin,
+			Branch:        "main",
+			DefaultBranch: "main",
+			Ref:           "v2.0.0",
+			Path:          "/workspace",
+			Primary:       true,
+		}})
+		if err != nil {
+			t.Fatalf("normalizeRepoSpecs v2: %v", err)
+		}
+		if err := d.setupRepos(ctx, normV2, "", "", false); err != nil {
+			t.Fatalf("setupRepos upgrade to v2.0.0: %v", err)
+		}
+
+		if got := runTestGit(t, ws, "rev-parse", "HEAD"); got != snapV2SHA {
+			t.Fatalf("expected HEAD at v2.0.0 commit %s, got %s", snapV2SHA, got)
+		}
+		// Both `git describe --tags --exact-match HEAD` and annotated-only `git describe --exact-match HEAD`
+		// (as well as Makefile's `git describe --tags --always --dirty`) must report v2.0.0!
+		if got := runTestGit(t, ws, "describe", "--tags", "--exact-match", "HEAD"); got != "v2.0.0" {
+			t.Fatalf("expected git describe --tags --exact-match HEAD = v2.0.0, got %q", got)
+		}
+		if got := runTestGit(t, ws, "describe", "--exact-match", "HEAD"); got != "v2.0.0" {
+			t.Fatalf("expected annotated git describe --exact-match HEAD = v2.0.0, got %q", got)
+		}
+		if got := runTestGit(t, ws, "describe", "--tags", "--always", "--dirty"); got != "v2.0.0" {
+			t.Fatalf("expected Makefile git describe --tags --always --dirty = v2.0.0, got %q", got)
+		}
+		if gotType := runTestGit(t, ws, "cat-file", "-t", "refs/tags/v2.0.0"); gotType != "tag" {
+			t.Fatalf("expected annotated tag object type 'tag' for refs/tags/v2.0.0, got %q", gotType)
+		}
+		if gotObj := runTestGit(t, ws, "rev-parse", "refs/tags/v2.0.0"); gotObj != snapV2TagObjSHA {
+			t.Fatalf("expected refs/tags/v2.0.0 object SHA %s, got %s", snapV2TagObjSHA, gotObj)
+		}
+
+		// Pre-existing local user tags (`user-custom-tag`, locally modified `v1.0.0`, and `rel`) must NOT be overwritten!
+		if got := runTestGit(t, ws, "rev-parse", "refs/tags/user-custom-tag"); got != customTagCommit {
+			t.Fatalf("expected user-custom-tag preserved at %s, got %s", customTagCommit, got)
+		}
+		if got := runTestGit(t, ws, "rev-parse", "refs/tags/v1.0.0"); got != customTagCommit {
+			t.Fatalf("expected locally modified v1.0.0 tag preserved at %s, got %s", customTagCommit, got)
+		}
+		if got := runTestGit(t, ws, "rev-parse", "refs/tags/rel"); got != snapV1SHA {
+			t.Fatalf("expected local rel tag preserved at %s, got %s", snapV1SHA, got)
+		}
+	})
 }
