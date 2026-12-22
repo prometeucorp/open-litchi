@@ -798,3 +798,253 @@ func TestSetupReposPreservesLocalCommitsFastForwardsAndRejectsDivergedOrDirty(t 
 		t.Fatalf("expected precious_local.txt preserved on disk, got %q err=%v", string(gotContent), rErr)
 	}
 }
+
+func TestSetupReposPinnedRefChecksOutExactTagAndSHAWhenMainIsAhead(t *testing.T) {
+	ctx := context.Background()
+
+	// Build bare origin with:
+	//   C1 (tagged v1.0.0) -> C2 -> C3 (tagged v2.0.0) -> C4 (HEAD of main).
+	bareOrigin, seedDir, c1SHA := initBareOriginWithMain(t)
+	runTestGit(t, seedDir, "tag", "v1.0.0")
+
+	if err := os.WriteFile(filepath.Join(seedDir, "README.md"), []byte("main-c2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, seedDir, "add", "README.md")
+	runTestGit(t, seedDir, "-c", "commit.gpgsign=false", "commit", "-m", "advance main to C2")
+	c2SHA := runTestGit(t, seedDir, "rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(seedDir, "README.md"), []byte("release-v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, seedDir, "add", "README.md")
+	runTestGit(t, seedDir, "-c", "commit.gpgsign=false", "commit", "-m", "release v2.0.0")
+	runTestGit(t, seedDir, "tag", "v2.0.0")
+	c3SHA := runTestGit(t, seedDir, "rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(seedDir, "README.md"), []byte("main-c4-unreleased\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, seedDir, "add", "README.md")
+	runTestGit(t, seedDir, "-c", "commit.gpgsign=false", "commit", "-m", "advance main to C4")
+	c4SHA := runTestGit(t, seedDir, "rev-parse", "HEAD")
+
+	runTestGit(t, seedDir, "push", "origin", "main", "--tags")
+	// Also publish refs/pull/7/head pointing to C1 (an older ancestor of origin/main C4).
+	runTestGit(t, seedDir, "push", "origin", c1SHA+":refs/pull/7/head")
+
+	t.Run("pinned tag with Branch main checks out C1 not newer origin main and handles resume and pin updates", func(t *testing.T) {
+		ws := filepath.Join(t.TempDir(), "workspace")
+		d := New(Config{
+			Workspace: ws,
+			RunDir:    t.TempDir(),
+			HomeDir:   t.TempDir(),
+		})
+
+		v1Spec := []protocol.RepoSpec{{
+			Name:          "workspace",
+			URL:           bareOrigin,
+			Branch:        "main",
+			DefaultBranch: "main",
+			Ref:           "v1.0.0",
+			Path:          "/workspace",
+			Primary:       true,
+		}}
+		normV1, err := normalizeRepoSpecs(ws, v1Spec)
+		if err != nil {
+			t.Fatalf("normalizeRepoSpecs: %v", err)
+		}
+		if err := d.setupRepos(ctx, normV1, "", "", false); err != nil {
+			t.Fatalf("initial setupRepos v1.0.0: %v", err)
+		}
+
+		// Must check out exact C1 (v1.0.0), NOT C2/C3/C4!
+		if got := runTestGit(t, ws, "rev-parse", "HEAD"); got != c1SHA {
+			t.Fatalf("expected pinned tag v1.0.0 (%s), got %s (origin/main=%s)", c1SHA, got, c4SHA)
+		}
+		if gotBranch := runTestGit(t, ws, "rev-parse", "--abbrev-ref", "HEAD"); gotBranch != "main" {
+			t.Fatalf("expected branch main, got %q", gotBranch)
+		}
+
+		// Re-run setupRepos (simulating VM resume with unchanged pin): stays at C1.
+		if err := d.setupRepos(ctx, normV1, "", "", false); err != nil {
+			t.Fatalf("resume setupRepos v1.0.0: %v", err)
+		}
+		if got := runTestGit(t, ws, "rev-parse", "HEAD"); got != c1SHA {
+			t.Fatalf("expected C1 preserved on resume (%s), got %s", c1SHA, got)
+		}
+
+		// Clean pin update from v1.0.0 -> v2.0.0 updates to C3, and back to v1.0.0 rolls back to C1!
+		v2Spec := []protocol.RepoSpec{{
+			Name:          "workspace",
+			URL:           bareOrigin,
+			Branch:        "main",
+			DefaultBranch: "main",
+			Ref:           "v2.0.0",
+			Path:          "/workspace",
+			Primary:       true,
+		}}
+		normV2, err := normalizeRepoSpecs(ws, v2Spec)
+		if err != nil {
+			t.Fatalf("normalizeRepoSpecs v2: %v", err)
+		}
+		if err := d.setupRepos(ctx, normV2, "", "", false); err != nil {
+			t.Fatalf("clean pin upgrade to v2.0.0 failed: %v", err)
+		}
+		if got := runTestGit(t, ws, "rev-parse", "HEAD"); got != c3SHA {
+			t.Fatalf("expected v2.0.0 (%s), got %s", c3SHA, got)
+		}
+		if err := d.setupRepos(ctx, normV1, "", "", false); err != nil {
+			t.Fatalf("clean pin rollback to v1.0.0 failed: %v", err)
+		}
+		if got := runTestGit(t, ws, "rev-parse", "HEAD"); got != c1SHA {
+			t.Fatalf("expected rollback to v1.0.0 (%s), got %s", c1SHA, got)
+		}
+
+		// Local commit on top of pinned C1 is preserved on VM resume with same Ref=v1.0.0,
+		// and changing Ref to v2.0.0 refuses to overwrite local commits!
+		if err := os.WriteFile(filepath.Join(ws, "local.txt"), []byte("on-top-of-v1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runTestGit(t, ws, "add", "local.txt")
+		runTestGit(t, ws, "-c", "commit.gpgsign=false", "commit", "-m", "feat: local work on v1.0.0")
+		localSHA := runTestGit(t, ws, "rev-parse", "HEAD")
+
+		if err := d.setupRepos(ctx, normV1, "", "", false); err != nil {
+			t.Fatalf("resume setupRepos with local commit on top of v1.0.0 failed: %v", err)
+		}
+		if got := runTestGit(t, ws, "rev-parse", "HEAD"); got != localSHA {
+			t.Fatalf("expected local commit %s preserved on resume, got %s", localSHA, got)
+		}
+
+		if err := d.setupRepos(ctx, normV2, "", "", false); err == nil {
+			t.Fatalf("expected error refusing to overwrite local commit when changing pinned ref to v2.0.0")
+		}
+		if got := runTestGit(t, ws, "rev-parse", "HEAD"); got != localSHA {
+			t.Fatalf("expected local commit %s preserved after rejected pin change, got %s", localSHA, got)
+		}
+	})
+
+	t.Run("pinned exact commit SHA with Branch main checks out exact SHA", func(t *testing.T) {
+		ws := filepath.Join(t.TempDir(), "workspace")
+		d := New(Config{
+			Workspace: ws,
+			RunDir:    t.TempDir(),
+			HomeDir:   t.TempDir(),
+		})
+		norm, err := normalizeRepoSpecs(ws, []protocol.RepoSpec{{
+			Name:          "workspace",
+			URL:           bareOrigin,
+			Branch:        "main",
+			DefaultBranch: "main",
+			Ref:           c2SHA,
+			Path:          "/workspace",
+			Primary:       true,
+		}})
+		if err != nil {
+			t.Fatalf("normalizeRepoSpecs: %v", err)
+		}
+		if err := d.setupRepos(ctx, norm, "", "", false); err != nil {
+			t.Fatalf("setupRepos exact SHA: %v", err)
+		}
+		if got := runTestGit(t, ws, "rev-parse", "HEAD"); got != c2SHA {
+			t.Fatalf("expected exact pinned SHA %s, got %s (origin/main=%s)", c2SHA, got, c4SHA)
+		}
+	})
+
+	t.Run("detached pinned tag snapshot followed by Branch main boot keeps exact pinned commit", func(t *testing.T) {
+		ws := filepath.Join(t.TempDir(), "workspace")
+		d := New(Config{
+			Workspace: ws,
+			RunDir:    t.TempDir(),
+			HomeDir:   t.TempDir(),
+		})
+		detachedNorm, err := normalizeRepoSpecs(ws, []protocol.RepoSpec{{
+			Name:          "workspace",
+			URL:           bareOrigin,
+			Branch:        "",
+			DefaultBranch: "main",
+			Ref:           "v1.0.0",
+			Path:          "/workspace",
+			Primary:       true,
+		}})
+		if err != nil {
+			t.Fatalf("normalizeRepoSpecs detached: %v", err)
+		}
+		if err := d.setupRepos(ctx, detachedNorm, "", "", true); err != nil {
+			t.Fatalf("snapshot setupRepos detached v1.0.0: %v", err)
+		}
+		if got := runTestGit(t, ws, "rev-parse", "HEAD"); got != c1SHA {
+			t.Fatalf("expected detached HEAD at %s, got %s", c1SHA, got)
+		}
+		if gotBranch := runTestGit(t, ws, "rev-parse", "--abbrev-ref", "HEAD"); gotBranch != "HEAD" {
+			t.Fatalf("expected detached HEAD, got %q", gotBranch)
+		}
+
+		// Subsequent environment boot from snapshot with Hub-populated Branch="main", Ref="v1.0.0"
+		// MUST keep C1 (v1.0.0) on branch main rather than jumping to origin/main C4!
+		bootNorm, err := normalizeRepoSpecs(ws, []protocol.RepoSpec{{
+			Name:          "workspace",
+			URL:           bareOrigin,
+			Branch:        "main",
+			DefaultBranch: "main",
+			Ref:           "v1.0.0",
+			Path:          "/workspace",
+			Primary:       true,
+		}})
+		if err != nil {
+			t.Fatalf("normalizeRepoSpecs boot: %v", err)
+		}
+		if err := d.setupRepos(ctx, bootNorm, "", "", false); err != nil {
+			t.Fatalf("boot setupRepos from snapshot: %v", err)
+		}
+		if got := runTestGit(t, ws, "rev-parse", "HEAD"); got != c1SHA {
+			t.Fatalf("expected HEAD to remain at pinned v1.0.0 (%s), got %s (origin/main=%s)", c1SHA, got, c4SHA)
+		}
+		if gotBranch := runTestGit(t, ws, "rev-parse", "--abbrev-ref", "HEAD"); gotBranch != "main" {
+			t.Fatalf("expected branch main after boot, got %q", gotBranch)
+		}
+	})
+
+	t.Run("PR head pointing to ancestor of origin main checks out PR commit on fresh clone and preserves local commits on resume", func(t *testing.T) {
+		ws := filepath.Join(t.TempDir(), "workspace")
+		d := New(Config{
+			Workspace: ws,
+			RunDir:    t.TempDir(),
+			HomeDir:   t.TempDir(),
+		})
+		prNorm, err := normalizeRepoSpecs(ws, []protocol.RepoSpec{{
+			Name:          "workspace",
+			URL:           bareOrigin,
+			Branch:        "main",
+			DefaultBranch: "main",
+			Ref:           "refs/pull/7/head",
+			Path:          "/workspace",
+			Primary:       true,
+		}})
+		if err != nil {
+			t.Fatalf("normalizeRepoSpecs PR 7: %v", err)
+		}
+		if err := d.setupRepos(ctx, prNorm, "", "", false); err != nil {
+			t.Fatalf("initial setupRepos PR 7: %v", err)
+		}
+		if got := runTestGit(t, ws, "rev-parse", "HEAD"); got != c1SHA {
+			t.Fatalf("expected PR 7 ancestor head %s checked out on fresh clone, got %s (origin/main=%s)", c1SHA, got, c4SHA)
+		}
+
+		// Local commit L on top of C1 is preserved on subsequent setupRepos (VM resume).
+		if err := os.WriteFile(filepath.Join(ws, "pr7_fix.txt"), []byte("agent-fix\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runTestGit(t, ws, "add", "pr7_fix.txt")
+		runTestGit(t, ws, "-c", "commit.gpgsign=false", "commit", "-m", "fix: local PR 7 commit")
+		localPRSHA := runTestGit(t, ws, "rev-parse", "HEAD")
+
+		if err := d.setupRepos(ctx, prNorm, "", "", false); err != nil {
+			t.Fatalf("resume setupRepos PR 7: %v", err)
+		}
+		if got := runTestGit(t, ws, "rev-parse", "HEAD"); got != localPRSHA {
+			t.Fatalf("expected local commit %s preserved on PR 7 resume, got %s", localPRSHA, got)
+		}
+	})
+}

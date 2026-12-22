@@ -3302,6 +3302,10 @@ if [ -n "$branch" ]; then
       qgit checkout -q "$branch" || die "failed to switch to branch $branch"
     fi
     qgit config litchi.lastSyncedPRHead "$target_sha" || true
+  elif [ -z "$last_synced" ] && [ -n "$origin_sha" ] && [ "$branch_sha" = "$origin_sha" ]; then
+    [ -z "$dirty" ] || die "working tree has uncommitted changes; refusing to overwrite $branch"
+    qgit checkout -q -B "$branch" "$target_sha" || die "failed to check out branch $branch at $target_sha"
+    qgit config litchi.lastSyncedPRHead "$target_sha" || true
   elif qgit merge-base --is-ancestor "$target_sha" "$branch_sha"; then
     if [ "$cur_branch" != "$branch" ]; then
       [ -z "$dirty" ] || die "working tree has uncommitted changes; refusing to switch to $branch"
@@ -3314,10 +3318,6 @@ if [ -n "$branch" ]; then
       qgit checkout -q "$branch" || die "failed to switch to branch $branch"
     fi
     qgit merge --ff-only -q "$target_sha" || die "failed to fast-forward $branch to $target_sha"
-    qgit config litchi.lastSyncedPRHead "$target_sha" || true
-  elif [ -z "$last_synced" ] && [ -n "$origin_sha" ] && [ "$branch_sha" = "$origin_sha" ]; then
-    [ -z "$dirty" ] || die "working tree has uncommitted changes; refusing to overwrite $branch"
-    qgit checkout -q -B "$branch" "$target_sha" || die "failed to check out branch $branch at $target_sha"
     qgit config litchi.lastSyncedPRHead "$target_sha" || true
   else
     die "local branch '$branch' has commits missing from fetched PR head ($target_sha); refusing to discard local commits"

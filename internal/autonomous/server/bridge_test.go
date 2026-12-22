@@ -2478,4 +2478,81 @@ func TestPRHeadSyncPreservesLocalCommitsRejectsDivergedAndTargetsExactMultiRepo(
 	if _, statErr := os.Stat(filepath.Join(vmAppDir, "local_work_2.go")); statErr != nil {
 		t.Fatalf("expected local_work_2.go preserved on disk: %v", statErr)
 	}
+
+	// 5. Untouched origin/main workspace syncing a PR whose head is an older ancestor of origin/main
+	//    (e.g. fork PR opened from fork:main before upstream origin/main advanced):
+	//    ensurePRHeadCheckedOut MUST check out the PR ancestor commit first, then preserve subsequent local commits!
+	ancOrigin := filepath.Join(tmp, "anc-origin.git")
+	ancSeed := filepath.Join(tmp, "anc-seed")
+	ancWorkspace := filepath.Join(tmp, "anc-vm-workspace")
+	runGit("", "init", "--bare", "-b", "main", ancOrigin)
+	runGit("", "clone", ancOrigin, ancSeed)
+	if err := os.WriteFile(filepath.Join(ancSeed, "file.txt"), []byte("c1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(ancSeed, "add", "file.txt")
+	runGit(ancSeed, "-c", "commit.gpgsign=false", "commit", "-m", "commit C1")
+	ancC1 := runGit(ancSeed, "rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(ancSeed, "file.txt"), []byte("c2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(ancSeed, "add", "file.txt")
+	runGit(ancSeed, "-c", "commit.gpgsign=false", "commit", "-m", "commit C2 on main")
+	ancC2 := runGit(ancSeed, "rev-parse", "HEAD")
+	runGit(ancSeed, "push", "origin", "main")
+	runGit(ancSeed, "push", "origin", ancC1+":refs/pull/7/head")
+
+	runGit("", "clone", ancOrigin, ancWorkspace)
+	if got := runGit(ancWorkspace, "rev-parse", "HEAD"); got != ancC2 {
+		t.Fatalf("expected untouched clone at C2 (%s), got %s", ancC2, got)
+	}
+
+	setBridgeNodePTYHandler(fn, func(hdr l1proto.StreamHeader, conn net.Conn) {
+		defer conn.Close()
+		if len(hdr.Command) >= 5 {
+			args := append([]string(nil), hdr.Command[1:]...)
+			for i := range args {
+				if args[i] == "/workspace" {
+					args[i] = ancWorkspace
+				}
+			}
+			c := exec.Command(hdr.Command[0], args...)
+			out, _ := c.CombinedOutput()
+			_, _ = conn.Write(out)
+		}
+	})
+
+	ancEnv := &l1store.Environment{
+		ID:     "env-anc-pr7",
+		NodeID: "node-pr-sync-safety",
+		Repos: []l1store.EnvironmentRepo{{
+			Name:          "workspace",
+			URL:           ancOrigin,
+			Branch:        "main",
+			DefaultBranch: "main",
+			Path:          "/workspace",
+			Primary:       true,
+		}},
+	}
+	if err := s.mod.ensurePRHeadCheckedOut(ctx, ancEnv, ancOrigin, "main", "refs/pull/7/head", "", ancC1); err != nil {
+		t.Fatalf("ensurePRHeadCheckedOut ancestor PR head failed: %v", err)
+	}
+	if got := runGit(ancWorkspace, "rev-parse", "HEAD"); got != ancC1 {
+		t.Fatalf("expected untouched origin/main to check out PR ancestor %s, got %s (origin/main=%s)", ancC1, got, ancC2)
+	}
+
+	// Local commit on top of ancC1 must now be preserved on subsequent sync!
+	if err := os.WriteFile(filepath.Join(ancWorkspace, "local_on_c1.txt"), []byte("local\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(ancWorkspace, "add", "local_on_c1.txt")
+	runGit(ancWorkspace, "-c", "commit.gpgsign=false", "commit", "-m", "local commit on C1")
+	localOnC1 := runGit(ancWorkspace, "rev-parse", "HEAD")
+
+	if err := s.mod.ensurePRHeadCheckedOut(ctx, ancEnv, ancOrigin, "main", "refs/pull/7/head", "", ancC1); err != nil {
+		t.Fatalf("second ensurePRHeadCheckedOut with local commit failed: %v", err)
+	}
+	if got := runGit(ancWorkspace, "rev-parse", "HEAD"); got != localOnC1 {
+		t.Fatalf("expected local commit %s preserved after PR sync, got %s", localOnC1, got)
+	}
 }
